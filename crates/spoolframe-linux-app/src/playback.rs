@@ -140,8 +140,11 @@ struct Start {
 pub enum Change<'a> {
     /// A new item started (or the view just attached).
     Item(&'a Item),
-    /// The server is being asked to start the item.
+    /// The server is being asked to start the item, or its file opened.
     Starting,
+    /// The item waits for its subtitle, which the server is still reading
+    /// from the file (OCR can take a minute); it opens once it has it.
+    WaitingForSubtitles,
     Playing(bool),
     Position {
         at: Duration,
@@ -419,6 +422,13 @@ struct Current {
     told: Cell<bool>,
     /// An external subtitle, written where GstPlay can open it.
     subtitle_file: RefCell<Option<PathBuf>>,
+    /// External subtitles handed to GstPlay as it played, not with its
+    /// file: each restarts it, and seeks back to where it was.
+    subtitles_mid_play: Cell<u32>,
+    /// GstPlay's errors blamed on the external subtitle.
+    subtitle_failures: Cell<u32>,
+    /// "Subtitles not shown" was said: it is said once for an item.
+    subtitle_told: Cell<bool>,
     failure: RefCell<Option<String>>,
 }
 
@@ -607,6 +617,9 @@ impl Current {
             ended: Cell::new(false),
             told: Cell::new(false),
             subtitle_file: RefCell::new(None),
+            subtitles_mid_play: Cell::new(0),
+            subtitle_failures: Cell::new(0),
+            subtitle_told: Cell::new(false),
             failure: RefCell::new(None),
         }
     }
@@ -2514,8 +2527,68 @@ impl Playback {
         // the credits.
         self.follow_episode(&current);
         let external = tracks::subtitle_comes_as_file(&start.plan);
-        let converted = managed.is_converted();
         current.managed.replace(Some(managed.clone()));
+        // A subtitle that comes as a file is waited for, however long the
+        // server takes to read it (OCR can take a minute), and the file is
+        // opened with it. Handed to GstPlay as it started, it restarted
+        // GstPlay mid-start: a VA-API decoder into a GL sink failed to
+        // negotiate, and the restart sought back to the last item's place.
+        // One already here (the same item started again after its handle
+        // idled out) goes with the file.
+        if external && current.subtitle_file.borrow().is_none() {
+            self.emit(&Change::WaitingForSubtitles);
+            let fetched = relm4::spawn({
+                let managed = managed.clone();
+                async move {
+                    managed
+                        .subtitle_file()
+                        .await
+                        .map(|file| (file.format, file.bytes))
+                        .map_err(spoolframe_linux_core::sdk::backend_error)
+                }
+            });
+            let (weak, waiting) = (Rc::downgrade(self), Rc::downgrade(&current));
+            glib::spawn_future_local(async move {
+                let answer = match fetched.await {
+                    Ok(answer) => answer.map_err(|e| e.to_string()),
+                    Err(e) => Err(format!("the subtitle task ended: {e}")),
+                };
+                let (Some(playback), Some(current)) = (weak.upgrade(), waiting.upgrade()) else {
+                    return;
+                };
+                if !playback.is_current(&current) {
+                    return;
+                }
+                match answer {
+                    Ok((format, bytes)) => {
+                        if let Some(path) = playback.write_subtitle(format, &bytes) {
+                            current.subtitle_file.replace(Some(path));
+                            playback.subtitles_on.set(true);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "no external subtitle; playing without it");
+                        playback.subtitle_not_shown(&current);
+                    }
+                }
+                playback.emit(&Change::Starting);
+                playback.open(&current, managed, from, markers);
+            });
+            return;
+        }
+        self.open(&current, managed, from, markers);
+    }
+
+    /// Gives GstPlay `current`'s file through the server's controller,
+    /// from `from`, with its external subtitle if it has one.
+    fn open(
+        self: &Rc<Self>,
+        current: &Rc<Current>,
+        managed: ManagedPlayback,
+        from: Option<Duration>,
+        markers: MarkerTracker,
+    ) {
+        let converted = managed.is_converted();
         // A converted encode begins at `from`: that is where playback is
         // until its positions arrive (a restart for a late subtitle goes
         // from here, not from 0).
@@ -2524,7 +2597,7 @@ impl Playback {
         }
         let driver = Rc::new(Driver {
             playback: Rc::downgrade(self),
-            current: Rc::downgrade(&current),
+            current: Rc::downgrade(current),
         });
         let controller =
             PlaybackController::new(managed, driver, local_spawn(), from, self.autoplay.get())
@@ -2541,11 +2614,6 @@ impl Playback {
             });
         }
         current.control.replace(Some(Control::Server(controller)));
-        // A subtitle already here (the same item started again after its
-        // handle idled out) went with the file.
-        if external && current.subtitle_file.borrow().is_none() {
-            self.load_external_subtitle(&current);
-        }
     }
 
     /// Adds the show's next episode to the context when `current` is an
@@ -2651,6 +2719,43 @@ impl Playback {
         });
     }
 
+    /// The external subtitle, `bytes` in `format`, written where GstPlay
+    /// can open it; none if it is no subtitle or cannot be written.
+    fn write_subtitle(&self, format: SubtitleFormat, bytes: &[u8]) -> Option<PathBuf> {
+        tracing::debug!(%format, bytes = bytes.len(), "the external subtitle arrived");
+        if let Err(why) = external_subtitle::check(bytes) {
+            tracing::warn!(%format, bytes = bytes.len(), why, "not showing the external subtitle");
+            return None;
+        }
+        let Some(dir) = spoolframe_linux_core::paths::runtime_dir() else {
+            tracing::warn!("no private directory for the subtitle");
+            return None;
+        };
+        // The app's runtime directory exists only once something makes it.
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            tracing::warn!(error = %e, dir = %dir.display(), "cannot make the runtime directory");
+            return None;
+        }
+        match external_subtitle::write(&dir, format, bytes) {
+            Ok(path) => {
+                tracing::debug!(%format, bytes = bytes.len(), path = %path.display(), "the external subtitle is written");
+                Some(path)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, dir = %dir.display(), "cannot write the subtitle");
+                None
+            }
+        }
+    }
+
+    /// Says the subtitle is not shown: once for an item, however many
+    /// ways it failed.
+    fn subtitle_not_shown(&self, current: &Current) {
+        if !current.subtitle_told.replace(true) {
+            self.emit(&Change::TrackFailed(external_subtitle::NOT_SHOWN));
+        }
+    }
+
     /// The external subtitle arrived. Direct play takes it as it plays. A
     /// converted stream cannot: GstPlay restarts and seeks back on a
     /// subtitle change, and the stream cannot seek. So, as the server does
@@ -2668,25 +2773,9 @@ impl Playback {
             Ok(subtitle) => subtitle,
             Err(e) => return tracing::warn!(error = %e, "no external subtitle"),
         };
-        tracing::debug!(%format, bytes = bytes.len(), "the external subtitle arrived");
-        if let Err(why) = external_subtitle::check(&bytes) {
-            tracing::warn!(%format, bytes = bytes.len(), why, "not showing the external subtitle");
-            return self.emit(&Change::TrackFailed(external_subtitle::NOT_SHOWN));
-        }
-        let Some(dir) = spoolframe_linux_core::paths::runtime_dir() else {
-            return tracing::warn!("no private directory for the subtitle");
+        let Some(path) = self.write_subtitle(format, &bytes) else {
+            return self.subtitle_not_shown(&current);
         };
-        // The app's runtime directory exists only once something makes it.
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            return tracing::warn!(error = %e, dir = %dir.display(), "cannot make the runtime directory");
-        }
-        let path = match external_subtitle::write(&dir, format, &bytes) {
-            Ok(path) => path,
-            Err(e) => {
-                return tracing::warn!(error = %e, dir = %dir.display(), "cannot write the subtitle");
-            }
-        };
-        tracing::debug!(%format, bytes = bytes.len(), path = %path.display(), "the external subtitle is written");
         // A file of its own each time: the one it replaces goes once
         // GstPlay has the new one.
         let replaced = current.subtitle_file.replace(Some(path.clone()));
@@ -2694,6 +2783,9 @@ impl Playback {
         if current.is_converted() {
             self.seek(self.position.get());
         } else {
+            current
+                .subtitles_mid_play
+                .set(current.subtitles_mid_play.get() + 1);
             self.pipeline.set_subtitle(Some(&path));
         }
         if let Some(old) = replaced {
@@ -2702,15 +2794,28 @@ impl Playback {
     }
 
     /// The external subtitle failed in GstPlay, which stopped: the item
-    /// plays on from where it was, without it.
+    /// plays on from where it was. The first time with the subtitle still,
+    /// and nothing said: a start that failed with it (a VA-API decoder
+    /// renegotiating as it was handed over) played with it when read
+    /// anew. Again: without it, taken from GstPlay too, and said once.
     fn subtitle_failed(self: &Rc<Self>, error: &str) {
-        tracing::warn!(error, "the external subtitle failed; playing on without it");
         let Some(current) = self.now() else { return };
-        if let Some(path) = current.subtitle_file.take() {
-            let _ = std::fs::remove_file(path);
+        let failures = current.subtitle_failures.get() + 1;
+        current.subtitle_failures.set(failures);
+        if failures == 1 && current.subtitle_file.borrow().is_some() {
+            tracing::warn!(error, "the external subtitle failed; playing on with it");
+        } else {
+            tracing::warn!(
+                error,
+                "the external subtitle failed again; playing on without it"
+            );
+            // The file read anew below is opened without it.
+            if let Some(path) = current.subtitle_file.take() {
+                let _ = std::fs::remove_file(path);
+            }
+            self.subtitles_on.set(false);
+            self.subtitle_not_shown(&current);
         }
-        self.subtitles_on.set(false);
-        self.emit(&Change::TrackFailed(external_subtitle::NOT_SHOWN));
         self.read_anew(self.position.get());
     }
 
@@ -2945,8 +3050,12 @@ impl Playback {
         // media info (GstPlay lists streams as they turn up) and "fail":
         // "Couldn't switch the audio track" on every subtitle change.
         let audio = picks.audio_stream.filter(|_| !current.is_converted());
-        // The subtitle waits until it is listed.
-        if stream.is_some_and(|s| s >= info.subtitle_streams().len()) {
+        // Each waits until it is listed: GstPlay lists streams as they turn
+        // up, an external subtitle's (opened with the file) before the
+        // file's audio.
+        if stream.is_some_and(|s| s >= info.subtitle_streams().len())
+            || audio.is_some_and(|a| a >= info.audio_streams().len())
+        {
             current.pending.set(Some(selection));
             return;
         }
@@ -2964,7 +3073,9 @@ impl Playback {
             Ok(()) => self.subtitles_on.set(stream.is_some()),
             Err(e) => {
                 tracing::warn!(error = %e, ?stream, "cannot pick the subtitle");
-                if stream.is_some() {
+                // An external subtitle's failures are told of where GstPlay
+                // reports them (`subtitle_failed`), once.
+                if stream.is_some() && current.subtitle_file.borrow().is_none() {
                     self.emit(&Change::TrackFailed(SUBTITLES_FAILED));
                 }
             }
@@ -3869,7 +3980,7 @@ mod tests {
         a_direct_play_planned_again_plays_on_converted();
         a_quality_chosen_while_playing_plans_it_again();
         a_quality_chosen_before_playing_starts_with_it();
-        a_late_subtitle_restarts_a_converted_playback_with_it();
+        a_converted_playback_waits_for_its_subtitle_and_opens_once_with_it();
         a_converted_playback_shows_the_catalogs_length();
         the_intro_is_offered_and_skipped_on_asking();
         an_automatic_intro_skip_happens_once_and_undoes();
@@ -4709,10 +4820,10 @@ mod tests {
     }
 
     /// A converted playback's subtitle, read as text by the server
-    /// (P2-07), arrives after playback started: GstPlay cannot take it on
-    /// a stream that cannot seek, so the encode restarts where it is with
-    /// the subtitle, and playback goes on.
-    fn a_late_subtitle_restarts_a_converted_playback_with_it() {
+    /// (P2-07), is waited for, and the encode is opened once with it: a
+    /// subtitle handed over as it started made GstPlay restart, which on
+    /// VA-API failed to link the overlay.
+    fn a_converted_playback_waits_for_its_subtitle_and_opens_once_with_it() {
         let dir = TestDir::new_blocking("spoolframe-late-subtitle");
         let path = dir.join("clip.mkv");
         // Outlasts the SDK's wait before it asks for the subtitle again.
@@ -4720,40 +4831,173 @@ mod tests {
         let server = films(path).converting(64 * 1024).reading_subtitle(1);
         let playback = start_film(&Arc::new(server), None);
         let played = Rc::new(Cell::new(Duration::ZERO));
+        let waited = Rc::new(Cell::new(false));
         {
-            let played = played.clone();
+            let (played, waited) = (played.clone(), waited.clone());
             playback.subscribe(move |change| {
-                if let Change::Position { at, .. } = change {
-                    played.set(*at);
+                match change {
+                    Change::Position { at, .. } => played.set(*at),
+                    Change::WaitingForSubtitles => waited.set(true),
+                    _ => {}
                 }
                 true
             });
         }
         assert!(
-            run_until(Duration::from_secs(20), || played.get()
-                > Duration::from_millis(300)),
-            "the converted playback never played"
+            run_until(Duration::from_secs(30), || playback.is_playing()
+                && played.get() > Duration::from_millis(300)),
+            "the converted playback never played (at {:?})",
+            played.get()
         );
-        assert!(
-            run_until(Duration::from_secs(20), || playback.restarts() > 0),
-            "the late subtitle did not restart the encode"
+        let shown = playback
+            .now()
+            .is_some_and(|c| c.subtitle_file.borrow().is_some())
+            && playback.subtitles_on.get();
+        assert_eq!(
+            (waited.get(), playback.restarts(), shown),
+            (true, 0, true),
+            "(said it waits, restarts, subtitle shown)"
         );
-        assert!(
-            playback
-                .now()
-                .is_some_and(|c| c.subtitle_file.borrow().is_some())
-                && playback.subtitles_on.get(),
-            "the subtitle is not shown"
-        );
-        // The mock's new encode starts from the file's start (it has no
-        // -copyts): positions from it are under where playback was.
-        played.set(Duration::ZERO);
+        playback.stop();
+    }
+
+    /// The track failures `playback` tells of, from now on.
+    fn track_failures(playback: &Rc<Playback>) -> Rc<RefCell<Vec<String>>> {
+        let failed = Rc::new(RefCell::new(Vec::<String>::new()));
+        let pushed = failed.clone();
+        playback.subscribe(move |change| {
+            if let Change::TrackFailed(message) = change {
+                pushed.borrow_mut().push(message.to_string());
+            }
+            true
+        });
+        failed
+    }
+
+    /// A direct play whose subtitle the server has ready (read as text
+    /// before): the player waits for it and opens the file with it, so
+    /// GstPlay is never handed a subtitle mid-start. Handed one then, a
+    /// VA-API decoder into a GL sink failed to negotiate ("DMABuf caps
+    /// negotiated without … VideoMeta") and the start broke.
+    #[test]
+    #[ignore = "needs a display for gtk4paintablesink"]
+    fn a_subtitle_ready_at_the_start_is_in_the_first_load() {
+        gtk::init().unwrap();
+        init().unwrap();
+        let dir = TestDir::new_blocking("spoolframe-ready-subtitle");
+        let path = dir.join("clip.mkv");
+        clip_lasting(&path, 6);
+        let server = films(path).reading_subtitle(0);
+        let playback = start_film(&Arc::new(server), None);
+        let failed = track_failures(&playback);
         assert!(
             run_until(Duration::from_secs(20), || playback.is_playing()
-                && played.get() > Duration::from_millis(300)),
-            "playback did not go on after the restart (playing {}, at {:?})",
-            playback.is_playing(),
-            played.get()
+                && playback.position() > Duration::from_millis(300)),
+            "the film never played"
+        );
+        let current = playback.now().unwrap();
+        assert_eq!(
+            (
+                current.subtitle_file.borrow().is_some(),
+                playback.subtitles_on.get(),
+                current.subtitles_mid_play.get(),
+                failed.borrow().clone(),
+            ),
+            (true, true, 0, Vec::<String>::new()),
+            "(subtitle file, shown, handed mid-play, failures)"
+        );
+        playback.stop();
+    }
+
+    /// The next film starts at its own start, though its subtitle is
+    /// ready at once. It started where the last one was: the subtitle,
+    /// handed to GstPlay as the new file was opening, made GstPlay start
+    /// again and seek back to the position it still held, the last
+    /// film's.
+    #[test]
+    #[ignore = "needs a display for gtk4paintablesink"]
+    fn the_next_film_starts_at_its_start_though_its_subtitle_is_ready_at_once() {
+        gtk::init().unwrap();
+        init().unwrap();
+        let dir = TestDir::new_blocking("spoolframe-next-subtitle");
+        let path = dir.join("clip.mkv");
+        clip_lasting(&path, 12);
+        let server = films(path).reading_subtitle(0);
+        let playback = Playback::start(Playlist {
+            session: Arc::new(server),
+            items: vec![film(), second_film()],
+            index: 0,
+            queued: Vec::new(),
+            from: None,
+            selection: None,
+            tracks: None,
+            album: None,
+            quality: Default::default(),
+            display: None,
+            from_playlist: None,
+        })
+        .unwrap();
+        assert!(
+            run_until(Duration::from_secs(20), || playback.position()
+                > Duration::from_secs(4)),
+            "the first film never got past 4 s"
+        );
+        playback.next();
+        let second = second_film().id().clone();
+        assert!(
+            run_until(Duration::from_secs(20), || playback
+                .current()
+                .is_some_and(|i| *i.id() == second)
+                && playback.is_playing()
+                && playback.position() > Duration::from_millis(300)),
+            "the second film never played"
+        );
+        assert!(
+            playback.position() < Duration::from_secs(3),
+            "the second film started at {:?}, where the first one was",
+            playback.position()
+        );
+        playback.stop();
+    }
+
+    /// A subtitle error once: the item plays on from where it was with
+    /// the subtitle still, as a second start with it worked, and nothing
+    /// is said. Twice: the subtitle goes, from GstPlay too, and that is
+    /// said once. It said "not shown" while showing it, several times.
+    #[test]
+    #[ignore = "needs a display for gtk4paintablesink"]
+    fn a_subtitle_failing_once_plays_on_with_it_and_twice_says_so_once() {
+        gtk::init().unwrap();
+        init().unwrap();
+        let dir = TestDir::new_blocking("spoolframe-failing-subtitle");
+        let path = dir.join("clip.mkv");
+        clip_lasting(&path, 12);
+        let server = films(path).reading_subtitle(0);
+        let playback = start_film(&Arc::new(server), None);
+        let failed = track_failures(&playback);
+        assert!(
+            run_until(Duration::from_secs(20), || playback.is_playing()
+                && playback.subtitles_on.get()),
+            "the film never played with its subtitle"
+        );
+        playback.subtitle_failed("not-linked");
+        let kept = playback.now().unwrap().subtitle_file.borrow().is_some();
+        assert_eq!((kept, failed.borrow().len()), (true, 0), "(kept, said)");
+        assert!(
+            run_until(Duration::from_secs(20), || playback.is_playing()),
+            "it did not play on after the first error"
+        );
+        playback.subtitle_failed("not-linked");
+        playback.subtitle_failed("not-linked");
+        let current = playback.now().unwrap();
+        assert_eq!(
+            (
+                current.subtitle_file.borrow().is_some(),
+                playback.pipeline.has_subtitle(),
+                failed.borrow().clone(),
+            ),
+            (false, false, vec![external_subtitle::NOT_SHOWN.to_owned()]),
+            "(kept, given to GstPlay, said)"
         );
         playback.stop();
     }

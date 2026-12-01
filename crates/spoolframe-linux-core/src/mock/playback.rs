@@ -188,7 +188,8 @@ impl MockPlayback {
         self
     }
 
-    /// A converted output's subtitle is read as text, not ready the first
+    /// The playback's subtitle is read as text (a bitmap track through
+    /// OCR) and comes as a file, converted or direct; not ready the first
     /// `waits` times it is asked for.
     pub fn reading_subtitle(mut self, waits: u32) -> Self {
         self.reading_subtitle = Some(waits);
@@ -330,6 +331,23 @@ impl MockPlayback {
         Ok(bytes)
     }
 
+    /// The file as it is, as [`direct_plan`] plans it; with a subtitle
+    /// read as text ([`Self::reading_subtitle`]), that one as a file of its
+    /// own, as a server plans a bitmap track it reads with OCR.
+    fn direct(&self, item: &Item, selection: Selection) -> PlaybackPlan {
+        let mut plan = direct_plan(item, &tracks_of(item), selection);
+        if self.reading_subtitle.is_some()
+            && let PlaybackPlan::Direct { subtitle, .. } = &mut plan
+        {
+            *subtitle = Some(PlannedSubtitle {
+                index: 0,
+                format: SubtitleFormat::Srt,
+                delivery: SubtitleDelivery::External,
+            });
+        }
+        plan
+    }
+
     /// What a converted output does with its subtitle: read as text,
     /// copied in when one is asked for, or nothing.
     fn converted_subtitle(&self, selection: Selection) -> Option<ConvertedSubtitle> {
@@ -372,7 +390,7 @@ impl MockPlayback {
                 wan: None,
             },
             false => PlaybackChange {
-                plan: direct_plan(item, &tracks_of(item), selection),
+                plan: self.direct(item, selection),
                 size: self.media_size()?,
                 epoch,
                 wan: None,
@@ -573,7 +591,7 @@ impl Session for MockPlayback {
                     converted_plan(item, effective, self.converted_subtitle(effective)),
                     0,
                 ),
-                None => (direct_plan(item, &tracks_of(item), effective), size),
+                None => (self.direct(item, effective), size),
             };
             Ok(PlaybackStart {
                 handle,

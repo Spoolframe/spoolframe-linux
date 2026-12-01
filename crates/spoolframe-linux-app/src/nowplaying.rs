@@ -635,6 +635,7 @@ impl View {
                 self.transport.show_item(playback);
             }
             Change::Starting
+            | Change::WaitingForSubtitles
             | Change::Buffering(_)
             | Change::Failed(_)
             | Change::Stopped

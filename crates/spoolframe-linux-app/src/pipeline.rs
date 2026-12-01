@@ -249,6 +249,12 @@ impl Pipeline {
         }
     }
 
+    /// Whether GstPlay has an external subtitle.
+    #[cfg(test)]
+    pub fn has_subtitle(&self) -> bool {
+        self.subtitle.borrow().is_some()
+    }
+
     fn give_subtitle(&self, path: Option<&Path>) {
         give_subtitle_uri(self.play(), &self.external, path.map(file_uri).as_deref());
         self.subtitle.replace(path.map(Path::to_path_buf));

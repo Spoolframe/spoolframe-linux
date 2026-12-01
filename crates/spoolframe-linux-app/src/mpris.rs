@@ -623,6 +623,7 @@ impl Mpris {
             ]),
             Change::Queue => self.changed(state.controls()),
             Change::Starting
+            | Change::WaitingForSubtitles
             | Change::MediaInfo(_)
             | Change::Buffering(_)
             | Change::Failed(_)

@@ -38,6 +38,13 @@ pub struct Actions {
 /// How long the controls stay after the mouse last moved, while playing.
 const CONTROLS_LINGER: Duration = Duration::from_secs(3);
 
+/// Over the video while the item is being started.
+const STARTING: &str = "Starting playback…";
+
+/// Over the video while the item waits for its subtitle.
+const WAITING_FOR_SUBTITLES: &str =
+    "Waiting for subtitles…\nThe server is reading them from the video. This can take a minute.";
+
 /// The player page for `playback`.
 pub fn page(playback: &Rc<Playback>, actions: Actions) -> adw::NavigationPage {
     let picture = gtk::Picture::builder()
@@ -51,22 +58,8 @@ pub fn page(playback: &Rc<Playback>, actions: Actions) -> adw::NavigationPage {
         .css_classes(["player"])
         .build();
 
-    let starting = gtk::Spinner::builder()
-        .spinning(true)
-        .width_request(48)
-        .height_request(48)
-        .halign(gtk::Align::Center)
-        .valign(gtk::Align::Center)
-        .visible(false)
-        .build();
-    video.add_overlay(&starting);
-    let buffering = gtk::Label::builder()
-        .halign(gtk::Align::Center)
-        .valign(gtk::Align::Center)
-        .visible(false)
-        .css_classes(["osd", "buffering", "title-3"])
-        .build();
-    video.add_overlay(&buffering);
+    let holdup = Rc::new(Holdup::new());
+    video.add_overlay(&holdup.panel);
     let error = adw::StatusPage::builder()
         .icon_name(crate::icons::ERROR)
         .title("Cannot play")
@@ -145,8 +138,7 @@ pub fn page(playback: &Rc<Playback>, actions: Actions) -> adw::NavigationPage {
         top,
         controls,
         diagnostics,
-        starting,
-        buffering,
+        holdup: holdup.clone(),
         error,
         offer,
         undo,
@@ -224,16 +216,13 @@ pub fn page(playback: &Rc<Playback>, actions: Actions) -> adw::NavigationPage {
     }
 
     // Leaving the page keeps playing, in the bar.
-    // The spinner stays until a picture arrives: from opening, or a resume
-    // seek, the screen is black until the first frame.
+    // "Starting playback…" stays until a picture arrives: from opening, or
+    // a resume seek, the screen is black until the first frame.
     let frames = {
-        let (spinner, buffering) = (view.starting.downgrade(), view.buffering.downgrade());
+        let holdup = Rc::downgrade(&holdup);
         playback.paintable().connect_invalidate_contents(move |_| {
-            let (Some(spinner), Some(buffering)) = (spinner.upgrade(), buffering.upgrade()) else {
-                return;
-            };
-            if spinner.is_visible() && !buffering.is_visible() {
-                spinner.set_visible(false);
+            if let Some(holdup) = holdup.upgrade() {
+                holdup.frame();
             }
         })
     };
@@ -268,8 +257,7 @@ struct View {
     top: TopBar,
     controls: Controls,
     diagnostics: Diagnostics,
-    starting: gtk::Spinner,
-    buffering: gtk::Label,
+    holdup: Rc<Holdup>,
     error: adw::StatusPage,
     /// Skip Intro, Skip Credits or Next Episode (P2-10).
     offer: gtk::Button,
@@ -286,8 +274,13 @@ impl View {
                 self.item(playback, item);
             }
             Change::Starting => {
-                self.starting.set_visible(true);
                 self.error.set_visible(false);
+                self.holdup.show(Wait::Start, STARTING);
+            }
+            // Said plainly: a minute of a spinner looks like a hang.
+            Change::WaitingForSubtitles => {
+                self.error.set_visible(false);
+                self.holdup.show(Wait::Subtitles, WAITING_FOR_SUBTITLES);
             }
             Change::Playing(playing) => {
                 self.controls.show_playing(*playing);
@@ -301,12 +294,15 @@ impl View {
             Change::MediaInfo(info) => self.media_info(playback, info),
             Change::Buffering(percent) => {
                 // The picture freezes or stays black meanwhile: say why.
-                self.starting.set_visible(*percent < 100);
-                self.buffering.set_visible(*percent < 100);
-                self.buffering.set_label(&format!("Buffering… {percent}%"));
+                if *percent < 100 {
+                    self.holdup
+                        .show(Wait::Buffering, &format!("Buffering… {percent}%"));
+                } else {
+                    self.holdup.hide();
+                }
             }
             Change::Failed(error) => {
-                self.starting.set_visible(false);
+                self.holdup.hide();
                 self.error
                     .set_description(Some(&crate::markup::plain(error)));
                 self.error.set_visible(true);
@@ -1384,6 +1380,81 @@ fn next_label(playing: Option<&spoolframe_linux_core::playlists::Playing>) -> St
     }
 }
 
+/// Why the picture is not moving yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wait {
+    Start,
+    Subtitles,
+    Buffering,
+}
+
+/// The spinner, with what it waits for under it, over the video.
+struct Holdup {
+    panel: gtk::Box,
+    label: gtk::Label,
+    wait: Cell<Option<Wait>>,
+}
+
+impl Holdup {
+    fn new() -> Self {
+        let spinner = gtk::Spinner::builder()
+            .spinning(true)
+            .width_request(48)
+            .height_request(48)
+            .build();
+        let label = gtk::Label::builder()
+            .justify(gtk::Justification::Center)
+            .wrap(true)
+            .max_width_chars(40)
+            .css_classes(["osd", "buffering", "title-3"])
+            .build();
+        // One overlay, the spinner above its words: two centred overlays
+        // drew one on the other.
+        let panel = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .visible(false)
+            .build();
+        panel.append(&spinner);
+        panel.append(&label);
+        Self {
+            panel,
+            label,
+            wait: Cell::new(None),
+        }
+    }
+
+    fn show(&self, wait: Wait, text: &str) {
+        self.label.set_label(text);
+        self.panel.set_visible(true);
+        self.wait.set(Some(wait));
+    }
+
+    fn hide(&self) {
+        self.panel.set_visible(false);
+        self.wait.set(None);
+    }
+
+    /// A picture reached the screen. That ends a start, which nothing
+    /// else ends when no buffering is reported (a local or cached file).
+    /// It ends no wait for subtitles, under which the last picture may
+    /// still draw, and no buffering, which reports its own end.
+    fn frame(&self) {
+        if self.wait.get() == Some(Wait::Start) {
+            self.hide();
+        }
+    }
+
+    #[cfg(test)]
+    fn says(&self) -> Option<String> {
+        self.panel
+            .is_visible()
+            .then(|| self.label.label().to_string())
+    }
+}
+
 /// `detail`, with the playlist it plays from after it (`line`, from
 /// [`crate::playback::Playback::source_label`]).
 pub fn with_playlist(detail: Option<String>, line: Option<String>) -> Option<String> {
@@ -1395,6 +1466,39 @@ pub fn with_playlist(detail: Option<String>, line: Option<String>) -> Option<Str
 
 #[cfg(test)]
 mod tests {
+    use super::{Holdup, STARTING, WAITING_FOR_SUBTITLES, Wait};
+
+    // A next episode that plays from a fast source reports no buffering:
+    // its first picture is all that ends "Starting playback…".
+    #[test]
+    #[ignore = "needs a display for gtk"]
+    fn the_first_picture_ends_the_start() {
+        gtk::init().unwrap();
+        let holdup = Holdup::new();
+        holdup.show(Wait::Start, STARTING);
+        holdup.frame();
+        assert_eq!(holdup.says(), None);
+    }
+
+    #[test]
+    #[ignore = "needs a display for gtk"]
+    fn a_picture_ends_no_wait_for_subtitles_nor_a_buffering() {
+        gtk::init().unwrap();
+        let holdup = Holdup::new();
+        holdup.show(Wait::Subtitles, WAITING_FOR_SUBTITLES);
+        holdup.frame();
+        let subtitles = holdup.says();
+        holdup.show(Wait::Buffering, "Buffering… 40%");
+        holdup.frame();
+        assert_eq!(
+            (subtitles, holdup.says()),
+            (
+                Some(WAITING_FOR_SUBTITLES.to_owned()),
+                Some("Buffering… 40%".to_owned())
+            )
+        );
+    }
+
     #[test]
     fn pq_is_found_by_name_or_by_its_transfer() {
         assert_eq!(

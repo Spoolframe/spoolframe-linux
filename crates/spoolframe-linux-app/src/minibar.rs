@@ -482,6 +482,7 @@ impl MiniBar {
                 }
             }
             Change::Starting
+            | Change::WaitingForSubtitles
             | Change::MediaInfo(_)
             | Change::Buffering(_)
             | Change::Failed(_)

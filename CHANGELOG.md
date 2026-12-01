@@ -37,6 +37,15 @@ Built with the Spoolframe SDK crates 0.18.2, for the server's 0.18.
     GStreamer warnings go there too.
   - **`SPOOLFRAME_LINUX_LOG_FILE`:** it sends the log to a file instead.
     The README lists the environment variables.
+- Subtitles the server reads from the video (a Blu-ray track, with OCR):
+  - **The wait:** playback waits for them, however long the server
+    takes, and says "Waiting for subtitles…" meanwhile. They are on from
+    the first frame.
+  - **Fixed:** with hardware decoding, starting could fail, or the next
+    episode could start where the last one was. "Subtitles not shown"
+    came several times for subtitles that showed.
+  - **"Starting playback…":** it goes when the picture comes, and the
+    spinner sits above it.
 - Dependencies are updated, among them qrcode 0.15.
 
 ## 0.6.4 — 2026-11-27
