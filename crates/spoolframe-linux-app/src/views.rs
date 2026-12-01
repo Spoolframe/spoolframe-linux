@@ -14,6 +14,7 @@ use spoolframe_types::{
 };
 
 use crate::artwork::Art;
+use crate::show_order;
 
 const LANDSCAPE: (i32, i32) = (300, 169);
 const PORTRAIT: (i32, i32) = (140, 210);
@@ -47,6 +48,10 @@ pub struct Cards {
     /// The servers a card names (P8): a paired server's item has its
     /// badge, and its Continue watching card says where it plays.
     pub servers: Rc<crate::federation::Servers>,
+    /// The kinds of the shows cards name episodes of (P9-12): a Periodic
+    /// show's episode by its date, an anime's in absolute order by its
+    /// number.
+    pub shows: Rc<crate::show_order::ShowKinds>,
 }
 
 /// Opens "Add to playlist" for an item.
@@ -355,10 +360,18 @@ pub fn continue_card(item: &Item, cards: &Cards, shelf: Shelf) -> gtk::Widget {
             .css_classes(["dim-label", "small-text"])
             .build()
     });
-    match facts.episode_line() {
+    // Which episode, as its show names it: "S2 · E4 · Title", or by its
+    // date or its number.
+    let line_text = facts.episode_line().map(|plain| match item {
+        Item::Episode(e) => {
+            show_order::card_line(item, &cards.shows.of(&e.show_id)).unwrap_or(plain.to_owned())
+        }
+        _ => plain.to_owned(),
+    });
+    match line_text {
         Some(episode) => {
             below.append(&first);
-            let episode = caption_label(episode, &["dim-label", "small-text"]);
+            let episode = caption_label(&episode, &["dim-label", "small-text"]);
             episode.set_hexpand(true);
             line.append(&episode);
         }
@@ -403,21 +416,24 @@ pub fn initials(name: &str) -> String {
 }
 
 /// A library grid's card: as a poster card, with only the title below, as
-/// LinuxHomeVideo has it.
-pub fn grid_card(item: &Item, cards: &Cards) -> gtk::Widget {
-    poster(item, cards, false)
+/// LinuxHomeVideo has it. A paired server's badge only with `servers`: a
+/// meta library's grid in Federated or All mixes servers, any other is
+/// one server's, and its page says which.
+pub fn grid_card(item: &Item, cards: &Cards, servers: bool) -> gtk::Widget {
+    poster(item, cards, false, servers)
 }
 
 /// A poster card: the title on the tile, a badge when watched, and the
 /// title and year below.
 pub fn poster_card(item: &Item, cards: &Cards) -> gtk::Widget {
-    poster(item, cards, true)
+    poster(item, cards, true, true)
 }
 
 /// A poster card: the title on the tile, a badge when watched, and the
-/// title below, with the year when `detail`. 2:3 for films and shows, square for albums and
+/// title below, with the year when `detail`; with `servers`, a paired
+/// server's item badged. 2:3 for films and shows, square for albums and
 /// artists.
-fn poster(item: &Item, cards: &Cards, detail: bool) -> gtk::Widget {
+fn poster(item: &Item, cards: &Cards, detail: bool, servers: bool) -> gtk::Widget {
     let facts = Facts::of(item);
     let music = matches!(item, Item::Album(_) | Item::Artist(_) | Item::Track(_));
     let (shape, size) = if music {
@@ -446,8 +462,8 @@ fn poster(item: &Item, cards: &Cards, detail: bool) -> gtk::Widget {
         tile.add_overlay(&badge);
     }
     // A paired server's badge wherever its item shows among others (States
-    // 3); a library's grid is all one server's, its page says which.
-    if detail {
+    // 3).
+    if servers {
         crate::federation_view::badge_tile(&tile, cards.servers.of(item.id()).as_ref());
     }
 
@@ -1089,6 +1105,60 @@ mod tests {
             cast: Vec::new(),
             merge: Default::default(),
         })
+    }
+
+    fn has_class(widget: &gtk::Widget, class: &str) -> bool {
+        if widget.has_css_class(class) {
+            return true;
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            if has_class(&c, class) {
+                return true;
+            }
+            child = c.next_sibling();
+        }
+        false
+    }
+
+    /// A meta library's grid past Home mixes servers: a paired server's
+    /// item is badged there, and not in any other grid.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_grid_card_badges_a_paired_item_only_when_servers_mix() {
+        gtk::init().unwrap();
+        adw::init().unwrap();
+        let cards = Cards {
+            open: std::rc::Rc::new(|_| {}),
+            art: None,
+            set_watched: None,
+            hide: None,
+            enqueue: None,
+            open_person: None,
+            add_to_playlist: None,
+            hearts: None,
+            servers: Default::default(),
+            shows: Default::default(),
+        };
+        let plex = spoolframe_types::LibraryId::new(Namespace::Plex, "1").unwrap();
+        cards.servers.learn(&[spoolframe_types::Library {
+            id: spoolframe_types::LibraryId::federated("bob", &plex).unwrap(),
+            title: "Movies".into(),
+            kind: spoolframe_types::LibraryKind::Movies,
+            server: Some(spoolframe_linux_core::backend::LibraryServer {
+                server_id: "bob".into(),
+                name: "Bob's Media".into(),
+                online: true,
+            }),
+            sources: Vec::new(),
+        }]);
+        let Item::Movie(mut film) = spoolframe_linux_core::mock::movie("12", "Fargo") else {
+            unreachable!("a movie");
+        };
+        film.id = MediaId::federated("bob", &id(MediaKind::Movie, "12")).unwrap();
+        let item = Item::Movie(film);
+        assert!(has_class(&grid_card(&item, &cards, true), "server-badge"));
+        assert!(!has_class(&grid_card(&item, &cards, false), "server-badge"));
     }
 
     #[test]

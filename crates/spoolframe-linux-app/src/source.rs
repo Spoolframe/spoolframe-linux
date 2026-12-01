@@ -590,7 +590,10 @@ pub(crate) mod tests {
             .iter()
             .find(|l| l.kind == spoolframe_types::LibraryKind::Movies)
             .expect("a movie library");
-        let (items, _) = runtime.block_on(session.items(&movies.id, 0, 1)).unwrap();
+        let items = runtime
+            .block_on(session.items(&movies.id, 0, 1))
+            .unwrap()
+            .items;
         let item = items.into_iter().next().expect("a movie");
         let start = runtime
             .block_on(session.start_playback(item.id(), None, Default::default()))

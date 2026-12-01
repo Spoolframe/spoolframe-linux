@@ -25,7 +25,7 @@ use spoolframe_linux_core::backend::{
 };
 use spoolframe_linux_core::format;
 use spoolframe_linux_core::storage::DataStore;
-use spoolframe_types::{ArtworkKind, Item};
+use spoolframe_types::{ArtworkKind, Item, LibraryKind};
 
 use crate::views::{self, Cards, Facts};
 
@@ -49,6 +49,25 @@ const SCOPES: [(SearchScope, &str); 5] = [
     (SearchScope::Episodes, "Episodes"),
     (SearchScope::Music, "Music"),
 ];
+
+/// The scopes offered for libraries of `kinds` (P9-12, "Nothing
+/// shared"): All, and a kind's scope only where a library of it is
+/// listed; Episodes with Shows. With no libraries known, every scope.
+pub fn offered_scopes(kinds: &[LibraryKind]) -> Vec<SearchScope> {
+    if kinds.is_empty() {
+        return SCOPES.iter().map(|(s, _)| *s).collect();
+    }
+    SCOPES
+        .iter()
+        .map(|(s, _)| *s)
+        .filter(|scope| match scope {
+            SearchScope::All => true,
+            SearchScope::Movies => kinds.contains(&LibraryKind::Movies),
+            SearchScope::Shows | SearchScope::Episodes => kinds.contains(&LibraryKind::Shows),
+            SearchScope::Music => kinds.contains(&LibraryKind::Music),
+        })
+        .collect()
+}
 
 /// What the screen needs from the app.
 pub struct Needs {
@@ -351,6 +370,7 @@ impl SearchPage {
                     open_person: needs.cards.open_person.clone(),
                     hearts: needs.cards.hearts.clone(),
                     servers: needs.cards.servers.clone(),
+                    shows: needs.cards.shows.clone(),
                 })
             };
             Self {
@@ -480,6 +500,23 @@ impl SearchPage {
             self.year_label.set_label(&year.to_string());
         }
         self.year.set_visible(year.is_some());
+    }
+
+    /// Shows the scope chips for libraries of `kinds` only
+    /// ([`offered_scopes`]); a scope picked that is no longer offered goes
+    /// back to All.
+    pub fn offer(self: &Rc<Self>, kinds: &[LibraryKind]) {
+        let offered = offered_scopes(kinds);
+        let mut lost = false;
+        for (scope, chip, _) in &self.chips {
+            let shown = offered.contains(scope);
+            lost |= !shown && chip.is_active();
+            chip.set_visible(shown);
+        }
+        if lost && let Some((_, all, _)) = self.chips.iter().find(|(s, ..)| *s == SearchScope::All)
+        {
+            all.set_active(true);
+        }
     }
 
     fn pick_scope(self: &Rc<Self>, scope: SearchScope) {
@@ -1751,6 +1788,7 @@ mod tests {
                 add_to_playlist: None,
                 hearts: None,
                 servers: Default::default(),
+                shows: Default::default(),
             }),
             play: Rc::new(|_| {}),
             open_person: Rc::new(|_| {}),
@@ -1779,6 +1817,24 @@ mod tests {
 
     fn type_in(page: &SearchPage, text: &str) {
         page.entry.set_text(text);
+    }
+
+    /// Sam sees no Music source: no Music scope ("Nothing shared").
+    #[test]
+    fn only_the_kinds_shared_are_scopes() {
+        use SearchScope as S;
+        use spoolframe_types::LibraryKind::{Movies, Music, Shows};
+        assert_eq!(
+            offered_scopes(&[Movies, Shows]),
+            [S::All, S::Movies, S::Shows, S::Episodes]
+        );
+        assert_eq!(offered_scopes(&[Music]), [S::All, S::Music]);
+    }
+
+    /// Libraries not known yet hide nothing.
+    #[test]
+    fn with_no_libraries_known_every_scope_is_offered() {
+        assert_eq!(offered_scopes(&[]).len(), SCOPES.len());
     }
 
     #[test]

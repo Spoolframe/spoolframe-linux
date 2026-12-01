@@ -355,11 +355,13 @@ def generate():
         by_key[key] = package
     edges = linked_graph()
 
-    # The SDK's crates are the spoolframe-* ones from crates.io; this
-    # workspace's own (spoolframe-linux-*) have no source.
+    # The SDK's crates are the spoolframe-* ones from a registry: crates.io,
+    # or the Coldsteel one (sparse) for a pre-release; this workspace's own
+    # (spoolframe-linux-*) have no source.
     def is_sdk(key):
         package = by_key[key]
-        return key[0].startswith("spoolframe-") and (package["source"] or "").startswith("registry+")
+        source = package["source"] or ""
+        return key[0].startswith("spoolframe-") and source.startswith(("registry+", "sparse+"))
 
     sdk, todo = set(), [k for k in edges if is_sdk(k)]
     while todo:

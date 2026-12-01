@@ -485,6 +485,7 @@ mod tests {
                     online,
                 },
             ),
+            sources: Vec::new(),
         }
     }
 

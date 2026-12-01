@@ -29,6 +29,7 @@ mod library;
 mod library_browse;
 mod licenses;
 mod licenses_page;
+mod logging;
 mod logo;
 // Text shown as it is where GTK reads markup, and the checks over the
 // sources that keep it so.
@@ -64,6 +65,7 @@ mod server_relays;
 mod settings;
 mod settings_window;
 mod share_picker;
+mod show_order;
 mod sidebar;
 mod source;
 mod srt_markup;
@@ -131,7 +133,9 @@ fn main() -> Result<()> {
     let filter = std::env::var("SPOOLFRAME_LINUX_LOG")
         .map(EnvFilter::new)
         .unwrap_or_else(|_| EnvFilter::new(level));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    // A terminal's stderr, else the journal, else a file (see `logging`).
+    let sink = logging::init(filter);
+    tracing::info!(?sink, version = env!("CARGO_PKG_VERSION"), "logging");
     // Before GTK, GStreamer or the SDK start a thread (C-15).
     // Security keys (P7-08) through a helper forked now, before the app
     // confines itself and before any thread: it alone opens keys, with
@@ -295,6 +299,9 @@ const CATALOG_CAPACITY: usize = 3000;
 /// plays over Iroh only. The system's language goes with it, so a viewer
 /// with no saved track preferences hears a film in it. The SDK keeps the
 /// catalog's reads ([`CATALOG_CAPACITY`]) and says when one shown changed.
+/// It opts in to meta libraries (P9-12): the sidebar lists Movies, Shows
+/// and Music, each made of the sources the person may see, and a paired
+/// server's libraries stay its own rows under it.
 fn client_options(settings: &settings::Settings) -> sdk::ClientOptions {
     sdk::ClientOptions {
         catalog_cache: Some(sdk::CacheConfig {
@@ -310,6 +317,7 @@ fn client_options(settings: &settings::Settings) -> sdk::ClientOptions {
         },
         ..sdk::ClientOptions::default()
     }
+    .meta_libraries()
 }
 
 /// This computer's language, as the server hears it: what "device" in
@@ -422,6 +430,15 @@ mod tests {
                 smart_crop: true,
             }
         );
+    }
+
+    /// The SDK leaves meta libraries out unless an app opts in.
+    #[test]
+    fn the_sdk_opens_asking_for_meta_libraries() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings::Settings::at(&dir.path().join("settings.ini"));
+        let features = client_options(&settings).features;
+        assert!(features.contains(spoolframe_protocol::Feature::MetaLibraries));
     }
 
     #[test]

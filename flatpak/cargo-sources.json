@@ -1406,14 +1406,14 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/curve25519-dalek/curve25519-dalek-5.0.0.crate",
-        "sha256": "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23",
-        "dest": "cargo/vendor/curve25519-dalek-5.0.0"
+        "url": "https://static.crates.io/crates/curve25519-dalek/curve25519-dalek-5.1.0.crate",
+        "sha256": "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f",
+        "dest": "cargo/vendor/curve25519-dalek-5.1.0"
     },
     {
         "type": "inline",
-        "contents": "{\"package\": \"b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23\", \"files\": {}}",
-        "dest": "cargo/vendor/curve25519-dalek-5.0.0",
+        "contents": "{\"package\": \"94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f\", \"files\": {}}",
+        "dest": "cargo/vendor/curve25519-dalek-5.1.0",
         "dest-filename": ".cargo-checksum.json"
     },
     {
@@ -7191,66 +7191,66 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/spoolframe-client-sdk/spoolframe-client-sdk-0.18.1.crate",
-        "sha256": "7c4cc7ae199f3c33628fd0da246c39d8cd699ba0c8cd7a6cd5d7a9c6a8ff3b70",
-        "dest": "cargo/vendor/spoolframe-client-sdk-0.18.1"
+        "url": "https://static.crates.io/crates/spoolframe-client-sdk/spoolframe-client-sdk-0.18.2.crate",
+        "sha256": "3fcf9f7d736c45cf1881e2b94a54bb99cfb95a7c2bf73480ab24100d94f3c413",
+        "dest": "cargo/vendor/spoolframe-client-sdk-0.18.2"
     },
     {
         "type": "inline",
-        "contents": "{\"package\": \"7c4cc7ae199f3c33628fd0da246c39d8cd699ba0c8cd7a6cd5d7a9c6a8ff3b70\", \"files\": {}}",
-        "dest": "cargo/vendor/spoolframe-client-sdk-0.18.1",
+        "contents": "{\"package\": \"3fcf9f7d736c45cf1881e2b94a54bb99cfb95a7c2bf73480ab24100d94f3c413\", \"files\": {}}",
+        "dest": "cargo/vendor/spoolframe-client-sdk-0.18.2",
         "dest-filename": ".cargo-checksum.json"
     },
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/spoolframe-policy/spoolframe-policy-0.18.1.crate",
-        "sha256": "f3a352beed401e423eb6196ff50e34845dc3e654d04f7b101c5e396db87d8a2c",
-        "dest": "cargo/vendor/spoolframe-policy-0.18.1"
+        "url": "https://static.crates.io/crates/spoolframe-policy/spoolframe-policy-0.18.2.crate",
+        "sha256": "5ee49080786d747534a02679b0a6619472298aab68634b094ae48b4a6062432c",
+        "dest": "cargo/vendor/spoolframe-policy-0.18.2"
     },
     {
         "type": "inline",
-        "contents": "{\"package\": \"f3a352beed401e423eb6196ff50e34845dc3e654d04f7b101c5e396db87d8a2c\", \"files\": {}}",
-        "dest": "cargo/vendor/spoolframe-policy-0.18.1",
+        "contents": "{\"package\": \"5ee49080786d747534a02679b0a6619472298aab68634b094ae48b4a6062432c\", \"files\": {}}",
+        "dest": "cargo/vendor/spoolframe-policy-0.18.2",
         "dest-filename": ".cargo-checksum.json"
     },
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/spoolframe-protocol/spoolframe-protocol-0.18.1.crate",
-        "sha256": "6c4657a663d59a8fdd8b7a1cd7d5ac6866fb584dd4d72425b90ceb92af136a81",
-        "dest": "cargo/vendor/spoolframe-protocol-0.18.1"
+        "url": "https://static.crates.io/crates/spoolframe-protocol/spoolframe-protocol-0.18.2.crate",
+        "sha256": "48060786d3b0520e3db1b20e7aff0032a0d87bb6f81e25a87efda85a7c4f30a8",
+        "dest": "cargo/vendor/spoolframe-protocol-0.18.2"
     },
     {
         "type": "inline",
-        "contents": "{\"package\": \"6c4657a663d59a8fdd8b7a1cd7d5ac6866fb584dd4d72425b90ceb92af136a81\", \"files\": {}}",
-        "dest": "cargo/vendor/spoolframe-protocol-0.18.1",
+        "contents": "{\"package\": \"48060786d3b0520e3db1b20e7aff0032a0d87bb6f81e25a87efda85a7c4f30a8\", \"files\": {}}",
+        "dest": "cargo/vendor/spoolframe-protocol-0.18.2",
         "dest-filename": ".cargo-checksum.json"
     },
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/spoolframe-test-dir/spoolframe-test-dir-0.18.1.crate",
-        "sha256": "97f879dea6c6da17bfa04a5b35d9ef89adfca2b370325f658c2ad6d3e9592b2e",
-        "dest": "cargo/vendor/spoolframe-test-dir-0.18.1"
+        "url": "https://static.crates.io/crates/spoolframe-test-dir/spoolframe-test-dir-0.18.2.crate",
+        "sha256": "db07e97baa29ec098e55431bf4ad1cb615f2890572d290402b5d5e2853b92546",
+        "dest": "cargo/vendor/spoolframe-test-dir-0.18.2"
     },
     {
         "type": "inline",
-        "contents": "{\"package\": \"97f879dea6c6da17bfa04a5b35d9ef89adfca2b370325f658c2ad6d3e9592b2e\", \"files\": {}}",
-        "dest": "cargo/vendor/spoolframe-test-dir-0.18.1",
+        "contents": "{\"package\": \"db07e97baa29ec098e55431bf4ad1cb615f2890572d290402b5d5e2853b92546\", \"files\": {}}",
+        "dest": "cargo/vendor/spoolframe-test-dir-0.18.2",
         "dest-filename": ".cargo-checksum.json"
     },
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/spoolframe-types/spoolframe-types-0.18.1.crate",
-        "sha256": "e3639cb925ea0c3d24e9d3d5e7af259aa518356d47c6567b824434b952c1f961",
-        "dest": "cargo/vendor/spoolframe-types-0.18.1"
+        "url": "https://static.crates.io/crates/spoolframe-types/spoolframe-types-0.18.2.crate",
+        "sha256": "f62cf13d683eab944dc69e92c96bec35213c8e48ba878437430b5a1cbd6646c6",
+        "dest": "cargo/vendor/spoolframe-types-0.18.2"
     },
     {
         "type": "inline",
-        "contents": "{\"package\": \"e3639cb925ea0c3d24e9d3d5e7af259aa518356d47c6567b824434b952c1f961\", \"files\": {}}",
-        "dest": "cargo/vendor/spoolframe-types-0.18.1",
+        "contents": "{\"package\": \"f62cf13d683eab944dc69e92c96bec35213c8e48ba878437430b5a1cbd6646c6\", \"files\": {}}",
+        "dest": "cargo/vendor/spoolframe-types-0.18.2",
         "dest-filename": ".cargo-checksum.json"
     },
     {
@@ -8161,6 +8161,19 @@
         "type": "inline",
         "contents": "{\"package\": \"db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a\", \"files\": {}}",
         "dest": "cargo/vendor/tracing-core-0.1.36",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/tracing-journald/tracing-journald-0.3.2.crate",
+        "sha256": "2d3a81ed245bfb62592b1e2bc153e77656d94ee6a0497683a65a12ccaf2438d0",
+        "dest": "cargo/vendor/tracing-journald-0.3.2"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"2d3a81ed245bfb62592b1e2bc153e77656d94ee6a0497683a65a12ccaf2438d0\", \"files\": {}}",
+        "dest": "cargo/vendor/tracing-journald-0.3.2",
         "dest-filename": ".cargo-checksum.json"
     },
     {

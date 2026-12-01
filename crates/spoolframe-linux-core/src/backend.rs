@@ -30,6 +30,8 @@ pub use spoolframe_protocol::{
     SearchGroup, SearchRequest, SearchResults, TopResult,
 };
 pub use spoolframe_types::Platform;
+/// A show's type and its episodes in absolute order (P9-12).
+pub use spoolframe_types::{AbsoluteNumber, EpisodeOrder, Numbering, ShowEpisodes, ShowType};
 use spoolframe_types::{
     ArtworkId, Item, Library, LibraryId, MediaId, MediaTracks, SubtitleFormat, TrackPreferences,
 };
@@ -37,9 +39,19 @@ use spoolframe_types::{
 /// what [`Session::items_sorted`] is asked and what
 /// [`Session::item_filter_values`] lists to build the controls from.
 pub use spoolframe_types::{
-    Counted, DynamicRange, FilterPart, ItemFilter, ItemFilterValues, ItemSort, Resolution, SortKey,
-    WatchedState,
+    Counted, DynamicRange, FilterPart, ItemFilter, ItemFilterValues, ItemSort, LibrarySource,
+    MetaScope, Resolution, SortKey, WatchedState,
 };
+
+/// A page of a library's top-level items, how many there are in all,
+/// and, for a meta library (P9-12), the sources left out of it because
+/// their server cannot be reached.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LibraryPage {
+    pub items: Vec<Item>,
+    pub total: u32,
+    pub unavailable_sources: Vec<LibrarySource>,
+}
 pub use spoolframe_types::{
     Marker, MarkerKind, Person, PersonId, PersonRole, SearchKind, SearchScope,
 };
@@ -560,6 +572,11 @@ pub struct ItemDetail {
     /// title's copies on other servers, and the copy that plays. `None`
     /// without federation, or from a server that does not send them.
     pub copies: Option<Copies>,
+    /// A show's type (P9-12), how its page lists the episodes: by air
+    /// date (Periodic), or with a Seasons | Absolute switch (Anime).
+    /// `None` for anything else, or from a server that does not send it,
+    /// and read as Regular.
+    pub show_type: Option<ShowType>,
 }
 
 /// What an invite link says (P6-01), read without a word to the server:
@@ -1290,7 +1307,7 @@ pub trait Session: Send + Sync {
         _library: &'a LibraryId,
         _offset: u32,
         _limit: u32,
-    ) -> BoxFuture<'a, Result<(Vec<Item>, u32), BackendError>> {
+    ) -> BoxFuture<'a, Result<LibraryPage, BackendError>> {
         Box::pin(async { Err(BackendError::Unsupported("items".into())) })
     }
 
@@ -1308,16 +1325,18 @@ pub trait Session: Send + Sync {
         _limit: u32,
         _sort: Option<ItemSort>,
         _filter: Option<&'a ItemFilter>,
-    ) -> BoxFuture<'a, Result<(Vec<Item>, u32), BackendError>> {
+    ) -> BoxFuture<'a, Result<LibraryPage, BackendError>> {
         Box::pin(async { Err(BackendError::Unsupported("items_sorted".into())) })
     }
 
     /// What a library can be sorted and filtered by, and the values its
     /// items have, with how many have each: what the controls are built
-    /// from.
+    /// from. A meta library's in `scope` (`None` is Home): its sources,
+    /// and the paired servers' in Federated and All.
     fn item_filter_values<'a>(
         &'a self,
         _library: &'a LibraryId,
+        _scope: Option<MetaScope>,
     ) -> BoxFuture<'a, Result<ItemFilterValues, BackendError>> {
         Box::pin(async { Err(BackendError::Unsupported("item_filter_values".into())) })
     }
@@ -2008,6 +2027,25 @@ pub trait Session: Send + Sync {
                 "recently_played_preferences".into(),
             ))
         })
+    }
+
+    /// Every episode of show `show`, specials too, the absolute number of
+    /// each regular one, and the order the user reads it in
+    /// (`spoolframe:meta-libraries`).
+    fn show_episodes<'a>(
+        &'a self,
+        _show: &'a MediaId,
+    ) -> BoxFuture<'a, Result<ShowEpisodes, BackendError>> {
+        Box::pin(async { Err(BackendError::Unsupported("show_episodes".into())) })
+    }
+
+    /// The user reads show `show` in `order` from now on, on every device.
+    fn set_episode_order<'a>(
+        &'a self,
+        _show: &'a MediaId,
+        _order: EpisodeOrder,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async { Err(BackendError::Unsupported("set_episode_order".into())) })
     }
 
     fn set_recently_played_preferences(

@@ -10,9 +10,9 @@
 
 use spoolframe_linux_core::backend::{
     BackendError, Counted, DynamicRange, FilterPart, ItemFilter, ItemFilterValues, ItemSort,
-    Resolution, Session, SortKey, WatchedState,
+    LibraryPage, MetaScope, Resolution, Session, SortKey, WatchedState,
 };
-use spoolframe_types::{Item, LibraryId, LibraryKind};
+use spoolframe_types::{LibraryId, LibraryKind, LibrarySource};
 
 /// Said when the server refuses a sort or filter the library listed: it
 /// changed since, and the page shows it all again.
@@ -53,6 +53,17 @@ impl Choice {
         (sort.is_some() || filter.is_some()).then_some(Request { sort, filter })
     }
 
+    /// A meta library's scope: Home when none is set.
+    pub fn scope(&self) -> MetaScope {
+        self.filter.scope.unwrap_or_default()
+    }
+
+    /// In `scope`. Home is kept as no scope at all, so a library in Home
+    /// with nothing else chosen asks as a plain one does.
+    pub fn set_scope(&mut self, scope: MetaScope) {
+        self.filter.scope = (scope != MetaScope::Home).then_some(scope);
+    }
+
     /// Whether it keeps fewer than every item; a sort alone does not.
     pub fn filters(&self) -> bool {
         !self.filter.is_empty()
@@ -68,6 +79,7 @@ impl Choice {
             Value::ContentRating(name) => named(&self.filter.content_ratings, name),
             Value::Resolution(r) => self.filter.resolutions.contains(r),
             Value::DynamicRange(r) => self.filter.dynamic_ranges.contains(r),
+            Value::Source(id) => self.filter.sources.contains(id),
         }
     }
 
@@ -92,7 +104,24 @@ impl Choice {
             Value::ContentRating(name) => toggle(&mut filter.content_ratings, name, on, names),
             Value::Resolution(r) => toggle(&mut filter.resolutions, r, on, PartialEq::eq),
             Value::DynamicRange(r) => toggle(&mut filter.dynamic_ranges, r, on, PartialEq::eq),
+            Value::Source(id) => toggle(&mut filter.sources, id, on, PartialEq::eq),
         }
+    }
+
+    /// Without what `chip` stands for: a source alone, or a whole part.
+    pub fn remove(&mut self, chip: &Remove) {
+        match chip {
+            Remove::Part(part) => self.reset(*part),
+            Remove::Value(value) => self.set(value, false),
+        }
+    }
+
+    /// Without the sources `values` no longer lists: one no longer shared
+    /// with the person, or gone from the library, would keep nothing.
+    pub fn keep_listed_sources(&mut self, values: &ItemFilterValues) {
+        self.filter
+            .sources
+            .retain(|id| values.sources.iter().any(|s| s.id == *id));
     }
 
     /// From `from` on, or from any year. A To before it moves up to it, so
@@ -130,14 +159,17 @@ impl Choice {
             FilterPart::ContentRatings => filter.content_ratings.clear(),
             FilterPart::Resolutions => filter.resolutions.clear(),
             FilterPart::DynamicRanges => filter.dynamic_ranges.clear(),
+            FilterPart::Sources => filter.sources.clear(),
+            FilterPart::Scope => filter.scope = None,
             FilterPart::Unknown => {}
         }
     }
 }
 
 /// The parts of a filter in the order the pane, the chips and the badge
-/// take them.
-const PARTS: [FilterPart; 6] = [
+/// take them: a meta library's Source first.
+const PARTS: [FilterPart; 7] = [
+    FilterPart::Sources,
     FilterPart::Watched,
     FilterPart::Genres,
     FilterPart::Years,
@@ -155,14 +187,22 @@ pub fn in_use(filter: &ItemFilter, part: FilterPart) -> bool {
         FilterPart::ContentRatings => !filter.content_ratings.is_empty(),
         FilterPart::Resolutions => !filter.resolutions.is_empty(),
         FilterPart::DynamicRanges => !filter.dynamic_ranges.is_empty(),
+        FilterPart::Sources => !filter.sources.is_empty(),
+        // Home is where a library opens, so it is no filter.
+        FilterPart::Scope => filter.scope.is_some_and(|s| s != MetaScope::Home),
         FilterPart::Unknown => false,
     }
 }
 
 /// The Filters button's badge: how many parts are in use, not how many
-/// values ("Sci-Fi or Thriller" is one).
+/// values ("Sci-Fi or Thriller" is one), but each source chosen apart, as
+/// each has its own chip.
 pub fn parts_in_use(filter: &ItemFilter) -> usize {
-    PARTS.iter().filter(|&&part| in_use(filter, part)).count()
+    let parts = PARTS
+        .iter()
+        .filter(|&&part| part != FilterPart::Sources && in_use(filter, part))
+        .count();
+    parts + filter.sources.len()
 }
 
 /// The badge's name for a screen reader: "5 filters in use".
@@ -202,7 +242,7 @@ pub async fn page(
     request: Option<&Request>,
     offset: u32,
     limit: u32,
-) -> Result<(Vec<Item>, u32), BackendError> {
+) -> Result<LibraryPage, BackendError> {
     match request {
         None => session.items(library, offset, limit).await,
         Some(request) => {
@@ -222,9 +262,10 @@ pub async fn page(
 /// A sorted or filtered library's first page, as the page shows it.
 #[derive(Debug)]
 pub enum First {
-    Items(Vec<Item>, u32),
-    /// The filter keeps nothing: the empty state, not an empty grid.
-    Nothing,
+    Items(LibraryPage),
+    /// The filter keeps nothing: the empty state, not an empty grid; with
+    /// a meta library's sources left out, which may be why.
+    Nothing(Vec<LibrarySource>),
     /// The server refused it although the library listed it: it changed.
     Refused,
     Failed(BackendError),
@@ -238,8 +279,10 @@ pub async fn first(
     limit: u32,
 ) -> First {
     match page(session, library, Some(request), 0, limit).await {
-        Ok((_, 0)) if request.filter.is_some() => First::Nothing,
-        Ok((items, total)) => First::Items(items, total),
+        Ok(page) if page.total == 0 && request.filter.is_some() => {
+            First::Nothing(page.unavailable_sources)
+        }
+        Ok(page) => First::Items(page),
         Err(e) => answer_to(e),
     }
 }
@@ -250,6 +293,64 @@ pub fn answer_to(error: BackendError) -> First {
         BackendError::InvalidInput(_) => First::Refused,
         e => First::Failed(e),
     }
+}
+
+/// The notice under the header bar while a meta library's sources are
+/// out of reach: "Kids (Cabin) is offline. Some items are missing."; `None`
+/// with every source there.
+pub fn offline_text(sources: &[LibrarySource]) -> Option<String> {
+    let names: Vec<String> = sources
+        .iter()
+        .map(|s| format!("{} ({})", s.title, s.server))
+        .collect();
+    let (last, rest) = names.split_last()?;
+    let (who, verb) = match rest {
+        [] => (last.clone(), "is"),
+        rest => (format!("{} and {last}", rest.join(", ")), "are"),
+    };
+    Some(format!("{who} {verb} offline. Some items are missing."))
+}
+
+/// The scope control's three, in its order, with their names.
+pub const SCOPES: [(MetaScope, &str); 3] = [
+    (MetaScope::Home, "Home"),
+    (MetaScope::Federated, "Federated"),
+    (MetaScope::All, "All"),
+];
+
+/// Whether the library shows the scope control: only a meta library a
+/// paired server has a match for offers the part.
+pub fn offers_scope(values: Option<&ItemFilterValues>) -> bool {
+    values.is_some_and(|v| v.filters.contains(&FilterPart::Scope))
+}
+
+/// What the count says the items are in, after "412 films": " on Home
+/// Media", " on your other servers", " from all your servers".
+pub fn scope_words(scope: MetaScope, home: &str) -> String {
+    match scope {
+        MetaScope::Federated => " on your other servers".to_owned(),
+        MetaScope::All => " from all your servers".to_owned(),
+        MetaScope::Home | MetaScope::Unknown => format!(" on {home}"),
+    }
+}
+
+/// The count of a library with a scope control, the number apart:
+/// ("160", " of 412 films on Home Media") filtered in Home, or ("648", "
+/// films from all your servers") past it. `all` is Home's own count, so
+/// past Home the count is the scope's alone.
+pub fn scoped_count_parts(
+    kept: Option<u32>,
+    all: u32,
+    noun: Noun,
+    scope: MetaScope,
+    home: &str,
+) -> (String, String) {
+    let (number, rest) = match (scope, kept) {
+        (MetaScope::Home | MetaScope::Unknown, _) => count_parts(kept, all, noun),
+        (_, Some(kept)) => count_parts(None, kept, noun),
+        (_, None) => count_parts(None, all, noun),
+    };
+    (number, rest + &scope_words(scope, home))
 }
 
 /// What a library's items are called, one and many: "37 of 412 films".
@@ -391,10 +492,19 @@ pub enum Value {
     ContentRating(String),
     Resolution(Resolution),
     DynamicRange(DynamicRange),
+    /// A meta library's source, by its id; named from the library's list
+    /// of them ([`source_name`]).
+    Source(LibraryId),
+}
+
+/// A source as its chip names it: "Home Videos · Tower".
+pub fn source_name(source: &LibrarySource) -> String {
+    format!("{} · {}", source.title, source.server)
 }
 
 impl Value {
-    /// Its name; `None` for one this build does not know.
+    /// Its name; `None` for one this build does not know, and for a
+    /// source, which only the library's list names.
     pub fn label(&self) -> Option<String> {
         let name = match self {
             Value::Watched(WatchedState::Unwatched) => "Unwatched",
@@ -410,7 +520,8 @@ impl Value {
             Value::DynamicRange(DynamicRange::DolbyVision) => "Dolby Vision",
             Value::Watched(WatchedState::Unknown)
             | Value::Resolution(Resolution::Unknown)
-            | Value::DynamicRange(DynamicRange::Unknown) => return None,
+            | Value::DynamicRange(DynamicRange::Unknown)
+            | Value::Source(_) => return None,
             Value::Genre(name) | Value::ContentRating(name) => return Some(name.clone()),
         };
         Some(name.to_owned())
@@ -425,6 +536,8 @@ pub struct Check {
     /// How many items have it; `None` when the server did not say, and
     /// the row shows no count.
     pub count: Option<u32>,
+    /// A source's server, dim at the row's end where a count goes.
+    pub server: Option<String>,
 }
 
 /// What a section of the Filters pane holds.
@@ -454,7 +567,10 @@ pub fn show_all_label(part: FilterPart, n: usize) -> String {
         FilterPart::ContentRatings => "content ratings",
         FilterPart::Resolutions => "resolutions",
         FilterPart::DynamicRanges => "dynamic ranges",
-        FilterPart::Watched | FilterPart::Years | FilterPart::Unknown => "values",
+        FilterPart::Sources => "sources",
+        FilterPart::Watched | FilterPart::Years | FilterPart::Scope | FilterPart::Unknown => {
+            "values"
+        }
     };
     format!("Show all {n} {what}")
 }
@@ -484,6 +600,7 @@ pub fn sections(values: &ItemFilterValues) -> Vec<Section> {
                         value,
                         label,
                         count: c.count,
+                        server: None,
                     })
                 })
                 .collect(),
@@ -511,6 +628,7 @@ pub fn sections(values: &ItemFilterValues) -> Vec<Section> {
                             value,
                             label,
                             count: None,
+                            server: None,
                         }
                     })
                     .collect(),
@@ -534,7 +652,23 @@ pub fn sections(values: &ItemFilterValues) -> Vec<Section> {
                 "Dynamic range",
                 checks(&values.dynamic_ranges, Value::DynamicRange),
             ),
-            FilterPart::Unknown => continue,
+            FilterPart::Sources => (
+                "Source",
+                Body::Checks(
+                    values
+                        .sources
+                        .iter()
+                        .map(|s| Check {
+                            value: Value::Source(s.id.clone()),
+                            label: s.title.clone(),
+                            count: None,
+                            server: Some(s.server.clone()),
+                        })
+                        .collect(),
+                ),
+            ),
+            // The header bar's, not the pane's.
+            FilterPart::Scope | FilterPart::Unknown => continue,
         };
         let empty = match &body {
             Body::Checks(checks) => checks.is_empty(),
@@ -544,46 +678,81 @@ pub fn sections(values: &ItemFilterValues) -> Vec<Section> {
             sections.push(Section { part, title, body });
         }
     }
+    // Source leads the pane wherever the server lists it: it says where
+    // the items come from before what they are.
+    sections.sort_by_key(|s| s.part != FilterPart::Sources);
     sections
 }
 
-/// The chips over the grid: one per part in use, its values joined by
-/// "or" ("Sci-Fi or Thriller"), as the pane orders the parts. Removing
-/// one resets its part ([`Choice::reset`]). Values this build cannot name
-/// are left out, and a part with none it can name has no chip.
-pub fn chips(filter: &ItemFilter) -> Vec<(FilterPart, String)> {
+/// What a chip's remove button takes off: a whole part, or one value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Remove {
+    Part(FilterPart),
+    Value(Value),
+}
+
+/// A chip over the grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chip {
+    pub text: String,
+    pub remove: Remove,
+}
+
+/// The chips over the grid, as the pane orders the parts: one per source
+/// chosen ("Home Videos · Tower", named from `sources`, the library's
+/// list), then one per other part in use, its values joined by "or"
+/// ("Sci-Fi or Thriller"). Removing a source's takes that source off;
+/// any other resets its part ([`Choice::reset`]). Values this build
+/// cannot name are left out, and a part with none it can name has no
+/// chip.
+pub fn chips(filter: &ItemFilter, sources: &[LibrarySource]) -> Vec<Chip> {
     fn named(values: impl Iterator<Item = Value>) -> Option<String> {
         let names: Vec<String> = values.filter_map(|v| v.label()).collect();
         (!names.is_empty()).then(|| names.join(" or "))
     }
-    PARTS
-        .into_iter()
-        .filter_map(|part| {
-            let text = match part {
-                FilterPart::Watched => named(filter.watched.iter().map(|s| Value::Watched(*s))),
-                FilterPart::Genres => named(filter.genres.iter().cloned().map(Value::Genre)),
-                FilterPart::Years => years_text(filter.year_from, filter.year_to),
-                FilterPart::ContentRatings => named(
-                    filter
-                        .content_ratings
-                        .iter()
-                        .cloned()
-                        .map(Value::ContentRating),
-                ),
-                FilterPart::Resolutions => {
-                    named(filter.resolutions.iter().map(|r| Value::Resolution(*r)))
-                }
-                FilterPart::DynamicRanges => named(
-                    filter
-                        .dynamic_ranges
-                        .iter()
-                        .map(|r| Value::DynamicRange(*r)),
-                ),
-                FilterPart::Unknown => None,
-            };
-            Some((part, text?))
+    let mut chips: Vec<Chip> = filter
+        .sources
+        .iter()
+        .filter_map(|id| {
+            let source = sources.iter().find(|s| s.id == *id)?;
+            Some(Chip {
+                text: source_name(source),
+                remove: Remove::Value(Value::Source(id.clone())),
+            })
         })
-        .collect()
+        .collect();
+    let parts = PARTS.into_iter().filter_map(|part| {
+        let text = match part {
+            FilterPart::Watched => named(filter.watched.iter().map(|s| Value::Watched(*s))),
+            FilterPart::Genres => named(filter.genres.iter().cloned().map(Value::Genre)),
+            FilterPart::Years => years_text(filter.year_from, filter.year_to),
+            FilterPart::ContentRatings => named(
+                filter
+                    .content_ratings
+                    .iter()
+                    .cloned()
+                    .map(Value::ContentRating),
+            ),
+            FilterPart::Resolutions => {
+                named(filter.resolutions.iter().map(|r| Value::Resolution(*r)))
+            }
+            FilterPart::DynamicRanges => named(
+                filter
+                    .dynamic_ranges
+                    .iter()
+                    .map(|r| Value::DynamicRange(*r)),
+            ),
+            // Sources have a chip each, above; the scope shows in
+            // the header bar.
+            FilterPart::Sources | FilterPart::Scope | FilterPart::Unknown => None,
+        };
+        Some(Chip {
+            text: text?,
+            remove: Remove::Part(part),
+        })
+    });
+    chips.extend(parts);
+    chips
 }
 
 /// The start of the chips row: the choice is saved for this library.
@@ -634,20 +803,20 @@ pub fn count_parts(kept: Option<u32>, all: u32, noun: Noun) -> (String, String) 
     }
 }
 
-/// [`count_parts`] as one line: "37 of 412 films".
-pub fn count_text(kept: Option<u32>, all: u32, noun: Noun) -> String {
-    let (number, rest) = count_parts(kept, all, noun);
-    number + &rest
-}
-
 #[cfg(test)]
 mod tests {
     use spoolframe_linux_core::mock::movie;
     use spoolframe_linux_core::mock::shell::{self, MockCatalog};
     use spoolframe_linux_core::testing::ready;
-    use spoolframe_types::Library;
+    use spoolframe_types::{Item, Library};
 
     use super::*;
+
+    /// [`count_parts`] as one line: "37 of 412 films".
+    fn count_text(kept: Option<u32>, all: u32, noun: Noun) -> String {
+        let (number, rest) = count_parts(kept, all, noun);
+        number + &rest
+    }
 
     fn movies() -> Library {
         shell::library("1", LibraryKind::Movies, "Movies")
@@ -944,6 +1113,7 @@ mod tests {
                 value: Value::Resolution(Resolution::Uhd),
                 label: "4K".into(),
                 count: Some(2),
+                server: None,
             }])
         );
     }
@@ -1040,9 +1210,9 @@ mod tests {
 
     #[test]
     fn chips_name_each_part_its_values_joined_by_or() {
-        let texts: Vec<String> = chips(&boards_choice().filter)
+        let texts: Vec<String> = chips(&boards_choice().filter, &[])
             .into_iter()
-            .map(|(_, t)| t)
+            .map(|c| c.text)
             .collect();
         assert_eq!(
             texts,
@@ -1060,12 +1230,107 @@ mod tests {
     fn a_value_this_build_cannot_name_gets_no_chip() {
         let mut choice = Choice::default();
         choice.set(&Value::Watched(WatchedState::Unknown), true);
-        assert!(chips(&choice.filter).is_empty());
+        assert!(chips(&choice.filter, &[]).is_empty());
     }
 
     #[test]
     fn the_badge_counts_parts_not_values() {
         assert_eq!(parts_in_use(&boards_choice().filter), 5);
+    }
+
+    fn source(key: &str, title: &str, server: &str) -> LibrarySource {
+        LibrarySource {
+            id: key.parse().unwrap(),
+            title: title.into(),
+            server: server.into(),
+        }
+    }
+
+    /// Movies' sources on the meta-libraries board: Movies and Home Videos
+    /// on Tower, Kids on Cabin.
+    fn movies_sources() -> Vec<LibrarySource> {
+        vec![
+            source("plex:1", "Movies", "Tower"),
+            source("plex:5", "Home Videos", "Tower"),
+            source("plex:cabin:3", "Kids", "Cabin"),
+        ]
+    }
+
+    /// Panel 1: Home Videos and Kids chosen, with Unwatched.
+    fn two_sources() -> Choice {
+        let mut choice = Choice::default();
+        choice.set(&Value::Watched(WatchedState::Unwatched), true);
+        choice.set(&Value::Source("plex:5".parse().unwrap()), true);
+        choice.set(&Value::Source("plex:cabin:3".parse().unwrap()), true);
+        choice
+    }
+
+    /// Source leads the pane, each source by its title with its server
+    /// beside it, though the server lists the part after Watched.
+    #[test]
+    fn the_source_part_leads_the_pane_naming_each_server() {
+        let values = ItemFilterValues {
+            filters: vec![FilterPart::Watched, FilterPart::Sources],
+            sources: movies_sources(),
+            ..ItemFilterValues::default()
+        };
+        let sections = sections(&values);
+        assert_eq!(sections[0].title, "Source");
+        let Body::Checks(rows) = &sections[0].body else {
+            panic!("source rows are checks");
+        };
+        let named: Vec<(&str, Option<&str>)> = rows
+            .iter()
+            .map(|c| (c.label.as_str(), c.server.as_deref()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("Movies", Some("Tower")),
+                ("Home Videos", Some("Tower")),
+                ("Kids", Some("Cabin"))
+            ]
+        );
+    }
+
+    /// Each chosen source is a chip of its own, ahead of the other parts.
+    #[test]
+    fn each_chosen_source_is_a_chip_before_the_rest() {
+        let texts: Vec<String> = chips(&two_sources().filter, &movies_sources())
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(texts, ["Home Videos · Tower", "Kids · Cabin", "Unwatched"]);
+    }
+
+    /// Removing a source's chip keeps the other source and the rest.
+    #[test]
+    fn a_source_s_chip_takes_off_that_source_alone() {
+        let mut choice = two_sources();
+        let kids = chips(&choice.filter, &movies_sources()).remove(1);
+        choice.remove(&kids.remove);
+        assert_eq!(choice.filter.sources, ["plex:5".parse().unwrap()]);
+        assert_eq!(choice.filter.watched, [WatchedState::Unwatched]);
+    }
+
+    /// The board's badge: two sources and Unwatched are 3.
+    #[test]
+    fn the_badge_counts_each_source() {
+        assert_eq!(parts_in_use(&two_sources().filter), 3);
+    }
+
+    /// A saved source no longer shared is dropped as the library opens,
+    /// or the filter would keep nothing.
+    #[test]
+    fn a_source_no_longer_listed_is_dropped() {
+        let mut choice = two_sources();
+        let mut values = ItemFilterValues {
+            sources: movies_sources(),
+            ..ItemFilterValues::default()
+        };
+        values.sources.retain(|s| s.server != "Cabin");
+        choice.keep_listed_sources(&values);
+        assert_eq!(choice.filter.sources, ["plex:5".parse().unwrap()]);
     }
 
     #[test]
@@ -1251,10 +1516,10 @@ mod tests {
     fn a_sorted_first_page_is_in_the_servers_order() {
         let session = session(|_, _, _| Ok(vec![movie("2", "Heat"), movie("1", "Arrival")]));
         let request = sorted(SortKey::Added, true).request().unwrap();
-        let First::Items(items, _) = ready(first(&session, &movies().id, &request, 500)) else {
+        let First::Items(page) = ready(first(&session, &movies().id, &request, 500)) else {
             panic!("no items");
         };
-        assert_eq!(titles(&items), ["Heat", "Arrival"]);
+        assert_eq!(titles(&page.items), ["Heat", "Arrival"]);
     }
 
     #[test]
@@ -1262,11 +1527,11 @@ mod tests {
         // The server keeps 4 of the 8.
         let session = session(|_, _, _| Ok(eight_films().into_iter().take(4).collect()));
         let request = genre("Drama").request().unwrap();
-        let First::Items(_, kept) = ready(first(&session, &movies().id, &request, 500)) else {
+        let First::Items(kept) = ready(first(&session, &movies().id, &request, 500)) else {
             panic!("no items");
         };
-        let (_, all) = ready(session.items(&movies().id, 0, 1)).unwrap();
-        assert_eq!(count_text(Some(kept), all, films()), "4 of 8 films");
+        let all = ready(session.items(&movies().id, 0, 1)).unwrap().total;
+        assert_eq!(count_text(Some(kept.total), all, films()), "4 of 8 films");
     }
 
     /// A music library lists genres only; Watched is not added for it.
@@ -1296,7 +1561,7 @@ mod tests {
         let request = choice.request().unwrap();
         assert!(matches!(
             ready(first(&session, &movies().id, &request, 500)),
-            First::Nothing
+            First::Nothing(_)
         ));
     }
 
@@ -1318,5 +1583,91 @@ mod tests {
             answer_to(BackendError::Unreachable("down".into())),
             First::Failed(_)
         ));
+    }
+
+    /// Home is no scope at all: a library in Home with nothing else
+    /// chosen asks as a plain one, and Clear all is back in Home.
+    #[test]
+    fn home_is_kept_as_no_scope() {
+        let mut choice = Choice::default();
+        choice.set_scope(MetaScope::All);
+        assert_eq!(choice.scope(), MetaScope::All);
+        assert!(choice.request().is_some());
+        choice.set_scope(MetaScope::Home);
+        assert_eq!(choice, Choice::default());
+        assert_eq!(choice.request(), None);
+    }
+
+    /// The scope is in the header bar, not the badge or the chips.
+    #[test]
+    fn a_scope_has_no_chip_and_no_count_in_the_badge() {
+        let mut choice = Choice::default();
+        choice.set_scope(MetaScope::Federated);
+        assert!(chips(&choice.filter, &[]).is_empty());
+        assert_eq!(parts_in_use(&choice.filter), 0);
+    }
+
+    /// The board's titles: Home filtered, Federated, All.
+    #[test]
+    fn the_count_names_the_scope() {
+        let home = |kept, scope| {
+            let (n, rest) = scoped_count_parts(kept, 412, films(), scope, "Home Media");
+            n + &rest
+        };
+        assert_eq!(home(None, MetaScope::Home), "412 films on Home Media");
+        assert_eq!(
+            home(Some(160), MetaScope::Home),
+            "160 of 412 films on Home Media"
+        );
+        assert_eq!(
+            home(Some(236), MetaScope::Federated),
+            "236 films on your other servers"
+        );
+        assert_eq!(
+            home(Some(648), MetaScope::All),
+            "648 films from all your servers"
+        );
+    }
+
+    /// Only a library whose values list the Scope part has the control.
+    #[test]
+    fn the_scope_control_shows_where_the_part_is_offered() {
+        let offered = ItemFilterValues {
+            filters: vec![FilterPart::Scope],
+            ..ItemFilterValues::default()
+        };
+        assert!(offers_scope(Some(&offered)));
+        assert!(!offers_scope(Some(&ItemFilterValues::default())));
+        assert!(!offers_scope(None));
+    }
+
+    /// The offline notice names each source with its server.
+    #[test]
+    fn the_notice_names_each_offline_source() {
+        assert_eq!(offline_text(&[]), None);
+        let kids = source("plex:cabin:3", "Kids", "Cabin");
+        assert_eq!(
+            offline_text(std::slice::from_ref(&kids)).as_deref(),
+            Some("Kids (Cabin) is offline. Some items are missing.")
+        );
+        let films = source("plex:cabin:4", "Films", "Cabin");
+        assert_eq!(
+            offline_text(&[kids, films]).as_deref(),
+            Some("Kids (Cabin) and Films (Cabin) are offline. Some items are missing.")
+        );
+    }
+
+    /// A filtered page that keeps nothing still says which sources were
+    /// out of reach.
+    #[test]
+    fn an_empty_page_keeps_its_offline_sources() {
+        let kids = source("plex:cabin:3", "Kids", "Cabin");
+        let session = session(|_, _, _| Ok(Vec::new()))
+            .with_offline_sources(&movies().id, vec![kids.clone()]);
+        let request = genre("Horror").request().unwrap();
+        let First::Nothing(offline) = ready(first(&session, &movies().id, &request, 500)) else {
+            panic!("not the empty state");
+        };
+        assert_eq!(offline, [kids]);
     }
 }

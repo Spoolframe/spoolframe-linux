@@ -1652,6 +1652,7 @@ mod tests {
             add_to_playlist: None,
             hearts: None,
             servers: Default::default(),
+            shows: Default::default(),
         });
         let removed = Rc::new(Cell::new(false));
         let row = entry_row(

@@ -9,13 +9,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use spoolframe_types::{
-    Item, ItemFilter, ItemFilterValues, ItemSort, Library, LibraryId, LibraryKind, MediaId,
-    Namespace,
+    Item, ItemFilter, ItemFilterValues, ItemSort, Library, LibraryId, LibraryKind, LibrarySource,
+    MediaId, MetaScope, Namespace,
 };
 
 use crate::backend::{
-    BackendError, BoxFuture, Client, Copies, ItemDetail, Kinds, Profile, ProfileStore, RecentCard,
-    RecentlyPlayedPreferences, SearchHit, SearchRequest, SearchResults, Server, ServerKey, Session,
+    BackendError, BoxFuture, Client, Copies, EpisodeOrder, ItemDetail, Kinds, LibraryPage, Profile,
+    ProfileStore, RecentCard, RecentlyPlayedPreferences, SearchHit, SearchRequest, SearchResults,
+    Server, ServerKey, Session, ShowEpisodes,
 };
 use crate::identity::Identities;
 
@@ -150,12 +151,21 @@ pub type SortedAsk = (LibraryId, Option<ItemSort>, Option<ItemFilter>);
 pub struct MockCatalog {
     libraries: Vec<Library>,
     items: HashMap<LibraryId, Vec<Item>>,
-    values: HashMap<LibraryId, ItemFilterValues>,
+    /// Changed by [`MockCatalog::set_values`], as sharing changes them.
+    values: Mutex<HashMap<LibraryId, ItemFilterValues>>,
+    /// A meta library's values in a scope past Home.
+    scoped_values: HashMap<(LibraryId, MetaScope), ItemFilterValues>,
+    /// A meta library's sources each of its pages says are offline.
+    offline: HashMap<LibraryId, Vec<LibrarySource>>,
     sorted: Option<Box<Sorted>>,
     sorted_asked: Mutex<Vec<SortedAsk>>,
     search: Option<Box<Search>>,
     reads: HashMap<MediaId, (Item, Vec<Item>)>,
     details: HashMap<MediaId, ItemDetail>,
+    /// What `show_episodes` answers, by show; `Unsupported` for one not
+    /// here.
+    show_episodes: HashMap<MediaId, ShowEpisodes>,
+    orders_set: Mutex<Vec<(MediaId, EpisodeOrder)>>,
     played: Vec<Item>,
     played_asked: Mutex<Vec<Option<Kinds>>>,
     /// The Recently played row's cards; `None`: a server without it.
@@ -178,8 +188,39 @@ impl MockCatalog {
         values: ItemFilterValues,
     ) -> Self {
         self.items.insert(library.id.clone(), items);
-        self.values.insert(library.id.clone(), values);
+        self.values
+            .get_mut()
+            .unwrap()
+            .insert(library.id.clone(), values);
         self.libraries.push(library);
+        self
+    }
+
+    /// `library`'s values from now on (in Home), as when its sources'
+    /// sharing changes.
+    pub fn set_values(&self, library: &LibraryId, values: ItemFilterValues) {
+        self.values.lock().unwrap().insert(library.clone(), values);
+    }
+
+    /// `library`'s values in `scope`; Home, or a scope not given, is the
+    /// library's own.
+    pub fn with_scope_values(
+        mut self,
+        library: &LibraryId,
+        scope: MetaScope,
+        values: ItemFilterValues,
+    ) -> Self {
+        self.scoped_values.insert((library.clone(), scope), values);
+        self
+    }
+
+    /// Every page of `library` says `sources` are offline.
+    pub fn with_offline_sources(
+        mut self,
+        library: &LibraryId,
+        sources: Vec<LibrarySource>,
+    ) -> Self {
+        self.offline.insert(library.clone(), sources);
         self
     }
 
@@ -226,6 +267,17 @@ impl MockCatalog {
         self
     }
 
+    /// What `show_episodes` answers for `show`.
+    pub fn with_show_episodes(mut self, show: &MediaId, episodes: ShowEpisodes) -> Self {
+        self.show_episodes.insert(show.clone(), episodes);
+        self
+    }
+
+    /// Every `set_episode_order` sent, in order.
+    pub fn episode_orders_set(&self) -> Vec<(MediaId, EpisodeOrder)> {
+        self.orders_set.lock().unwrap().clone()
+    }
+
     /// What `recently_played` answers, whatever kinds it is asked for.
     pub fn with_recently_played(mut self, items: Vec<Item>) -> Self {
         self.played = items;
@@ -248,6 +300,16 @@ impl MockCatalog {
     /// The row's preferences as last set.
     pub fn recently_played_preferences_set(&self) -> RecentlyPlayedPreferences {
         *self.row_preferences.lock().unwrap()
+    }
+
+    /// `whole`'s page from `offset`, with `library`'s offline sources.
+    fn page(&self, library: &LibraryId, whole: Vec<Item>, offset: u32, limit: u32) -> LibraryPage {
+        let (items, total) = slice(whole, offset, limit);
+        LibraryPage {
+            items,
+            total,
+            unavailable_sources: self.offline.get(library).cloned().unwrap_or_default(),
+        }
     }
 }
 
@@ -274,9 +336,9 @@ impl Session for MockCatalog {
         library: &'a LibraryId,
         offset: u32,
         limit: u32,
-    ) -> BoxFuture<'a, Result<(Vec<Item>, u32), BackendError>> {
+    ) -> BoxFuture<'a, Result<LibraryPage, BackendError>> {
         let answer = match self.items.get(library) {
-            Some(items) => Ok(slice(items.clone(), offset, limit)),
+            Some(items) => Ok(self.page(library, items.clone(), offset, limit)),
             None => Err(BackendError::NotFound(library.to_string())),
         };
         Box::pin(async move { answer })
@@ -289,13 +351,15 @@ impl Session for MockCatalog {
         limit: u32,
         sort: Option<ItemSort>,
         filter: Option<&'a ItemFilter>,
-    ) -> BoxFuture<'a, Result<(Vec<Item>, u32), BackendError>> {
+    ) -> BoxFuture<'a, Result<LibraryPage, BackendError>> {
         self.sorted_asked
             .lock()
             .unwrap()
             .push((library.clone(), sort, filter.cloned()));
         let answer = match &self.sorted {
-            Some(sorted) => sorted(library, sort, filter).map(|whole| slice(whole, offset, limit)),
+            Some(sorted) => {
+                sorted(library, sort, filter).map(|whole| self.page(library, whole, offset, limit))
+            }
             None => Err(BackendError::Unsupported("items_sorted".into())),
         };
         Box::pin(async move { answer })
@@ -304,11 +368,12 @@ impl Session for MockCatalog {
     fn item_filter_values<'a>(
         &'a self,
         library: &'a LibraryId,
+        scope: Option<MetaScope>,
     ) -> BoxFuture<'a, Result<ItemFilterValues, BackendError>> {
-        let answer = self
-            .values
-            .get(library)
+        let scoped = scope.and_then(|s| self.scoped_values.get(&(library.clone(), s)));
+        let answer = scoped
             .cloned()
+            .or_else(|| self.values.lock().unwrap().get(library).cloned())
             .ok_or_else(|| BackendError::NotFound(library.to_string()));
         Box::pin(async move { answer })
     }
@@ -335,6 +400,27 @@ impl Session for MockCatalog {
             .cloned()
             .ok_or_else(|| BackendError::NotFound(id.to_string()));
         Box::pin(async move { answer })
+    }
+
+    fn show_episodes<'a>(
+        &'a self,
+        show: &'a MediaId,
+    ) -> BoxFuture<'a, Result<ShowEpisodes, BackendError>> {
+        let answer = self
+            .show_episodes
+            .get(show)
+            .cloned()
+            .ok_or_else(|| BackendError::Unsupported("show_episodes".into()));
+        Box::pin(async move { answer })
+    }
+
+    fn set_episode_order<'a>(
+        &'a self,
+        show: &'a MediaId,
+        order: EpisodeOrder,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        self.orders_set.lock().unwrap().push((show.clone(), order));
+        Box::pin(async { Ok(()) })
     }
 
     fn search_hits<'a>(
@@ -452,5 +538,6 @@ pub fn library(key: &str, kind: LibraryKind, title: &str) -> Library {
         title: title.into(),
         kind,
         server: None,
+        sources: Vec::new(),
     }
 }

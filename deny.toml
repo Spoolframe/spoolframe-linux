@@ -63,14 +63,10 @@ ignore = [
 [bans]
 multiple-versions = "allow"
 
-# crates.io, the SDK crates' too. The one git source is noq-proto's fix for
-# playback on a lossy link (PX-62, Cargo.toml's [patch.crates-io]).
+# crates.io only, the SDK crates' too.
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = [
   "https://github.com/rust-lang/crates.io-index",
-]
-allow-git = [
-  "https://github.com/n0-computer/noq",
 ]

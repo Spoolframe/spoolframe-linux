@@ -42,9 +42,7 @@ Make it again after any change to `Cargo.lock`, with
 python3 flatpak-cargo-generator.py Cargo.lock -o flatpak/cargo-sources.json
 ```
 
-Every crate comes from crates.io, except noq-proto from its git commit
-(Cargo.toml's `[patch.crates-io]`), which the generator checks out and
-vendors too.
+Every crate comes from crates.io.
 
 ## Permissions
 

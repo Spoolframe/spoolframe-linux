@@ -84,6 +84,39 @@ To see the app in plain libadwaita, as on a desktop where no theme of
 Spoolframe's is chosen, without changing your own settings or desktop
 theme: `scripts/adwaita.sh` (light) or `scripts/adwaita.sh dark`.
 
+## Logs and environment variables
+
+Where the log goes:
+
+- **Terminal, file or pipe:** if stderr goes to any of them (for example
+  `2>run.log`), the log goes there.
+- **Journal:** started from the desktop, a launcher usually sends stderr to
+  `/dev/null`. The log then goes to the journal, with no systemd unit
+  needed:
+
+  ```bash
+  journalctl --user -t spoolframe-linux
+  ```
+
+  Panics and GLib, GTK and GStreamer warnings go there too.
+- **File:** on a system without a journal, the log goes to
+  `$XDG_STATE_HOME/spoolframe-relm4/spoolframe-linux.log`
+  (`~/.local/state/…`).
+
+The log level is info. Use `-v` for debug or `-vv` for trace.
+
+Environment variables:
+
+| Variable | What it does |
+|---|---|
+| `SPOOLFRAME_LINUX_LOG` | A [tracing filter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html#directives) for the log. It overrides `-v`, for example `info,spoolframe_linux::playback=debug,spoolframe_client_sdk=debug`. |
+| `SPOOLFRAME_LINUX_LOG_FILE` | Sends the log, and everything else written to stderr, to this file, whatever stderr is. The app adds to the file. At start, a file over 10 MB is moved to `<file>.1`. |
+| `SPOOLFRAME_NO_SANDBOX` | When `1`, the app runs without its Landlock and seccomp confinement. For debugging only. |
+| `SPOOLFRAME_LINUX` | The binary `scripts/adwaita.sh` runs. The default is `target/release/spoolframe-linux`, then `spoolframe-linux` on the `PATH`. |
+
+The variables that only tests use, such as `SPOOLFRAME_TEST_*`, are
+described with the tests that read them.
+
 ## Installing on NixOS
 
 This flake has a NixOS module for the client:

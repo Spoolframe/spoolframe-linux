@@ -1,12 +1,13 @@
 //! The pages a card opens, laid out as in the UI mockups.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
 use adw::prelude::*;
 use spoolframe_linux_core::backend::{
-    ArtworkSize, ChosenTracks, PlaylistRef, Selection, TrackReason,
+    ArtworkSize, ChosenTracks, EpisodeOrder, PlaylistRef, Selection, TrackReason,
 };
 use spoolframe_linux_core::format;
 use spoolframe_types::{
@@ -14,6 +15,7 @@ use spoolframe_types::{
     Person, PersonRole, Season, Show,
 };
 
+use crate::show_order::{self, Entry, ShowKind};
 use crate::views::{self, Cards, Enqueue, Facts};
 
 const POSTER_LARGE: (i32, i32) = (220, 330);
@@ -93,6 +95,9 @@ pub struct Under<'a> {
     /// Whether the copy that plays can play now: not while its paired
     /// server is offline (States 1).
     pub playable: bool,
+    /// An episode's show's kind (P9-12): a Periodic show's episode is
+    /// named by its date, an anime's in absolute order by its number.
+    pub show_kind: &'a ShowKind,
 }
 
 /// What an album's page does with its tracks.
@@ -142,8 +147,29 @@ pub fn playable(
         download,
         notes,
         playable,
+        show_kind,
     } = under;
-    let facts = Facts::of(item);
+    let mut facts = Facts::of(item);
+    // A Periodic show's episode is named by when it aired, which the
+    // facts list anyway; an anime's in absolute order by its number.
+    if let Item::Episode(e) = item {
+        match show_kind {
+            ShowKind::Periodic => facts.detail = e.show_title.clone(),
+            ShowKind::Anime { .. } => {
+                facts.detail = Some(
+                    [
+                        e.show_title.clone(),
+                        Some(show_order::place(item, show_kind)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+                )
+            }
+            ShowKind::Regular => {}
+        }
+    }
     let (title, summary, cast) = match item {
         Item::Movie(m) => (m.title.clone(), m.summary.clone(), m.cast.as_slice()),
         Item::Episode(e) => (e.title.clone(), e.summary.clone(), e.cast.as_slice()),
@@ -161,7 +187,7 @@ pub fn playable(
     // An episode's place: the show and the season as links, then which
     // episode; a movie's context, if any, as a line.
     match item {
-        Item::Episode(e) => info.append(&breadcrumb(e, context, &cards.open)),
+        Item::Episode(e) => info.append(&breadcrumb(e, context, show_kind, &cards.open)),
         _ => {
             if let Some(context) = context {
                 info.append(&label(context, &["dim-label", "heading"]));
@@ -468,6 +494,7 @@ fn portrait(member: &CastMember, cards: &Cards) -> gtk::Overlay {
 fn breadcrumb(
     episode: &spoolframe_types::Episode,
     show: Option<&str>,
+    kind: &ShowKind,
     open: &views::Open,
 ) -> gtk::Box {
     let row = gtk::Box::builder().spacing(6).build();
@@ -491,16 +518,37 @@ fn breadcrumb(
     }
     row.append(&link(&show_title, show_item));
     row.append(&label("›", &["dim-label"]));
-    row.append(&link(
-        &views::season_name(episode.season),
-        views::season_of(episode),
-    ));
-    row.append(&label("›", &["dim-label"]));
-    row.append(&label(
-        &format!("Episode {}", episode.episode),
-        &["dim-label", "crumb"],
-    ));
+    match crumb_text(episode, kind) {
+        // A Periodic show's: the day, no season.
+        (day, None) => row.append(&label(&day, &["dim-label", "crumb"])),
+        (season, Some(last)) => {
+            row.append(&link(&season, views::season_of(episode)));
+            row.append(&label("›", &["dim-label"]));
+            row.append(&label(&last, &["dim-label", "crumb"]));
+        }
+    }
     row
+}
+
+/// The breadcrumb's end after the show: for a Periodic show only the day
+/// it aired ("24 Nov 2025"), with no season; otherwise the season, then
+/// "Episode 4", or an anime in absolute order's "Episode 29".
+pub(crate) fn crumb_text(
+    episode: &spoolframe_types::Episode,
+    kind: &ShowKind,
+) -> (String, Option<String>) {
+    let item = Item::Episode(episode.clone());
+    match (kind, episode.air_date) {
+        (ShowKind::Periodic, Some(date)) => (air_date(date), None),
+        (ShowKind::Anime { .. }, _) => (
+            views::season_name(episode.season),
+            Some(format!("Episode {}", show_order::place(&item, kind))),
+        ),
+        _ => (
+            views::season_name(episode.season),
+            Some(format!("Episode {}", episode.episode)),
+        ),
+    }
 }
 
 /// "Next episode": its still, "5. Title", and a chevron; it opens it.
@@ -919,6 +967,10 @@ fn play_button(
 /// The show page's seasons with their episodes, changed as they are marked.
 type Seasons = Rc<std::cell::RefCell<Vec<(Season, Vec<Item>)>>>;
 
+/// Names the episode Play or Resume starts as a show's kind does, an
+/// anime's as its order is switched.
+type PlayLabel = Rc<dyn Fn(&ShowKind)>;
+
 /// Draws a season again; set once the page has made its drawing.
 type Redraw = Rc<std::cell::RefCell<Option<Rc<dyn Fn(usize)>>>>;
 
@@ -927,10 +979,13 @@ type Redraw = Rc<std::cell::RefCell<Option<Rc<dyn Fn(usize)>>>>;
 pub struct ShowActions {
     pub play: Rc<dyn Fn(Item, Option<Duration>)>,
     pub set_watched: Rc<dyn Fn(MediaId, bool)>,
+    /// An anime's order switched to, kept on the server (P9-12).
+    pub set_order: Rc<dyn Fn(EpisodeOrder)>,
 }
 
 /// The playlists holding a show's episodes (PX-40), each a tab after its
 /// seasons that opens the playlist's own page.
+#[derive(Clone)]
 pub struct ShowPlaylists {
     /// In the server's order.
     pub refs: Vec<PlaylistRef>,
@@ -1005,10 +1060,9 @@ pub(crate) fn episode_code(item: &Item) -> String {
     }
 }
 
-/// A show, as on the LinuxShow board: its facts and Resume, then one
-/// season at a time under tabs, opening on `open` or the season of the
-/// episode up next. The playlists holding its episodes are tabs after the
-/// seasons, past a divider, each opening the playlist's own page (PX-40).
+/// A show, as on the LinuxShow board: its facts and Resume, then its
+/// episodes as its type lists them ([`ShowKind`]): by season under tabs,
+/// by year (Periodic), or by season or in absolute order (Anime).
 pub fn show(
     show: &Show,
     seasons: &[(Season, Vec<Item>)],
@@ -1016,9 +1070,10 @@ pub fn show(
     actions: ShowActions,
     playlists: Option<ShowPlaylists>,
     cards: &Cards,
+    kind: ShowKind,
 ) -> gtk::Widget {
     // The seasons as this page knows them. Marking something watched
-    // changes them here at once, as well as on the server, and the season
+    // changes them here at once, as well as on the server, and the list
     // showing is drawn again: the page does not reload.
     let model: Seasons = Rc::new(std::cell::RefCell::new(seasons.to_vec()));
     let current = Rc::new(Cell::new(0usize));
@@ -1037,6 +1092,7 @@ pub fn show(
                     again(current.get());
                 }
             }),
+            set_order: outer.set_order,
         })
     };
     let body = content();
@@ -1083,21 +1139,29 @@ pub fn show(
     }
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     let next = up_next(seasons).or_else(|| seasons.iter().flat_map(|(_, e)| e.first()).next());
+    // Play or Resume, and where: "S2 · E4", "24 Nov 2025", "29"; an
+    // anime's follows its order as it is switched.
+    let mut play_label: Option<PlayLabel> = None;
     if let Some(next) = next {
         let position = Facts::of(next).position();
         let word = if position.is_some() { "Resume" } else { "Play" };
+        let content = adw::ButtonContent::builder()
+            .icon_name(crate::icons::PLAY)
+            .label(format!("{word} {}", show_order::place(next, &kind)))
+            .build();
         let play = gtk::Button::builder()
-            .child(
-                &adw::ButtonContent::builder()
-                    .icon_name(crate::icons::PLAY)
-                    .label(format!("{word} {}", episode_code(next)))
-                    .build(),
-            )
+            .child(&content)
             .css_classes(["action", "suggested-action"])
             .build();
-        let (actions, next) = (actions.clone(), next.clone());
-        play.connect_clicked(move |_| (actions.play)(next.clone(), position));
+        {
+            let (actions, next) = (actions.clone(), next.clone());
+            play.connect_clicked(move |_| (actions.play)(next.clone(), position));
+        }
         buttons.append(&play);
+        let next = next.clone();
+        play_label = Some(Rc::new(move |kind: &ShowKind| {
+            content.set_label(&format!("{word} {}", show_order::place(&next, kind)));
+        }));
     }
     let all_watched = up_next(seasons).is_none();
     let mark = gtk::Button::builder()
@@ -1127,14 +1191,59 @@ pub fn show(
         body.append(&cast);
     }
 
-    // The tabs, one per season and one per playlist, and the picked
-    // season under them. A playlist's tab is never picked: it opens the
-    // playlist's page and leaves the season tab as it was.
-    let picked = first_tab(seasons, open);
-    let tab_list = show_tabs(
-        seasons,
-        playlists.as_ref().map_or(&[][..], |p| p.refs.as_slice()),
-    );
+    let lists = Lists {
+        model,
+        current,
+        redraw,
+        actions,
+        open: cards.open.clone(),
+        art: cards.art.clone(),
+        add: cards.add_to_playlist.clone(),
+    };
+    match kind {
+        ShowKind::Regular => body.append(&season_part(&lists, open, playlists)),
+        ShowKind::Periodic => body.append(&year_part(&lists, playlists)),
+        ShowKind::Anime { order, numbers } => body.append(&anime_part(
+            &lists,
+            open.cloned(),
+            playlists,
+            order,
+            numbers,
+            play_label,
+        )),
+    }
+    body.upcast()
+}
+
+/// What each way of listing a show's episodes draws from and acts with.
+#[derive(Clone)]
+struct Lists {
+    model: Seasons,
+    /// The tab showing, for a redraw.
+    current: Rc<Cell<usize>>,
+    /// Set by the part showing: it draws its list again.
+    redraw: Redraw,
+    actions: Rc<ShowActions>,
+    open: views::Open,
+    art: Option<Rc<crate::artwork::Art>>,
+    add: Option<views::AddToPlaylist>,
+}
+
+impl Lists {
+    fn list(&self, entries: &[Entry]) -> gtk::ListBox {
+        entry_list(
+            entries,
+            &self.actions,
+            &self.open,
+            self.art.as_ref(),
+            self.add.as_ref(),
+        )
+    }
+}
+
+/// A row of tabs that scrolls, with its ‹ ›: the box the tabs go in, and
+/// the line it sits in.
+fn tab_row() -> (gtk::Box, gtk::Box) {
     let tabs = gtk::Box::builder()
         .spacing(2)
         .halign(gtk::Align::Start)
@@ -1147,26 +1256,72 @@ pub fn show(
         .propagate_natural_height(true)
         .hexpand(true)
         .build();
-    let watched_count = label("", &["dim-label", "small-text"]);
-    let mark_season = gtk::Button::builder()
-        .css_classes(["row-button"])
-        .valign(gtk::Align::Center)
-        .build();
-    // The tabs get the page's width and the row's ‹ ›, so it shows
-    // there are more seasons than fit; how many are watched goes under.
+    // The tabs get the page's width and the row's ‹ ›, so it shows there
+    // are more than fit.
     crate::views::wheel_scrolls_row(&tab_scroller);
     let (back, forward) = crate::views::scroll_buttons(&tab_scroller);
     let tab_line = gtk::Box::builder().spacing(6).build();
     tab_line.append(&tab_scroller);
     tab_line.append(&back);
     tab_line.append(&forward);
+    (tabs, tab_line)
+}
+
+/// A tab of a row, one on at a time in the row `first` leads.
+fn tab(first: &mut Option<gtk::ToggleButton>, title: &str) -> gtk::ToggleButton {
+    let tab = gtk::ToggleButton::builder()
+        .label(title)
+        .css_classes(["season-tab"])
+        .build();
+    match first {
+        Some(first) => tab.set_group(Some(first)),
+        None => *first = Some(tab.clone()),
+    }
+    tab
+}
+
+fn part_box() -> gtk::Box {
+    gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(10)
+        .build()
+}
+
+/// One season at a time under tabs, opening on `open` or the season of
+/// the episode up next. The playlists holding its episodes are tabs after
+/// the seasons, past a divider, each opening the playlist's own page
+/// (PX-40).
+fn season_part(
+    lists: &Lists,
+    open: Option<&MediaId>,
+    playlists: Option<ShowPlaylists>,
+) -> gtk::Box {
+    let part = part_box();
+    // The tabs, one per season and one per playlist, and the picked
+    // season under them. A playlist's tab is never picked: it opens the
+    // playlist's page and leaves the season tab as it was.
+    let (picked, tab_list) = {
+        let seasons = lists.model.borrow();
+        let picked = first_tab(&seasons, open);
+        let tab_list = show_tabs(
+            &seasons,
+            playlists.as_ref().map_or(&[][..], |p| p.refs.as_slice()),
+        );
+        (picked, tab_list)
+    };
+    let (tabs, tab_line) = tab_row();
+    let watched_count = label("", &["dim-label", "small-text"]);
+    let mark_season = gtk::Button::builder()
+        .css_classes(["row-button"])
+        .valign(gtk::Align::Center)
+        .build();
     let season_line = gtk::Box::builder().spacing(12).build();
     watched_count.set_hexpand(true);
     season_line.append(&watched_count);
     season_line.append(&mark_season);
     // The season's own More: "Add Season N to a playlist…", for the one
     // picked.
-    let season_more = cards.add_to_playlist.as_ref().map(|_| {
+    let season_more = lists.add.as_ref().map(|_| {
         let button = gtk::MenuButton::builder()
             .icon_name(crate::icons::MORE)
             .tooltip_text("More")
@@ -1176,25 +1331,13 @@ pub fn show(
         season_line.append(&button);
         button
     });
-    let bar = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(10)
-        .build();
-    bar.append(&tab_line);
-    bar.append(&season_line);
-    body.append(&bar);
+    part.append(&tab_line);
+    part.append(&season_line);
     let list_slot = adw::Bin::builder().hexpand(true).build();
-    body.append(&list_slot);
+    part.append(&list_slot);
 
     let open_season: Rc<dyn Fn(usize)> = {
-        let (model, current, actions, cards_open, art, add) = (
-            model.clone(),
-            current.clone(),
-            actions.clone(),
-            cards.open.clone(),
-            cards.art.clone(),
-            cards.add_to_playlist.clone(),
-        );
+        let lists = lists.clone();
         let (watched_count, mark_season, list_slot) = (
             watched_count.clone(),
             mark_season.clone(),
@@ -1203,22 +1346,17 @@ pub fn show(
         let mark_handler: Rc<std::cell::RefCell<Option<gtk::glib::SignalHandlerId>>> =
             Rc::default();
         Rc::new(move |index| {
-            current.set(index);
-            let seasons = model.borrow();
+            lists.current.set(index);
+            let seasons = lists.model.borrow();
             let Some((season, episodes)) = seasons.get(index) else {
                 return;
             };
-            let total = episodes.len();
-            let seen = episodes
+            let all = episodes
                 .iter()
-                .filter(|e| matches!(e, Item::Episode(e) if e.playback.watched))
-                .count();
-            watched_count.set_label(&if seen == total {
-                format!("All {total} watched")
-            } else {
-                format!("{seen} of {total} watched")
-            });
-            let all = seen == total;
+                .all(|e| matches!(e, Item::Episode(e) if e.playback.watched));
+            watched_count.set_label(&show_order::watched_line(
+                &episodes.iter().collect::<Vec<_>>(),
+            ));
             mark_season.set_label(if all {
                 "Mark season as unwatched"
             } else {
@@ -1227,50 +1365,32 @@ pub fn show(
             if let Some(old) = mark_handler.borrow_mut().take() {
                 mark_season.disconnect(old);
             }
-            let (actions_, id) = (actions.clone(), season.id.clone());
+            let (actions_, id) = (lists.actions.clone(), season.id.clone());
             mark_handler.replace(Some(
                 mark_season.connect_clicked(move |_| (actions_.set_watched)(id.clone(), !all)),
             ));
             if let Some(more) = &season_more
-                && let Some(entry) = views::add_entry(&Item::Season(season.clone()), add.as_ref())
+                && let Some(entry) =
+                    views::add_entry(&Item::Season(season.clone()), lists.add.as_ref())
             {
                 let popover = views::menu_popover(vec![vec![entry]]);
                 popover.set_halign(gtk::Align::Fill);
                 more.set_popover(Some(&popover));
             }
-            list_slot.set_child(Some(&episode_list(
-                episodes,
-                &actions,
-                &cards_open,
-                art.as_ref(),
-                add.as_ref(),
-            )));
+            list_slot.set_child(Some(&lists.list(&show_order::season_entries(episodes))));
         })
     };
-    redraw.replace(Some(open_season.clone()));
+    lists.redraw.replace(Some(open_season.clone()));
     let open_playlist = playlists.map(|p| p.open);
     let divider = divider_before(&tab_list);
     let mut first: Option<gtk::ToggleButton> = None;
     for (index, (title, tab_of)) in tab_list.iter().enumerate() {
         if divider == Some(index) {
-            tabs.append(
-                &gtk::Separator::builder()
-                    .orientation(gtk::Orientation::Vertical)
-                    .valign(gtk::Align::Center)
-                    .css_classes(["tab-divider"])
-                    .build(),
-            );
+            tabs.append(&tab_divider());
         }
         match tab_of {
             ShowTab::Season(n) => {
-                let tab = gtk::ToggleButton::builder()
-                    .label(title)
-                    .css_classes(["season-tab"])
-                    .build();
-                match &first {
-                    Some(first) => tab.set_group(Some(first)),
-                    None => first = Some(tab.clone()),
-                }
+                let tab = tab(&mut first, title);
                 tab.set_active(Some(*n) == picked);
                 let (open_season, n) = (open_season.clone(), *n);
                 tab.connect_toggled(move |tab| {
@@ -1280,39 +1400,330 @@ pub fn show(
                 });
                 tabs.append(&tab);
             }
-            // A small teal list-music icon before the name tells a
-            // playlist from a season.
-            // Its cover instead, where the server sends one (PX-53).
             ShowTab::Playlist(playlist) => {
-                let content = gtk::Box::builder().spacing(6).build();
-                match (&playlist.artwork, &cards.art) {
-                    (Some(_), Some(art)) => content.append(&crate::playlists::picture(
-                        &playlist.id,
-                        playlist.builtin,
-                        playlist.artwork.as_ref(),
-                        Some(art),
-                        18,
-                    )),
-                    _ => content.append(&gtk::Image::from_icon_name(crate::icons::PLAYLISTS)),
-                }
-                content.append(&gtk::Label::new(Some(title)));
-                let tab = gtk::Button::builder()
-                    .child(&content)
-                    .tooltip_text("Playlist · opens the whole playlist")
-                    .css_classes(["season-tab", "playlist-tab"])
-                    .build();
-                if let Some(open) = &open_playlist {
-                    let (open, id) = (open.clone(), playlist.id.clone());
-                    tab.connect_clicked(move |_| open(id.clone()));
-                }
-                tabs.append(&tab);
+                tabs.append(&playlist_tab(
+                    playlist,
+                    lists.art.as_ref(),
+                    open_playlist.as_ref(),
+                ));
             }
         }
     }
     if let Some(picked) = picked {
         open_season(picked);
     }
-    body.upcast()
+    part
+}
+
+/// How many years a Periodic show has tabs for; older ones are under
+/// "Earlier…".
+const SHOWN_YEARS: usize = 4;
+
+/// The thin divider before a show's playlist tabs.
+fn tab_divider() -> gtk::Separator {
+    gtk::Separator::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .valign(gtk::Align::Center)
+        .css_classes(["tab-divider"])
+        .build()
+}
+
+/// A playlist's tab after a show's seasons or years: its cover where the
+/// server sends one (PX-53), else a small list-music icon, then its
+/// name; it opens the playlist's own page.
+fn playlist_tab(
+    playlist: &PlaylistRef,
+    art: Option<&Rc<crate::artwork::Art>>,
+    open: Option<&Rc<dyn Fn(String)>>,
+) -> gtk::Button {
+    let content = gtk::Box::builder().spacing(6).build();
+    match (&playlist.artwork, art) {
+        (Some(_), Some(art)) => content.append(&crate::playlists::picture(
+            &playlist.id,
+            playlist.builtin,
+            playlist.artwork.as_ref(),
+            Some(art),
+            18,
+        )),
+        _ => content.append(&gtk::Image::from_icon_name(crate::icons::PLAYLISTS)),
+    }
+    content.append(&gtk::Label::new(Some(&playlist.name)));
+    let tab = gtk::Button::builder()
+        .child(&content)
+        .tooltip_text("Playlist · opens the whole playlist")
+        .css_classes(["season-tab", "playlist-tab"])
+        .build();
+    if let Some(open) = open {
+        let (open, id) = (open.clone(), playlist.id.clone());
+        tab.connect_clicked(move |_| open(id.clone()));
+    }
+    tab
+}
+
+/// A Periodic show (LinuxShowTypes, left): a tab per year it aired, the
+/// newest four, then "Earlier…" with the older ones; each year lists its
+/// episodes newest first by the day they aired, their title (often the
+/// guest) under it, and can be marked watched as a whole. The playlists
+/// holding its episodes are tabs after the years, past a divider.
+fn year_part(lists: &Lists, playlists: Option<ShowPlaylists>) -> gtk::Box {
+    let part = part_box();
+    let (tabs, tab_line) = tab_row();
+    let watched_count = label("", &["dim-label", "small-text"]);
+    watched_count.set_hexpand(true);
+    let mark_year = gtk::Button::builder()
+        .css_classes(["row-button"])
+        .valign(gtk::Align::Center)
+        .build();
+    let line = gtk::Box::builder().spacing(12).build();
+    line.append(&watched_count);
+    line.append(&label("Newest first", &["dim-label", "small-text"]));
+    line.append(&mark_year);
+    let list_slot = adw::Bin::builder().hexpand(true).build();
+    part.append(&tab_line);
+    part.append(&line);
+    part.append(&list_slot);
+    let open_year: Rc<dyn Fn(usize)> = {
+        let (lists, watched_count, list_slot, mark_year) = (
+            lists.clone(),
+            watched_count.clone(),
+            list_slot.clone(),
+            mark_year.clone(),
+        );
+        let mark_handler: Rc<std::cell::RefCell<Option<gtk::glib::SignalHandlerId>>> =
+            Rc::default();
+        Rc::new(move |index| {
+            lists.current.set(index);
+            let years = show_order::years(&lists.model.borrow());
+            let Some((_, episodes)) = years.get(index) else {
+                return;
+            };
+            let all = episodes
+                .iter()
+                .all(|e| matches!(e, Item::Episode(e) if e.playback.watched));
+            watched_count.set_label(&show_order::watched_line(
+                &episodes.iter().collect::<Vec<_>>(),
+            ));
+            mark_year.set_label(if all {
+                "Mark year as unwatched"
+            } else {
+                "Mark year as watched"
+            });
+            if let Some(old) = mark_handler.borrow_mut().take() {
+                mark_year.disconnect(old);
+            }
+            let ids: Vec<MediaId> = episodes.iter().map(|e| e.id().clone()).collect();
+            let lists_ = lists.clone();
+            mark_handler.replace(Some(mark_year.connect_clicked(move |_| {
+                // Each episode is marked; the list is drawn again once.
+                let again = lists_.redraw.take();
+                for id in &ids {
+                    (lists_.actions.set_watched)(id.clone(), !all);
+                }
+                lists_.redraw.replace(again.clone());
+                if let Some(again) = again {
+                    again(lists_.current.get());
+                }
+            })));
+            list_slot.set_child(Some(&lists.list(&show_order::dated_entries(episodes))));
+        })
+    };
+    lists.redraw.replace(Some(open_year.clone()));
+    let mut first: Option<gtk::ToggleButton> = None;
+    let years = show_order::years(&lists.model.borrow());
+    let mut shown_tabs: Vec<gtk::ToggleButton> = Vec::new();
+    for (index, (year, _)) in years.iter().enumerate().take(SHOWN_YEARS) {
+        let tab = tab(&mut first, year);
+        tab.set_active(index == 0);
+        let open_year = open_year.clone();
+        tab.connect_toggled(move |tab| {
+            if tab.is_active() {
+                open_year(index);
+            }
+        });
+        tabs.append(&tab);
+        shown_tabs.push(tab);
+    }
+    if years.len() > SHOWN_YEARS {
+        tabs.append(&earlier_tab(
+            &mut first,
+            &years[SHOWN_YEARS..]
+                .iter()
+                .map(|(y, _)| y.clone())
+                .collect::<Vec<_>>(),
+            &open_year,
+            &shown_tabs,
+            &lists.current,
+        ));
+    }
+    if let Some(playlists) = playlists.filter(|p| !p.refs.is_empty()) {
+        tabs.append(&tab_divider());
+        for playlist in &playlists.refs {
+            tabs.append(&playlist_tab(
+                playlist,
+                lists.art.as_ref(),
+                Some(&playlists.open),
+            ));
+        }
+    }
+    if !years.is_empty() {
+        open_year(0);
+    }
+    part
+}
+
+/// "Earlier…": a tab with the years past the first four in a menu. One
+/// picked shows and names the tab ("2014 ▾"); the menu closed with none
+/// picked goes back to the year showing.
+fn earlier_tab(
+    first: &mut Option<gtk::ToggleButton>,
+    older: &[String],
+    open_year: &Rc<dyn Fn(usize)>,
+    shown_tabs: &[gtk::ToggleButton],
+    current: &Rc<Cell<usize>>,
+) -> gtk::ToggleButton {
+    let earlier = tab(first, "Earlier…");
+    let column = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .build();
+    let popover = gtk::Popover::builder()
+        .child(&column)
+        .css_classes(["menu"])
+        .build();
+    popover.set_parent(&earlier);
+    for (n, year) in older.iter().enumerate() {
+        let button = gtk::Button::builder()
+            .label(year)
+            .css_classes(["flat"])
+            .build();
+        let index = SHOWN_YEARS + n;
+        let (open_year, popover, earlier, year) = (
+            open_year.clone(),
+            popover.clone(),
+            earlier.clone(),
+            year.clone(),
+        );
+        button.connect_clicked(move |_| {
+            open_year(index);
+            earlier.set_label(&format!("{year} ▾"));
+            popover.popdown();
+        });
+        column.append(&button);
+    }
+    // Clicked, not toggled: a tab already on is not toggled again.
+    {
+        let popover = popover.clone();
+        earlier.connect_clicked(move |_| popover.popup());
+    }
+    // The menu goes with the tab.
+    {
+        let popover = popover.clone();
+        earlier.connect_destroy(move |_| popover.unparent());
+    }
+    {
+        let (shown_tabs, current, earlier) =
+            (shown_tabs.to_vec(), current.clone(), earlier.clone());
+        popover.connect_closed(move |_| {
+            if let Some(tab) = shown_tabs.get(current.get()) {
+                tab.set_active(true);
+                earlier.set_label("Earlier…");
+            }
+        });
+    }
+    earlier
+}
+
+/// An anime in absolute order: one list numbered across the regular
+/// seasons, a divider where each season starts, how many are watched.
+fn absolute_part(lists: &Lists, numbers: &Rc<HashMap<MediaId, u32>>) -> gtk::Box {
+    let part = part_box();
+    let watched_count = label("", &["dim-label", "small-text"]);
+    watched_count.set_halign(gtk::Align::Start);
+    let list_slot = adw::Bin::builder().hexpand(true).build();
+    part.append(&watched_count);
+    part.append(&list_slot);
+    let draw: Rc<dyn Fn(usize)> = {
+        let (lists, numbers) = (lists.clone(), numbers.clone());
+        let (watched_count, list_slot) = (watched_count.clone(), list_slot.clone());
+        Rc::new(move |_| {
+            let entries = show_order::absolute_entries(&lists.model.borrow(), &numbers);
+            let episodes: Vec<&Item> = entries
+                .iter()
+                .filter_map(|e| match e {
+                    Entry::Episode { item, .. } => Some(&**item),
+                    Entry::Divider(_) => None,
+                })
+                .collect();
+            watched_count.set_label(&show_order::watched_line(&episodes));
+            list_slot.set_child(Some(&lists.list(&entries)));
+        })
+    };
+    lists.redraw.replace(Some(draw.clone()));
+    draw(0);
+    part
+}
+
+/// An anime (LinuxShowTypes, right): Seasons | Absolute order, opening
+/// in the order the user reads it in; a switch is kept on the server, and
+/// Play or Resume names the episode as the order does.
+fn anime_part(
+    lists: &Lists,
+    open: Option<MediaId>,
+    playlists: Option<ShowPlaylists>,
+    order: EpisodeOrder,
+    numbers: HashMap<MediaId, u32>,
+    play_label: Option<PlayLabel>,
+) -> gtk::Box {
+    let part = part_box();
+    let switch = gtk::Box::builder()
+        .css_classes(["linked", "episode-order"])
+        .halign(gtk::Align::Start)
+        .build();
+    switch.update_property(&[gtk::accessible::Property::Label("Episode order")]);
+    let slot = adw::Bin::builder().hexpand(true).build();
+    part.append(&switch);
+    part.append(&slot);
+    let numbers = Rc::new(numbers);
+    let draw: Rc<dyn Fn(EpisodeOrder)> = {
+        let (lists, slot, numbers) = (lists.clone(), slot.clone(), numbers.clone());
+        Rc::new(move |order| {
+            let shown = match order {
+                EpisodeOrder::Absolute => absolute_part(&lists, &numbers),
+                _ => season_part(&lists, open.as_ref(), playlists.clone()),
+            };
+            slot.set_child(Some(&shown));
+        })
+    };
+    let mut first: Option<gtk::ToggleButton> = None;
+    for (choice, title) in [
+        (EpisodeOrder::Seasons, "Seasons"),
+        (EpisodeOrder::Absolute, "Absolute order"),
+    ] {
+        let toggle = tab(&mut first, title);
+        toggle.set_active(choice == order);
+        let (draw, set_order, numbers, play_label) = (
+            draw.clone(),
+            lists.actions.set_order.clone(),
+            numbers.clone(),
+            play_label.clone(),
+        );
+        toggle.connect_toggled(move |toggle| {
+            if !toggle.is_active() {
+                return;
+            }
+            draw(choice);
+            set_order(choice);
+            if let Some(play_label) = &play_label {
+                play_label(&ShowKind::Anime {
+                    order: choice,
+                    numbers: (*numbers).clone(),
+                });
+            }
+        });
+        switch.append(&toggle);
+    }
+    draw(order);
+    part
 }
 
 /// Marks `id` watched or not in the page's copy: the whole show when it is
@@ -1335,10 +1746,12 @@ fn mark_in(seasons: &mut [(Season, Vec<Item>)], id: &MediaId, watched: bool) {
     }
 }
 
-/// A season's episodes: a thumbnail with its progress, "4. Title", how
-/// far along, a check when watched; right-click to play or mark it.
-fn episode_list(
-    episodes: &[Item],
+/// An episode list: each row a thumbnail with its progress, its title
+/// ("4. Title", "Wed 26 Nov 2025", "29. Title"), what leads its line
+/// under before how far along, a check when watched; right-click to play
+/// or mark it. A divider row names where a season starts.
+fn entry_list(
+    entries: &[Entry],
     actions: &Rc<ShowActions>,
     open: &views::Open,
     art: Option<&Rc<crate::artwork::Art>>,
@@ -1348,7 +1761,26 @@ fn episode_list(
         .selection_mode(gtk::SelectionMode::None)
         .css_classes(["boxed-list", "episode-list"])
         .build();
-    for episode in episodes {
+    for entry in entries {
+        let (episode, title, lead) = match entry {
+            Entry::Divider(name) => {
+                let row = gtk::ListBoxRow::builder()
+                    .activatable(false)
+                    .selectable(false)
+                    .css_classes(["episode-divider"])
+                    .build();
+                row.set_child(Some(
+                    &gtk::Label::builder()
+                        .label(name)
+                        .xalign(0.0)
+                        .css_classes(["heading", "dim-label"])
+                        .build(),
+                ));
+                list.append(&row);
+                continue;
+            }
+            Entry::Episode { item, title, lead } => (&**item, title, lead),
+        };
         let Item::Episode(e) = episode else { continue };
         let facts = Facts::of(episode);
         let position = facts.position();
@@ -1358,12 +1790,17 @@ fn episode_list(
             (Some(length), None, _) => format::length(length),
             (None, _, _) => String::new(),
         };
+        let subtitle = match lead {
+            Some(lead) if status.is_empty() => lead.clone(),
+            Some(lead) => format!("{lead} · {status}"),
+            None => status,
+        };
         let row = adw::ActionRow::builder()
             .use_markup(false)
             .activatable(true)
             .build();
-        row.set_title(&format!("{}. {}", e.episode, e.title));
-        row.set_subtitle(&status);
+        row.set_title(title);
+        row.set_subtitle(&subtitle);
         if position.is_some() && !e.playback.watched {
             row.add_css_class("in-progress");
         }
@@ -2063,8 +2500,229 @@ mod tests {
         assert_eq!(first_tab(&seasons, None), Some(1));
     }
 
+    /// An episode page's breadcrumb: a Periodic show's day with no
+    /// season, an anime's number in absolute order, else its number.
+    #[test]
+    fn the_breadcrumb_names_the_episode_as_its_show_s_kind_does() {
+        let Item::Episode(mut e) = episode(2, 1, None, false) else {
+            unreachable!("an episode");
+        };
+        e.air_date = CalendarDate::new(2018, 11, 11);
+        let numbers = [(e.id.clone(), 26)].into_iter().collect();
+        let absolute = ShowKind::Anime {
+            order: EpisodeOrder::Absolute,
+            numbers,
+        };
+        assert_eq!(
+            [
+                crumb_text(&e, &ShowKind::Periodic),
+                crumb_text(&e, &absolute),
+                crumb_text(&e, &ShowKind::Regular),
+            ],
+            [
+                ("11 Nov 2018".to_owned(), None),
+                ("Season 2".to_owned(), Some("Episode 26".to_owned())),
+                ("Season 2".to_owned(), Some("Episode 1".to_owned())),
+            ]
+        );
+    }
+
     #[test]
     fn a_show_without_seasons_opens_no_tab_not_a_playlist() {
         assert_eq!(first_tab(&[], None), None);
+    }
+
+    /// Every widget under `root` of type `W`.
+    fn all<W: IsA<gtk::Widget>>(root: &gtk::Widget) -> Vec<W> {
+        let mut found = Vec::new();
+        if let Some(w) = root.downcast_ref::<W>() {
+            found.push(w.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            found.extend(all::<W>(&c));
+            child = c.next_sibling();
+        }
+        found
+    }
+
+    fn test_show(title: &str) -> Show {
+        Show {
+            id: id(MediaKind::Show, "show"),
+            title: title.into(),
+            year: None,
+            summary: None,
+            artwork: Vec::new(),
+            content_rating: None,
+            genres: Vec::new(),
+            season_count: None,
+            cast: Vec::new(),
+            last_aired: None,
+            merge: Default::default(),
+        }
+    }
+
+    fn test_cards() -> Cards {
+        Cards {
+            open: Rc::new(|_| {}),
+            art: None,
+            set_watched: None,
+            hide: None,
+            enqueue: None,
+            open_person: None,
+            add_to_playlist: None,
+            hearts: None,
+            servers: Default::default(),
+            shows: Default::default(),
+        }
+    }
+
+    /// A Periodic show of six years: the newest four are tabs, then
+    /// "Earlier…"; its playlist is a tab after them; marking the year
+    /// shown marks each of its episodes.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_periodic_show_tabs_four_years_then_earlier_and_marks_a_year() {
+        gtk::init().unwrap();
+        adw::init().unwrap();
+        let aired = |season: u32, n: u32, year: u16| {
+            let Item::Episode(mut e) = episode(season, n, None, false) else {
+                unreachable!("an episode");
+            };
+            e.air_date = CalendarDate::new(year, 6, n as u8);
+            Item::Episode(e)
+        };
+        let seasons = vec![(
+            season(1),
+            (2013..=2018)
+                .enumerate()
+                .flat_map(|(i, year)| {
+                    [
+                        aired(1, 2 * i as u32 + 1, year),
+                        aired(1, 2 * i as u32 + 2, year),
+                    ]
+                })
+                .collect(),
+        )];
+        let marked: Rc<RefCell<Vec<MediaId>>> = Rc::default();
+        let actions = ShowActions {
+            play: Rc::new(|_, _| {}),
+            set_watched: {
+                let marked = marked.clone();
+                Rc::new(move |id, _| marked.borrow_mut().push(id))
+            },
+            set_order: Rc::new(|_| {}),
+        };
+        let playlists = ShowPlaylists {
+            refs: vec![PlaylistRef {
+                id: "week".into(),
+                name: "Week by week".into(),
+                owner_kind: spoolframe_linux_core::backend::PlaylistOwnerKind::Mine,
+                builtin: None,
+                owner_name: None,
+                artwork: None,
+            }],
+            open: Rc::new(|_| {}),
+        };
+        let page = super::show(
+            &test_show("The Great War"),
+            &seasons,
+            None,
+            actions,
+            Some(playlists),
+            &test_cards(),
+            ShowKind::Periodic,
+        );
+        let tabs: Vec<String> = all::<gtk::ToggleButton>(&page)
+            .iter()
+            .filter_map(|t| t.label().map(|l| l.to_string()))
+            .collect();
+        assert_eq!(tabs, ["2018", "2017", "2016", "2015", "Earlier…"]);
+        assert!(
+            all::<gtk::Button>(&page)
+                .iter()
+                .any(|b| b.has_css_class("playlist-tab"))
+        );
+        let mark = all::<gtk::Button>(&page)
+            .into_iter()
+            .find(|b| b.label().as_deref() == Some("Mark year as watched"))
+            .unwrap();
+        mark.emit_clicked();
+        assert_eq!(marked.borrow().len(), 2);
+    }
+
+    /// An anime opens in Seasons; switching to Absolute order keeps the
+    /// choice on the server, lists the episodes by their numbers, and
+    /// Resume names the episode by its number.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn switching_an_anime_to_absolute_order_keeps_it_and_renumbers_resume() {
+        gtk::init().unwrap();
+        adw::init().unwrap();
+        let show = Show {
+            id: id(MediaKind::Show, "show"),
+            title: "Re:ZERO".into(),
+            year: None,
+            summary: None,
+            artwork: Vec::new(),
+            content_rating: None,
+            genres: Vec::new(),
+            season_count: None,
+            cast: Vec::new(),
+            last_aired: None,
+            merge: Default::default(),
+        };
+        let seasons = vec![
+            (season(1), vec![episode(1, 1, None, true)]),
+            (season(2), vec![episode(2, 1, Some(60), false)]),
+        ];
+        let numbers: HashMap<MediaId, u32> = [("s1e1", 1), ("s2e1", 2)]
+            .into_iter()
+            .map(|(key, n)| (id(MediaKind::Episode, key), n))
+            .collect();
+        let orders: Rc<RefCell<Vec<EpisodeOrder>>> = Rc::default();
+        let actions = ShowActions {
+            play: Rc::new(|_, _| {}),
+            set_watched: Rc::new(|_, _| {}),
+            set_order: {
+                let orders = orders.clone();
+                Rc::new(move |o| orders.borrow_mut().push(o))
+            },
+        };
+        let cards = Cards {
+            open: Rc::new(|_| {}),
+            art: None,
+            set_watched: None,
+            hide: None,
+            enqueue: None,
+            open_person: None,
+            add_to_playlist: None,
+            hearts: None,
+            servers: Default::default(),
+            shows: Default::default(),
+        };
+        let kind = ShowKind::Anime {
+            order: EpisodeOrder::Seasons,
+            numbers,
+        };
+        let page = super::show(&show, &seasons, None, actions, None, &cards, kind);
+        let resume = || {
+            all::<adw::ButtonContent>(&page)
+                .first()
+                .map(|c| c.label().to_string())
+        };
+        assert_eq!(resume().as_deref(), Some("Resume S2 · E1"));
+        let absolute = all::<gtk::ToggleButton>(&page)
+            .into_iter()
+            .find(|t| t.label().as_deref() == Some("Absolute order"))
+            .unwrap();
+        absolute.set_active(true);
+        assert_eq!(*orders.borrow(), [EpisodeOrder::Absolute]);
+        assert_eq!(resume().as_deref(), Some("Resume 2"));
+        let titles: Vec<String> = all::<adw::ActionRow>(&page)
+            .iter()
+            .map(|r| r.title().to_string())
+            .collect();
+        assert_eq!(titles, ["1. Episode 1", "2. Episode 1"]);
     }
 }

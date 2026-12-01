@@ -553,6 +553,8 @@ pub enum Msg {
     /// Tracks of a known album to the play queue.
     EnqueueTracks(Vec<Item>, Option<Album>, Enqueue),
     SetWatched(MediaId, bool),
+    /// An anime read in this order from now on, on every device.
+    SetEpisodeOrder(MediaId, spoolframe_linux_core::backend::EpisodeOrder),
     /// Likes (`true`) or un-likes tracks or albums (PX-43); the hearts as
     /// they were before the tap, for a refusal.
     Like(Vec<MediaId>, spoolframe_client_sdk::Pending),
@@ -685,26 +687,39 @@ pub enum Loaded {
     Libraries(Result<Vec<Library>, BackendError>),
     /// Home, with what was played lately: the server's row, or the albums
     /// of the tracks played (PX-52); none when it could not be had.
-    Home(Result<(HomeScreen, Recent), BackendError>),
+    /// Home, the Recently played row, and the kinds of the shows its
+    /// episodes are of (P9-12).
+    Home(
+        Result<
+            (
+                HomeScreen,
+                Recent,
+                std::collections::HashMap<MediaId, crate::show_order::ShowKind>,
+            ),
+            BackendError,
+        >,
+    ),
     Person(Box<Person>, Result<(Vec<Item>, u32), BackendError>),
     /// A movie or episode, what it belongs to (an episode's show), and its
     /// tracks for the pickers; the playlists holding it, and where it is
     /// from with its title's copies (P8-05).
     Playable(
         Item,
-        Option<String>,
+        (Option<String>, crate::show_order::ShowKind),
         Result<MediaTracks, BackendError>,
         Option<ChosenTracks>,
         Option<Box<Item>>,
         (Vec<PlaylistRef>, Option<Box<Copies>>),
     ),
-    /// A show, its seasons with their episodes, and the season to open on
-    /// ("Go to season"), if one was asked for.
+    /// A show, its seasons with their episodes, the season to open on
+    /// ("Go to season"), if one was asked for, the playlists holding
+    /// it, and how its type lists the episodes (P9-12).
     Show(
         Show,
         Result<Vec<SeasonEpisodes>, BackendError>,
         Option<MediaId>,
         Vec<PlaylistRef>,
+        crate::show_order::ShowKind,
     ),
     Artist(Artist, Result<Vec<Item>, BackendError>, Vec<PlaylistRef>),
     /// An album, its artist's name and its tracks, the playlists holding
@@ -809,7 +824,7 @@ impl Loaded {
     fn opened(&self) -> Option<&MediaId> {
         match self {
             Loaded::Playable(item, ..) => Some(item.id()),
-            Loaded::Show(show, _, open, _) => Some(open.as_ref().unwrap_or(&show.id)),
+            Loaded::Show(show, _, open, ..) => Some(open.as_ref().unwrap_or(&show.id)),
             Loaded::Artist(artist, ..) => Some(&artist.id),
             Loaded::Album(album, ..) => Some(&album.id),
             _ => None,
@@ -824,7 +839,7 @@ impl Loaded {
             | Loaded::Libraries(Err(e))
             | Loaded::Home(Err(e))
             | Loaded::Person(_, Err(e))
-            | Loaded::Show(_, Err(e), _, _)
+            | Loaded::Show(_, Err(e), ..)
             | Loaded::Artist(_, Err(e), _)
             | Loaded::Album(_, Err(e), _, _)
             | Loaded::Liked(Err(e), _)
@@ -1253,6 +1268,7 @@ impl Component for App {
                 add_to_playlist: None,
                 hearts: None,
                 servers: Default::default(),
+                shows: Default::default(),
             }),
             connection_watch: None,
             sign_out_watch: None,
@@ -1844,6 +1860,8 @@ impl Component for App {
                 let Some(page) = widgets.search.clone() else {
                     return;
                 };
+                // Only scopes of the libraries this person sees (P9-12).
+                page.offer(&library_kinds(&self.libraries));
                 // The field sits in the header bar while search shows.
                 widgets.root_header.set_title_widget(Some(&page.head));
                 widgets.content.append(&page.widget);
@@ -2613,6 +2631,14 @@ impl Component for App {
                     Loaded::WatchChanged(done)
                 });
             }
+            Msg::SetEpisodeOrder(show, order) => {
+                let Some(session) = self.session.clone() else {
+                    return;
+                };
+                self.command(&sender, async move {
+                    Loaded::Saved(session.set_episode_order(&show, order).await)
+                });
+            }
             Msg::ConnectionChanged(state) => show_connection(widgets, self.server.as_ref(), &state),
             Msg::RememberTracks(id, selection) => {
                 let Some(session) = self.session.clone() else {
@@ -3235,6 +3261,26 @@ impl Component for App {
                 }
                 self.libraries = libraries;
                 self.fill_sidebar(widgets);
+                if let Some(search) = &widgets.search {
+                    search.offer(&library_kinds(&self.libraries));
+                }
+                // The library open: gone, the window goes to Home; else its
+                // sources and filters follow the sharing (P9-12).
+                if self.root == Root::Library
+                    && let Some(open) = &self.library
+                {
+                    match still_listed(open, &self.libraries) {
+                        false => {
+                            widgets.sidebar.select(&Row::Home);
+                            sender.input(Msg::Select(Row::Home));
+                        }
+                        true => {
+                            if let Some(cache) = &self.library_cache {
+                                cache.refresh_shown();
+                            }
+                        }
+                    }
+                }
             }
             // Signed in, but the admin has not finished setup: its own
             // page, where the library would be.
@@ -3246,7 +3292,8 @@ impl Component for App {
                 widgets.screens.set_visible_child_name("not-set-up");
             }
             Loaded::Libraries(Err(e)) => show_error(widgets, "Home", &e, home_again(&sender)),
-            Loaded::Home(Ok((home, recent))) => {
+            Loaded::Home(Ok((home, recent, kinds))) => {
+                cards.shows.learn(kinds);
                 let mut rows = Vec::new();
                 // A row with nothing in it is left out, not shown empty.
                 if !home.continue_watching.is_empty() {
@@ -3337,10 +3384,26 @@ impl Component for App {
                 ),
             ),
             Loaded::Person(person, Err(e)) => push_error(widgets, &person.name, &e, None),
-            Loaded::Playable(item, context, tracks, chosen, next, (refs, copies)) => {
-                // An episode's page is titled with its season, as designed.
+            Loaded::Playable(item, (context, kind), tracks, chosen, next, (refs, copies)) => {
+                // An episode names itself as its show's kind says, here
+                // and on the cards from now on.
+                if let Item::Episode(e) = &item {
+                    cards
+                        .shows
+                        .learn(std::iter::once((e.show_id.clone(), kind)).collect());
+                }
+                // An episode's page is titled with its season, as designed;
+                // a Periodic show's with its show, never a season.
                 let title = match &item {
-                    Item::Episode(e) => views::season_name(e.season),
+                    Item::Episode(e) => {
+                        match (cards.shows.of(&e.show_id), &e.show_title, &context) {
+                            (crate::show_order::ShowKind::Periodic, Some(show), _)
+                            | (crate::show_order::ShowKind::Periodic, None, Some(show)) => {
+                                show.clone()
+                            }
+                            _ => views::season_name(e.season),
+                        }
+                    }
                     other => views::Facts::of(other).title,
                 };
                 // The page opens without pickers if the tracks cannot be
@@ -3419,6 +3482,10 @@ impl Component for App {
                 if let Some(download) = &download {
                     download.show(crate::downloads::for_item(&self.downloads, &id));
                 }
+                let kind_shown = match &item {
+                    Item::Episode(e) => cards.shows.of(&e.show_id),
+                    _ => Default::default(),
+                };
                 let body = pages::playable(
                     &item,
                     context.as_deref(),
@@ -3431,6 +3498,7 @@ impl Component for App {
                         download: download.as_deref(),
                         notes: notes.as_ref().map(|n| n.upcast_ref()),
                         playable,
+                        show_kind: &kind_shown,
                     },
                     cards,
                 );
@@ -3439,7 +3507,10 @@ impl Component for App {
                 self.item_downloads.retain(|d| d.in_window());
                 self.item_downloads.extend(download);
             }
-            Loaded::Show(show, Ok(seasons), open, refs) => {
+            Loaded::Show(show, Ok(seasons), open, refs, kind) => {
+                cards
+                    .shows
+                    .learn(std::iter::once((show.id.clone(), kind.clone())).collect());
                 let actions = pages::ShowActions {
                     play: {
                         let sender = sender.clone();
@@ -3453,6 +3524,10 @@ impl Component for App {
                         let sender = sender.clone();
                         Rc::new(move |id, watched| sender.input(Msg::SetWatched(id, watched)))
                     },
+                    set_order: {
+                        let (sender, id) = (sender.clone(), show.id.clone());
+                        Rc::new(move |order| sender.input(Msg::SetEpisodeOrder(id.clone(), order)))
+                    },
                 };
                 let body = pages::show(
                     &show,
@@ -3461,6 +3536,7 @@ impl Component for App {
                     actions,
                     self.playlist_tabs(&refs, &sender),
                     cards,
+                    kind,
                 );
                 self.push_item(
                     widgets,
@@ -4133,6 +4209,7 @@ impl App {
                 }
                 servers
             },
+            shows: Default::default(),
         });
         // Its downloads are the ones shown now (PX-60): picked, switched
         // to, or opened at start.
@@ -5396,7 +5473,16 @@ impl App {
         };
         self.load_root(sender, async move {
             let (home, recent) = tokio::join!(session.home(), recently_played(session.as_ref()));
-            Loaded::Home(home.map(|home| (home, recent)))
+            let home = match home {
+                Ok(home) => {
+                    let episodes: Vec<&Item> =
+                        home.continue_watching.iter().chain(&home.next_up).collect();
+                    let kinds = crate::show_order::kinds_of(session.as_ref(), &episodes).await;
+                    Ok((home, recent, kinds))
+                }
+                Err(e) => Err(e),
+            };
+            Loaded::Home(home)
         });
     }
 
@@ -5456,15 +5542,15 @@ impl App {
                         backend.tracks(&id),
                         server_choice(backend.as_ref(), &id),
                     );
-                    Loaded::Playable(item, None, tracks, chosen, None, refs)
+                    Loaded::Playable(item, (None, Default::default()), tracks, chosen, None, refs)
                 });
             }
             Item::Episode(ref e) => {
                 let (id, show, episode) = (e.id.clone(), e.show_id.clone(), e.clone());
                 self.command(sender, async move {
-                    let ((item, refs), show, tracks, chosen, next) = tokio::join!(
+                    let ((item, refs), show_detail, tracks, chosen, next) = tokio::join!(
                         fresh(backend.as_ref(), item),
-                        backend.item(&show),
+                        backend.item_detail(&show),
                         backend.tracks(&id),
                         server_choice(backend.as_ref(), &id),
                         backend.next_episode(&episode),
@@ -5473,16 +5559,23 @@ impl App {
                     let next = next.ok().flatten().map(Box::new);
                     // The show's title is context, not essential: the page
                     // opens without it if the show cannot be loaded.
-                    let context = match show {
-                        Ok((Item::Show(s), _)) => Some(s.title),
-                        _ => None,
+                    // Its type names the episode: by date, or by number.
+                    let (context, show_type) = match show_detail {
+                        Ok(ItemDetail {
+                            item: Item::Show(s),
+                            show_type,
+                            ..
+                        }) => (Some(s.title), show_type),
+                        _ => (None, None),
                     };
-                    Loaded::Playable(item, context, tracks, chosen, next, refs)
+                    let kind =
+                        crate::show_order::kind_for(backend.as_ref(), &show, show_type).await;
+                    Loaded::Playable(item, (context, kind), tracks, chosen, next, refs)
                 });
             }
             Item::Show(show) => self.command(sender, async move {
-                let (show, seasons, refs) = show_with_seasons(backend.as_ref(), show).await;
-                Loaded::Show(show, seasons, None, refs)
+                let (show, seasons, refs, kind) = show_with_seasons(backend.as_ref(), show).await;
+                Loaded::Show(show, seasons, None, refs, kind)
             }),
             // A season opens its show's page, on that season's tab.
             Item::Season(season) => self.command(sender, async move {
@@ -5499,8 +5592,8 @@ impl App {
                     last_aired: None,
                     merge: Default::default(),
                 };
-                let (show, seasons, refs) = show_with_seasons(backend.as_ref(), show).await;
-                Loaded::Show(show, seasons, Some(season.id), refs)
+                let (show, seasons, refs, kind) = show_with_seasons(backend.as_ref(), show).await;
+                Loaded::Show(show, seasons, Some(season.id), refs, kind)
             }),
             // The artist and the album as the server has them: one opened
             // from a track's menu carries only its ID.
@@ -5612,6 +5705,20 @@ type AlbumTracks = (Vec<Item>, Option<Album>);
 /// The tracks an item stands for in the play queue, grouped by album, in
 /// album order: a track (with its album, for the cover), an album, or each
 /// of an artist's albums.
+/// The kinds of library listed, this server's and the paired ones'.
+fn library_kinds(libraries: &[Library]) -> Vec<spoolframe_types::LibraryKind> {
+    let mut kinds: Vec<_> = libraries.iter().map(|l| l.kind).collect();
+    kinds.dedup();
+    kinds
+}
+
+/// Whether library `open` is still among `libraries` after they changed:
+/// a source no longer shared can take a whole meta library with it
+/// (P9-12), and the window then goes to Home.
+fn still_listed(open: &Library, libraries: &[Library]) -> bool {
+    libraries.iter().any(|l| l.id == open.id)
+}
+
 /// A show as the server has it (an item opened from an episode carries
 /// only its ID and title), and its seasons with their episodes.
 /// A show, its seasons with their episodes, and the playlists holding any
@@ -5623,16 +5730,19 @@ async fn show_with_seasons(
     Show,
     Result<Vec<SeasonEpisodes>, BackendError>,
     Vec<PlaylistRef>,
+    crate::show_order::ShowKind,
 ) {
-    let (full, children, refs) = match backend.item_detail(&show.id).await {
+    use crate::show_order::ShowKind;
+    let (full, children, refs, show_type) = match backend.item_detail(&show.id).await {
         Ok(ItemDetail {
             item: Item::Show(full),
             children,
             playlists,
+            show_type,
             ..
-        }) => (full, children, playlists),
-        Ok(detail) => (show, detail.children, detail.playlists),
-        Err(e) => return (show, Err(e), Vec::new()),
+        }) => (full, children, playlists, show_type),
+        Ok(detail) => (show, detail.children, detail.playlists, detail.show_type),
+        Err(e) => return (show, Err(e), Vec::new(), ShowKind::Regular),
     };
     let mut seasons = Vec::new();
     for child in children {
@@ -5640,11 +5750,25 @@ async fn show_with_seasons(
             // The seasons' own reads need only their episodes.
             match backend.item(&season.id).await {
                 Ok((_, episodes)) => seasons.push((season, episodes)),
-                Err(e) => return (full, Err(e), refs),
+                Err(e) => return (full, Err(e), refs, ShowKind::Regular),
             }
         }
     }
-    (full, Ok(seasons), refs)
+    // An anime's absolute numbers and the order the user reads it in:
+    // without them it is listed by season, as a regular show.
+    let episodes = match show_type {
+        Some(spoolframe_linux_core::backend::ShowType::Anime) => {
+            match backend.show_episodes(&full.id).await {
+                Ok(episodes) => Some(episodes),
+                Err(e) => {
+                    tracing::warn!(error = %e, "an anime's episode order not read");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    (full, Ok(seasons), refs, ShowKind::of(show_type, episodes))
 }
 
 /// An item's page's own read: the item, what is under it, and where the
@@ -6807,7 +6931,7 @@ mod tests {
         for error in [BackendError::SignInRequired, BackendError::ProfileLocked] {
             let loaded = Loaded::Playable(
                 item.clone(),
-                None,
+                (None, Default::default()),
                 Err(error.clone()),
                 None,
                 None,
@@ -6854,6 +6978,13 @@ mod tests {
     /// A session where Andor has one season, and the heists playlist
     /// holds one of its episodes.
     fn andor_session() -> spoolframe_linux_core::mock::shell::MockCatalog {
+        andor_typed(None)
+    }
+
+    /// Andor's page, the show of `show_type`.
+    fn andor_typed(
+        show_type: Option<spoolframe_linux_core::backend::ShowType>,
+    ) -> spoolframe_linux_core::mock::shell::MockCatalog {
         let (season, episode) = andor_season();
         let heists = spoolframe_linux_core::backend::PlaylistRef {
             id: "heists".into(),
@@ -6874,14 +7005,37 @@ mod tests {
                 liked: None,
                 liked_children: Vec::new(),
                 copies: None,
+                show_type,
             })
             .with_item(season, vec![episode])
+    }
+
+    /// Music no longer shared at all: an open Music page goes to Home;
+    /// Movies, still listed, stays.
+    #[test]
+    fn an_open_library_no_longer_listed_is_left() {
+        let meta = |kind| spoolframe_types::Library {
+            id: spoolframe_types::LibraryId::meta(kind),
+            title: String::new(),
+            kind,
+            server: None,
+            sources: Vec::new(),
+        };
+        let (movies, music) = (
+            meta(spoolframe_types::LibraryKind::Movies),
+            meta(spoolframe_types::LibraryKind::Music),
+        );
+        let now = [movies.clone()];
+        assert_eq!(
+            (still_listed(&movies, &now), still_listed(&music, &now)),
+            (true, false)
+        );
     }
 
     #[test]
     fn a_shows_page_reads_the_playlists_holding_its_episodes() {
         let session = andor_session();
-        let (_, _, refs) =
+        let (_, _, refs, _) =
             spoolframe_linux_core::testing::ready(show_with_seasons(&session, andor()));
         let names: Vec<_> = refs.into_iter().map(|p| p.name).collect();
         assert_eq!(names, ["Andor: the heists"]);
@@ -6892,7 +7046,7 @@ mod tests {
     #[test]
     fn a_shows_page_reads_the_show_and_each_seasons_episodes() {
         let session = andor_session();
-        let (show, seasons, _) =
+        let (show, seasons, _, _) =
             spoolframe_linux_core::testing::ready(show_with_seasons(&session, andor()));
         let episodes: Vec<_> = seasons
             .unwrap()
@@ -6900,6 +7054,53 @@ mod tests {
             .map(|(season, episodes)| (season.season, episodes.len()))
             .collect();
         assert_eq!((show.season_count, episodes), (Some(1), vec![(1, 1)]));
+    }
+
+    /// An anime's page reads its absolute numbers and the order the user
+    /// reads it in.
+    #[test]
+    fn an_anime_s_page_opens_in_the_order_kept_for_it() {
+        use spoolframe_linux_core::backend::{
+            AbsoluteNumber, EpisodeOrder, Numbering, ShowEpisodes, ShowType,
+        };
+        let (_, episode) = andor_season();
+        let session = andor_typed(Some(ShowType::Anime)).with_show_episodes(
+            &andor().id,
+            ShowEpisodes {
+                episodes: vec![episode.clone()],
+                absolute: vec![AbsoluteNumber {
+                    episode: episode.id().clone(),
+                    number: 1,
+                }],
+                numbered_by: Numbering::Counted,
+                order: EpisodeOrder::Absolute,
+            },
+        );
+        let (_, _, _, kind) =
+            spoolframe_linux_core::testing::ready(show_with_seasons(&session, andor()));
+        assert!(matches!(
+            kind,
+            crate::show_order::ShowKind::Anime {
+                order: EpisodeOrder::Absolute,
+                ..
+            }
+        ));
+    }
+
+    /// An anime whose numbers cannot be read is listed by season, and a
+    /// Periodic show by year.
+    #[test]
+    fn a_show_s_page_lists_it_as_its_type_says() {
+        use crate::show_order::ShowKind;
+        use spoolframe_linux_core::backend::ShowType;
+        let kind = |show_type| {
+            let session = andor_typed(Some(show_type));
+            spoolframe_linux_core::testing::ready(show_with_seasons(&session, andor())).3
+        };
+        assert_eq!(
+            (kind(ShowType::Anime), kind(ShowType::Periodic)),
+            (ShowKind::Regular, ShowKind::Periodic)
+        );
     }
 
     /// Tracks played lately: two of Low Tide, then one of Arrival's score.

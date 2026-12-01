@@ -5,6 +5,7 @@
 //! - config: `$XDG_CONFIG_HOME/spoolframe-relm4` (`~/.config/…`)
 //! - data: `$XDG_DATA_HOME/spoolframe-relm4` (`~/.local/share/…`)
 //! - cache: `$XDG_CACHE_HOME/spoolframe-relm4` (`~/.cache/…`)
+//! - state: `$XDG_STATE_HOME/spoolframe-relm4` (`~/.local/state/…`)
 //! - runtime: `$XDG_RUNTIME_DIR/spoolframe-relm4`
 //!
 //! and on macOS `~/Library/Application Support/casa.coldsteel.spoolframe-relm4`
@@ -35,6 +36,13 @@ pub fn data_dir() -> Option<PathBuf> {
 /// What can be fetched again: artwork, MPRIS covers.
 pub fn cache_dir() -> Option<PathBuf> {
     project(APP).map(|p| p.cache_dir().to_path_buf())
+}
+
+/// What the app keeps between runs but need not: its log, when it goes
+/// to a file. `$XDG_STATE_HOME/spoolframe-relm4` (`~/.local/state/…`);
+/// `None` where the platform has no such place, or without a home.
+pub fn state_dir() -> Option<PathBuf> {
+    project(APP).and_then(|p| p.state_dir().map(Path::to_path_buf))
 }
 
 /// Files that live only while the app runs (an external subtitle handed

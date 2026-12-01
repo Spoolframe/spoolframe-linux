@@ -354,7 +354,8 @@ fn the_app_backend_works_against_a_live_server() {
     // A movie, or an episode of the first show: something that plays.
     let mut playable = None;
     for library in &libraries {
-        let (items, total) = run(&runtime, session.items(&library.id, 0, 5)).unwrap();
+        let page = run(&runtime, session.items(&library.id, 0, 5)).unwrap();
+        let (items, total) = (page.items, page.total);
         eprintln!(
             "{}: {total} items, first {:?}",
             library.title,
@@ -437,7 +438,7 @@ fn the_app_backend_works_against_a_live_server() {
     eprintln!("read: start, middle and end of {} bytes", reader.size());
 
     let artwork = libraries.iter().find_map(|library| {
-        let (items, _) = run(&runtime, session.items(&library.id, 0, 5)).ok()?;
+        let items = run(&runtime, session.items(&library.id, 0, 5)).ok()?.items;
         items.into_iter().find_map(|i| match i {
             Item::Movie(m) => m.artwork.into_iter().next(),
             Item::Show(s) => s.artwork.into_iter().next(),

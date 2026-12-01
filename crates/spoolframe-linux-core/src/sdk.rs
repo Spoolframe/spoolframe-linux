@@ -30,8 +30,8 @@ use crate::backend::{
     Selection, Server, ServerKey, Session,
 };
 use crate::backend::{
-    DownloadEvent, DownloadOptionsInfo, DownloadSource, DownloadSpace, DownloadTracks,
-    LocalDownload, SyncedWatch,
+    DownloadEvent, DownloadOptionsInfo, DownloadSource, DownloadSpace, DownloadTracks, LibraryPage,
+    LocalDownload, MetaScope, SyncedWatch,
 };
 use crate::backend::{
     EntryId, ItemDetail, Kinds, PlaySettings, PlaylistEdit, PlaylistEntry, PlaylistList,
@@ -48,6 +48,17 @@ use crate::backend::{
 use crate::backend::{ItemFilter, ItemFilterValues, ItemSort};
 use crate::backend::{SubtitleDownloaded, SubtitleSearch, SubtitleTiming};
 use crate::storage::Storage;
+
+/// A library page as the app takes it: its items, the count, and a meta
+/// library's sources left out (`unavailable` is the Recently played
+/// row's, never a library's).
+fn library_page(page: sdk::ItemsPage) -> LibraryPage {
+    LibraryPage {
+        items: page.items,
+        total: page.total,
+        unavailable_sources: page.unavailable_sources,
+    }
+}
 
 fn invite_kind(kind: sdk::InviteKind) -> InviteKind {
     match kind {
@@ -1292,11 +1303,11 @@ impl Session for SdkSession {
         library: &'a LibraryId,
         offset: u32,
         limit: u32,
-    ) -> BoxFuture<'a, Result<(Vec<Item>, u32), BackendError>> {
+    ) -> BoxFuture<'a, Result<LibraryPage, BackendError>> {
         let library = library.clone();
         Box::pin(self.call(move |s| async move {
             let page = s.items(&library, offset, limit).await?;
-            Ok((page.items, page.total))
+            Ok(library_page(page))
         }))
     }
 
@@ -1307,22 +1318,23 @@ impl Session for SdkSession {
         limit: u32,
         sort: Option<ItemSort>,
         filter: Option<&'a ItemFilter>,
-    ) -> BoxFuture<'a, Result<(Vec<Item>, u32), BackendError>> {
+    ) -> BoxFuture<'a, Result<LibraryPage, BackendError>> {
         let (library, filter) = (library.clone(), filter.cloned());
         Box::pin(self.call(move |s| async move {
             let page = s
                 .items_sorted(&library, offset, limit, sort, filter)
                 .await?;
-            Ok((page.items, page.total))
+            Ok(library_page(page))
         }))
     }
 
     fn item_filter_values<'a>(
         &'a self,
         library: &'a LibraryId,
+        scope: Option<MetaScope>,
     ) -> BoxFuture<'a, Result<ItemFilterValues, BackendError>> {
         let library = library.clone();
-        Box::pin(self.call(move |s| async move { s.item_filter_values(&library).await }))
+        Box::pin(self.call(move |s| async move { s.item_filter_values_in(&library, scope).await }))
     }
 
     fn item<'a>(
@@ -1350,6 +1362,7 @@ impl Session for SdkSession {
                 liked: detail.liked,
                 liked_children: detail.liked_children,
                 copies: detail.copies,
+                show_type: detail.show_type,
             })
         }))
     }
@@ -1748,6 +1761,31 @@ impl Session for SdkSession {
         Box::pin(self.call(|s| async move {
             s.feature::<sdk::gate::RecentlyPlayedRow>()?
                 .recently_played_preferences()
+                .await
+        }))
+    }
+
+    fn show_episodes<'a>(
+        &'a self,
+        show: &'a MediaId,
+    ) -> BoxFuture<'a, Result<crate::backend::ShowEpisodes, BackendError>> {
+        let show = show.clone();
+        Box::pin(self.call(move |s| async move {
+            s.feature::<sdk::gate::MetaLibraries>()?
+                .show_episodes(&show)
+                .await
+        }))
+    }
+
+    fn set_episode_order<'a>(
+        &'a self,
+        show: &'a MediaId,
+        order: crate::backend::EpisodeOrder,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        let show = show.clone();
+        Box::pin(self.call(move |s| async move {
+            s.feature::<sdk::gate::MetaLibraries>()?
+                .set_episode_order(&show, order)
                 .await
         }))
     }

@@ -27,7 +27,8 @@ use std::sync::Arc;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use spoolframe_linux_core::backend::{
-    BackendError, Counted, FilterPart, ItemFilter, ItemFilterValues, ItemSort, Session, SortKey,
+    BackendError, Counted, FilterPart, ItemFilter, ItemFilterValues, ItemSort, LibrarySource,
+    MetaScope, Session, SortKey,
 };
 use spoolframe_types::{Item, Library, LibraryId};
 
@@ -56,6 +57,9 @@ struct Pages {
     /// Told when the server refuses `request` for a later page: the
     /// library changed since it listed what it offers.
     refused: Option<Rc<dyn Fn()>>,
+    /// A meta library's sources the last page fetched left out, their
+    /// server out of reach.
+    offline: RefCell<Vec<LibrarySource>>,
 }
 
 impl Pages {
@@ -80,9 +84,10 @@ impl Pages {
             let result = fetch.await;
             let Some(pages) = pages.upgrade() else { return };
             match result {
-                Ok(Ok((items, total))) => {
-                    pages.resize(total);
-                    pages.fill(page * PAGE, items);
+                Ok(Ok(fetched)) => {
+                    pages.resize(fetched.total);
+                    pages.fill(page * PAGE, fetched.items);
+                    pages.offline.replace(fetched.unavailable_sources);
                 }
                 Ok(Err(BackendError::InvalidInput(why))) if pages.refused.is_some() => {
                     tracing::info!(why, page, "sorted library page refused");
@@ -151,9 +156,13 @@ pub struct Cache {
     /// on the first, not each time the library opens again.
     opened: RefCell<HashSet<String>>,
     /// The library page showing, or shown last. Its menus hold it only
-    /// weakly; the next library opened replaces it.
-    shown: RefCell<Option<Rc<View>>>,
+    /// weakly; the next library opened replaces it, and so does the page
+    /// itself in another scope.
+    shown: Holder,
 }
+
+/// Where the library page showing is kept alive.
+type Holder = Rc<RefCell<Option<Rc<View>>>>;
 
 impl Cache {
     /// The cache of `session`'s libraries, opening them as `choices` has
@@ -164,7 +173,7 @@ impl Cache {
             libraries: RefCell::new(HashMap::new()),
             choices: Rc::new(RefCell::new(choices)),
             opened: RefCell::new(HashSet::new()),
-            shown: RefCell::new(None),
+            shown: Rc::new(RefCell::new(None)),
         })
     }
 
@@ -198,7 +207,7 @@ impl Cache {
         if let Some(pages) = self.libraries.borrow().get(&key) {
             return Ok(pages.clone());
         }
-        let (items, total) = {
+        let first = {
             let (session, id) = (self.session.clone(), library.id.clone());
             relm4::spawn(async move { session.items(&id, 0, PAGE).await })
                 .await
@@ -216,9 +225,10 @@ impl Cache {
             asked: RefCell::new(HashSet::from([0])),
             request: None,
             refused: None,
+            offline: RefCell::new(first.unavailable_sources),
         });
-        pages.resize(total);
-        pages.fill(0, items);
+        pages.resize(first.total);
+        pages.fill(0, first.items);
         self.libraries.borrow_mut().insert(key, pages.clone());
         Ok(pages)
     }
@@ -226,6 +236,46 @@ impl Cache {
     /// The SDK's re-read of `library`'s plain page at `offset` came back
     /// different: that page is fetched again, if it was fetched before,
     /// and gets the new value the SDK keeps.
+    /// The libraries changed (sharing, P9-12): the library page showing
+    /// reads its sorts and filters again and, if its sources or values
+    /// changed, is made again from them, quietly; a chosen source no
+    /// longer listed is dropped. Its Filters pane stays as open as it was.
+    pub fn refresh_shown(&self) {
+        let Some(view) = self.shown.borrow().clone() else {
+            return;
+        };
+        let base = view.shared.base.clone();
+        let choice = view.choice.borrow().clone();
+        let shown = view.shared.values.clone();
+        let open = view.widgets.filters.is_active();
+        let values = values_in(&base.session, &base.library.id, choice.filter.scope);
+        glib::spawn_future_local(async move {
+            let values = loaded(values.await);
+            if values.is_none() || values == shown {
+                return;
+            }
+            let holder = base.holder.clone();
+            // Only if that page is still the one showing.
+            if !holder
+                .borrow()
+                .as_ref()
+                .is_some_and(|v| Rc::ptr_eq(v, &view))
+            {
+                return;
+            }
+            match present(base, values, choice, false).await {
+                Ok(()) => {
+                    if let Some(view) = holder.borrow().as_ref() {
+                        view.widgets.filters.set_active(open);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "library not made again after sharing changed")
+                }
+            }
+        });
+    }
+
     pub fn changed(&self, library: &LibraryId, offset: u32) {
         let pages = self.libraries.borrow().get(&library.to_string()).cloned();
         let Some(pages) = pages else { return };
@@ -245,12 +295,11 @@ impl Cache {
         cards: Rc<Cards>,
         slots: Slots,
     ) -> Result<(), BackendError> {
-        // Asked alongside the first page; the page works without it.
-        let values = {
-            let (session, id) = (self.session.clone(), library.id.clone());
-            relm4::spawn(async move { session.item_filter_values(&id).await })
-        };
         let key = library.id.to_string();
+        let choice = self.choices.borrow().get(&key).cloned().unwrap_or_default();
+        // Asked alongside the first page, in the scope the library was
+        // left in; the page works without it.
+        let values = values_in(&self.session, &library.id, choice.filter.scope);
         let kept = self.libraries.borrow().get(&key).cloned();
         let plain = match kept {
             Some(pages) => {
@@ -259,45 +308,104 @@ impl Cache {
             }
             None => self.pages(library.clone()).await?,
         };
-        let values = match values.await {
-            Ok(Ok(values)) => Some(values),
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, "library's sorts and filters not loaded");
-                None
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "library's sorts and filters fetch failed");
-                None
-            }
-        };
-        let choice = self.choices.borrow().get(&key).cloned().unwrap_or_default();
-        let plan = browse::plan(&choice, values.as_ref());
-        // A sorted or filtered first page is waited for as a plain one is,
-        // so the page lands whole.
-        let first = match &plan {
-            Plan::Sorted(request) => {
-                match sorted_first(&self.session, &library.id, request).await {
-                    First::Failed(e) => return Err(e),
-                    first => Some(first),
-                }
-            }
-            Plan::Plain | Plan::Refused(_) => None,
-        };
-        let greet = browse::greets(&choice, &plan, self.opened.borrow_mut().insert(key));
-        let view = View::new(Shared {
+        let values = loaded(values.await);
+        let first_time = self.opened.borrow_mut().insert(key);
+        let base = Base {
             session: self.session.clone(),
-            noun: browse::noun(library.kind),
             library,
             cards,
             slots,
             plain,
-            values,
             choices: self.choices.clone(),
-        });
-        view.start(choice, first, greet);
-        self.shown.replace(Some(view));
-        Ok(())
+            holder: self.shown.clone(),
+        };
+        present(base, values, choice, first_time).await
     }
+}
+
+/// What every page of one library is made from, whatever its scope.
+#[derive(Clone)]
+struct Base {
+    session: Arc<dyn Session>,
+    library: Library,
+    cards: Rc<Cards>,
+    slots: Slots,
+    /// The library unsorted and unfiltered, in Home: the cached pages,
+    /// and the count a filter's is out of.
+    plain: Rc<Pages>,
+    choices: Choices,
+    holder: Holder,
+}
+
+/// `library`'s sorts and filters in `scope`, fetched on the runtime.
+fn values_in(
+    session: &Arc<dyn Session>,
+    library: &LibraryId,
+    scope: Option<MetaScope>,
+) -> tokio::task::JoinHandle<Result<ItemFilterValues, BackendError>> {
+    let (session, id) = (session.clone(), library.clone());
+    relm4::spawn(async move { session.item_filter_values(&id, scope).await })
+}
+
+/// The values, or `None` (logged) when they did not load.
+fn loaded(
+    values: Result<Result<ItemFilterValues, BackendError>, tokio::task::JoinError>,
+) -> Option<ItemFilterValues> {
+    match values {
+        Ok(Ok(values)) => Some(values),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "library's sorts and filters not loaded");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "library's sorts and filters fetch failed");
+            None
+        }
+    }
+}
+
+/// Builds the page of `base`'s library for `choice` with `values`, and
+/// keeps it as the one showing. A source the values no longer list is
+/// dropped first. With `first_time`, a saved choice that comes back is
+/// told.
+async fn present(
+    base: Base,
+    values: Option<ItemFilterValues>,
+    mut choice: Choice,
+    first_time: bool,
+) -> Result<(), BackendError> {
+    if let Some(values) = &values {
+        let before = choice.clone();
+        choice.keep_listed_sources(values);
+        // A source gone is gone from the saved choice too, so it does not
+        // come back should the library list it again.
+        if choice != before {
+            base.choices
+                .borrow_mut()
+                .set(&base.library.id.to_string(), choice.clone());
+        }
+    }
+    let plan = browse::plan(&choice, values.as_ref());
+    // A sorted or filtered first page is waited for as a plain one is,
+    // so the page lands whole.
+    let first = match &plan {
+        Plan::Sorted(request) => match sorted_first(&base.session, &base.library.id, request).await
+        {
+            First::Failed(e) => return Err(e),
+            first => Some(first),
+        },
+        Plan::Plain | Plan::Refused(_) => None,
+    };
+    let greet = browse::greets(&choice, &plan, first_time);
+    let holder = base.holder.clone();
+    let view = View::new(Shared {
+        noun: browse::noun(base.library.kind),
+        base,
+        values,
+    });
+    view.start(choice, first, greet);
+    holder.replace(Some(view));
+    Ok(())
 }
 
 /// `request`'s first page of `library`, fetched on the runtime.
@@ -312,6 +420,7 @@ async fn sorted_first(session: &Arc<dyn Session>, library: &LibraryId, request: 
 
 /// Where a library page's parts go; the app's root page holds the places
 /// and empties them when another root shows.
+#[derive(Clone)]
 pub struct Slots {
     /// The grid, or the empty state.
     pub scroller: gtk::ScrolledWindow,
@@ -327,19 +436,12 @@ pub struct Slots {
 
 /// What a [`View`] is made from.
 struct Shared {
-    session: Arc<dyn Session>,
-    library: Library,
+    base: Base,
     /// What the library's items are called, for its count.
     noun: Noun,
-    cards: Rc<Cards>,
-    slots: Slots,
-    /// The library unsorted and unfiltered: the cached pages, and the
-    /// count a filter's is out of.
-    plain: Rc<Pages>,
-    /// What the library offers; `None` when that did not load, and the
-    /// page has no menus.
+    /// What the library offers in the scope shown; `None` when that did
+    /// not load, and the page has no menus.
     values: Option<ItemFilterValues>,
-    choices: Choices,
 }
 
 /// A library page: its grid, the Sort menu and the Filters pane.
@@ -360,6 +462,9 @@ pub struct View {
 /// The menu's, the pane's and the bar's widgets, to show a choice made
 /// elsewhere (a chip removed, a fall back) in them.
 struct Widgets {
+    /// Home | Federated | All, before Sort; empty where the library
+    /// offers no scope.
+    scopes: Vec<(MetaScope, gtk::ToggleButton)>,
     sort: gtk::MenuButton,
     /// The Sort button's text: "Released · Newest".
     sort_label: gtk::Label,
@@ -388,6 +493,8 @@ struct Widgets {
     /// The years offered, newest first, and the From and To dropdowns.
     years: Option<(Vec<u16>, gtk::DropDown, gtk::DropDown)>,
     bar: gtk::Box,
+    /// Under the header bar: a meta library's sources out of reach.
+    offline: adw::Banner,
     chips: gtk::FlowBox,
     /// The count's number, set apart, and the rest: "37", " of 412 films".
     count: (gtk::Label, gtk::Label),
@@ -400,14 +507,18 @@ impl View {
     fn new(shared: Shared) -> Rc<Self> {
         Rc::new_cyclic(|view: &Weak<View>| {
             let widgets = Widgets::new(view, &shared);
-            shared.slots.controls.set_child(Some(&widgets.header()));
-            shared.slots.bar.set_child(Some(&widgets.bar));
-            shared.slots.pane.set_sidebar(Some(&widgets.pane));
+            shared
+                .base
+                .slots
+                .controls
+                .set_child(Some(&widgets.header()));
+            shared.base.slots.bar.set_child(Some(&widgets.bar));
+            shared.base.slots.pane.set_sidebar(Some(&widgets.pane));
             // The pane opens closed; the button and the pane (closed by a
             // click beside it when it overlays) follow each other.
             widgets
                 .filters
-                .bind_property("active", &shared.slots.pane, "show-sidebar")
+                .bind_property("active", &shared.base.slots.pane, "show-sidebar")
                 .bidirectional()
                 .sync_create()
                 .build();
@@ -447,13 +558,13 @@ impl View {
     /// "Your sort and filters for Movies are back.", with Clear all, which
     /// puts the library back to its default order and everything.
     fn greet(self: &Rc<Self>) {
-        let text = browse::restored_text(&self.shared.library.title);
+        let text = browse::restored_text(&self.shared.base.library.title);
         let toast = crate::markup::toast(&text);
         toast.set_button_label(Some("Clear all"));
         toast.connect_button_clicked(on(&Rc::downgrade(self), |view| {
             view.change(|c| *c = Choice::default())
         }));
-        self.shared.slots.toasts.add_toast(toast);
+        self.shared.base.slots.toasts.add_toast(toast);
         #[cfg(test)]
         self.toasted.borrow_mut().push(text);
     }
@@ -468,15 +579,49 @@ impl View {
     }
 
     /// Saves `choice` for the library, shows it in the menu, the pane and
-    /// the bar, and loads the grid for it from its first page.
+    /// the bar, and loads the grid for it from its first page. In another
+    /// scope the page is made again ([`View::rescope`]).
     fn choose(self: &Rc<Self>, choice: Choice) {
         self.shared
+            .base
             .choices
             .borrow_mut()
-            .set(&self.shared.library.id.to_string(), choice.clone());
+            .set(&self.shared.base.library.id.to_string(), choice.clone());
+        if choice.scope() != self.choice.borrow().scope() {
+            self.rescope(choice);
+            return;
+        }
         self.choice.replace(choice);
         self.sync();
         self.load();
+    }
+
+    /// Makes the page again for `choice` in another scope: the scope has
+    /// its own sources and values (the paired servers' in Federated and
+    /// All), so its menus and pane are built from them. The Filters pane
+    /// stays as open as it was.
+    fn rescope(self: &Rc<Self>, choice: Choice) {
+        // An answer still on its way to this page is dropped.
+        self.generation.set(self.generation.get() + 1);
+        let base = self.shared.base.clone();
+        let open = self.widgets.filters.is_active();
+        let values = values_in(&base.session, &base.library.id, choice.filter.scope);
+        let toasts = base.slots.toasts.clone();
+        glib::spawn_future_local(async move {
+            let holder = base.holder.clone();
+            let values = loaded(values.await);
+            match present(base, values, choice, false).await {
+                Ok(()) => {
+                    if let Some(view) = holder.borrow().as_ref() {
+                        view.widgets.filters.set_active(open);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "library not loaded in its new scope");
+                    toasts.add_toast(crate::markup::toast(&e.to_string()));
+                }
+            }
+        });
     }
 
     fn load(self: &Rc<Self>) {
@@ -488,7 +633,10 @@ impl View {
             Plan::Refused(why) => self.fall_back(&why),
             Plan::Sorted(request) => {
                 let view = Rc::downgrade(self);
-                let (session, id) = (self.shared.session.clone(), self.shared.library.id.clone());
+                let (session, id) = (
+                    self.shared.base.session.clone(),
+                    self.shared.base.library.id.clone(),
+                );
                 glib::spawn_future_local(async move {
                     let first = sorted_first(&session, &id, &request).await;
                     let Some(view) = view.upgrade() else { return };
@@ -507,7 +655,24 @@ impl View {
     /// The library as `items` gives it, and its own count.
     fn plain(&self) {
         self.count(None);
-        self.put(grid(&self.shared.plain, self.shared.cards.clone()).upcast());
+        self.offline(&self.shared.base.plain.offline.borrow());
+        self.put(
+            grid(
+                &self.shared.base.plain,
+                self.shared.base.cards.clone(),
+                false,
+            )
+            .upcast(),
+        );
+    }
+
+    /// The notice under the header bar while `sources` are out of reach;
+    /// hidden with none.
+    fn offline(&self, sources: &[LibrarySource]) {
+        let text = browse::offline_text(sources);
+        let banner = &self.widgets.offline;
+        banner.set_title(text.as_deref().unwrap_or_default());
+        banner.set_revealed(text.is_some());
     }
 
     /// Whether load `generation` is the latest, and the page still shows.
@@ -517,7 +682,7 @@ impl View {
                 .shown
                 .borrow()
                 .as_ref()
-                .is_some_and(|shown| holds(&self.shared.slots.scroller, shown))
+                .is_some_and(|shown| holds(&self.shared.base.slots.scroller, shown))
     }
 
     /// Shows `request`'s first page; a failure is handed back, and what
@@ -531,7 +696,7 @@ impl View {
         // A sort alone keeps every item: the library's own count.
         let filters = request.filter.is_some();
         match first {
-            First::Items(items, total) => {
+            First::Items(page) => {
                 let refused: Rc<dyn Fn()> = {
                     let view = Rc::downgrade(self);
                     Rc::new(move || {
@@ -543,21 +708,27 @@ impl View {
                     })
                 };
                 let pages = Rc::new(Pages {
-                    session: self.shared.session.clone(),
-                    library: self.shared.library.clone(),
+                    session: self.shared.base.session.clone(),
+                    library: self.shared.base.library.clone(),
                     store: gio::ListStore::new::<glib::BoxedAnyObject>(),
                     asked: RefCell::new(HashSet::from([0])),
                     request: Some(request),
                     refused: Some(refused),
+                    offline: RefCell::new(Vec::new()),
                 });
-                pages.resize(total);
-                pages.fill(0, items);
-                self.count(filters.then_some(total));
-                self.put(grid(&pages, self.shared.cards.clone()).upcast());
+                pages.resize(page.total);
+                pages.fill(0, page.items);
+                self.count(filters.then_some(page.total));
+                self.offline(&page.unavailable_sources);
+                // Past Home the grid mixes servers: each paired one's
+                // items are badged.
+                let servers = self.choice.borrow().scope() != MetaScope::Home;
+                self.put(grid(&pages, self.shared.base.cards.clone(), servers).upcast());
                 None
             }
-            First::Nothing => {
+            First::Nothing(offline) => {
                 self.count(Some(0));
+                self.offline(&offline);
                 self.put(self.widgets.empty.clone().upcast());
                 None
             }
@@ -579,27 +750,32 @@ impl View {
     }
 
     fn put(&self, widget: gtk::Widget) {
-        self.shared.slots.scroller.set_child(Some(&widget));
+        self.shared.base.slots.scroller.set_child(Some(&widget));
         self.shown.replace(Some(widget));
     }
 
-    /// The count beside the library's name: `kept` of all, or all.
+    /// The count beside the library's name: `kept` of all, or all; with
+    /// a scope control, where they are ("on Home Media").
     fn count(&self, kept: Option<u32>) {
-        let all = self.shared.plain.store.n_items();
-        let (number, rest) = browse::count_parts(kept, all, self.shared.noun);
+        let all = self.shared.base.plain.store.n_items();
+        let noun = self.shared.noun;
+        let (number, rest) = if browse::offers_scope(self.shared.values.as_ref()) {
+            let home = self.shared.base.cards.servers.home();
+            let scope = self.choice.borrow().scope();
+            browse::scoped_count_parts(kept, all, noun, scope, &home)
+        } else {
+            browse::count_parts(kept, all, noun)
+        };
         self.widgets.count.0.set_label(&number);
         self.widgets.count.1.set_label(&rest);
         self.widgets
             .counted
-            .update_property(&[gtk::accessible::Property::Label(&browse::count_text(
-                kept,
-                all,
-                self.shared.noun,
-            ))]);
+            .update_property(&[gtk::accessible::Property::Label(&(number + &rest))]);
     }
 
     fn toast(&self, text: &str) {
         self.shared
+            .base
             .slots
             .toasts
             .add_toast(crate::markup::toast(text));
@@ -663,16 +839,29 @@ impl View {
 
         let view = Rc::downgrade(self);
         widgets.chips.remove_all();
-        widgets.chips.append(&kept_for(&self.shared.library.title));
-        for (part, text) in browse::chips(filter) {
-            widgets.chips.append(&chip_widget(&view, part, &text));
+        widgets
+            .chips
+            .append(&kept_for(&self.shared.base.library.title));
+        let sources = self
+            .shared
+            .values
+            .as_ref()
+            .map_or(&[][..], |v| v.sources.as_slice());
+        let chips = browse::chips(filter, sources);
+        // A scope alone has no chip: the header bar shows it.
+        let shown = !chips.is_empty() && self.shared.values.is_some();
+        for chip in chips {
+            widgets.chips.append(&chip_widget(&view, chip));
         }
         widgets
             .chips
             .append(&clear_all(&view, &["flat", "filter-clear"]));
-        widgets
-            .chips
-            .set_visible(choice.filters() && self.shared.values.is_some());
+        widgets.chips.set_visible(shown);
+
+        let scope = choice.scope();
+        for (s, toggle) in &widgets.scopes {
+            toggle.set_active(*s == scope);
+        }
     }
 }
 
@@ -725,21 +914,22 @@ fn kept_for(library: &str) -> gtk::Widget {
     kept.upcast()
 }
 
-/// A part's chip, with a button that resets the part.
-fn chip_widget(view: &Weak<View>, part: FilterPart, text: &str) -> gtk::Widget {
+/// A chip, with a button that takes off its source or resets its part.
+fn chip_widget(view: &Weak<View>, chip: browse::Chip) -> gtk::Widget {
     let widget = gtk::Box::builder()
         .spacing(2)
         .valign(gtk::Align::Center)
         .css_classes(["chip", "accent", "filter-chip"])
         .build();
-    widget.append(&gtk::Label::new(Some(text)));
+    widget.append(&gtk::Label::new(Some(&chip.text)));
     let remove = gtk::Button::builder()
         .icon_name(crate::icons::CLOSE)
-        .tooltip_text(format!("Remove {text}"))
+        .tooltip_text(format!("Remove {}", chip.text))
         .valign(gtk::Align::Center)
         .css_classes(["flat", "circular", "filter-chip-remove"])
         .build();
-    remove.connect_clicked(on(view, move |view| view.change(|c| c.reset(part))));
+    let what = chip.remove;
+    remove.connect_clicked(on(view, move |view| view.change(|c| c.remove(&what))));
     widget.append(&remove);
     widget.upcast()
 }
@@ -752,6 +942,11 @@ impl Widgets {
         let default = ItemFilterValues::default();
         let values = shared.values.as_ref().unwrap_or(&default);
         let (sort, sort_label, keys, directions, note, offered) = sort_menu(view, values);
+        let scopes = if browse::offers_scope(shared.values.as_ref()) {
+            scope_toggles(view)
+        } else {
+            Vec::new()
+        };
 
         // The pane: its header, then a section per part, applied as it
         // is ticked.
@@ -813,7 +1008,7 @@ impl Widgets {
             .build();
         title.append(
             &gtk::Label::builder()
-                .label(&shared.library.title)
+                .label(&shared.base.library.title)
                 .xalign(0.0)
                 .ellipsize(gtk::pango::EllipsizeMode::End)
                 .css_classes(["title-1"])
@@ -821,7 +1016,7 @@ impl Widgets {
         );
         // A paired server's library (P8, Browse): its server's badge by
         // the name.
-        if let Some(server) = &shared.library.server {
+        if let Some(server) = &shared.base.library.server {
             title.append(&crate::federation_view::badge(server, false));
         }
         let counted = gtk::Box::builder().valign(gtk::Align::Baseline).build();
@@ -839,6 +1034,13 @@ impl Widgets {
         let bar = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .build();
+        // Plain text: the sources' and servers' names are the admin's.
+        let offline = adw::Banner::builder()
+            .use_markup(false)
+            .revealed(false)
+            .css_classes(["library-offline"])
+            .build();
+        bar.append(&offline);
         bar.append(&title);
         bar.append(&chips);
 
@@ -849,7 +1051,7 @@ impl Widgets {
             // is the server's.
             .description(crate::markup::plain(&browse::nothing_matches_text(
                 shared.noun,
-                &shared.library.title,
+                &shared.base.library.title,
             )))
             .child(&{
                 let clear = clear_all(view, &["pill", "suggested-action"]);
@@ -860,6 +1062,7 @@ impl Widgets {
             .build();
 
         Widgets {
+            scopes,
             sort,
             sort_label,
             keys,
@@ -876,6 +1079,7 @@ impl Widgets {
             resets: parts.resets,
             years: parts.years,
             bar,
+            offline,
             chips,
             count,
             counted,
@@ -883,13 +1087,49 @@ impl Widgets {
         }
     }
 
-    /// The header bar's part: Sort, then Filters.
+    /// The header bar's part: the scope where there is one, Sort, then
+    /// Filters.
     fn header(&self) -> gtk::Box {
         let header = gtk::Box::builder().spacing(8).build();
+        if !self.scopes.is_empty() {
+            let linked = gtk::Box::builder()
+                .css_classes(["linked", "library-scope"])
+                .build();
+            linked.update_property(&[gtk::accessible::Property::Label("Servers")]);
+            for (_, toggle) in &self.scopes {
+                linked.append(toggle);
+            }
+            header.append(&linked);
+        }
         header.append(&self.sort);
         header.append(&self.filters);
         header
     }
+}
+
+/// Home | Federated | All, one on at a time; the one turned on moves the
+/// library to its scope.
+fn scope_toggles(view: &Weak<View>) -> Vec<(MetaScope, gtk::ToggleButton)> {
+    let mut group: Option<gtk::ToggleButton> = None;
+    browse::SCOPES
+        .into_iter()
+        .map(|(scope, label)| {
+            let toggle = gtk::ToggleButton::with_label(label);
+            match &group {
+                Some(first) => toggle.set_group(Some(first)),
+                None => group = Some(toggle.clone()),
+            }
+            let weak = view.clone();
+            toggle.connect_toggled(move |toggle| {
+                if toggle.is_active()
+                    && let Some(view) = weak.upgrade()
+                {
+                    view.change(|c| c.set_scope(scope));
+                }
+            });
+            (scope, toggle)
+        })
+        .collect()
 }
 
 /// The Sort menu's widgets: its button and the button's label, the key
@@ -1112,8 +1352,8 @@ impl Parts {
     }
 }
 
-/// A value's check row: its name, and its count at the end when the
-/// server sent one.
+/// A value's check row: its name, and at the end its count when the
+/// server sent one, or a source's server.
 fn check_row(check: &browse::Check) -> gtk::CheckButton {
     let row = gtk::Box::builder().spacing(8).build();
     row.append(
@@ -1132,8 +1372,21 @@ fn check_row(check: &browse::Check) -> gtk::CheckButton {
                 .build(),
         );
     }
+    if let Some(server) = &check.server {
+        row.append(
+            &gtk::Label::builder()
+                .label(server)
+                .css_classes(["caption", "dim-label"])
+                .build(),
+        );
+    }
     let button = gtk::CheckButton::builder().child(&row).build();
-    button.update_property(&[gtk::accessible::Property::Label(&check.label)]);
+    // A source is named with its server: two may share a title.
+    let name = match &check.server {
+        Some(server) => format!("{} on {server}", check.label),
+        None => check.label.clone(),
+    };
+    button.update_property(&[gtk::accessible::Property::Label(&name)]);
     button
 }
 
@@ -1232,8 +1485,9 @@ fn heading(text: &str) -> gtk::Label {
         .build()
 }
 
-/// A grid over `pages`; their items fill in as they arrive.
-fn grid(pages: &Rc<Pages>, cards: Rc<Cards>) -> gtk::GridView {
+/// A grid over `pages`; their items fill in as they arrive, a paired
+/// server's badged with `servers`.
+fn grid(pages: &Rc<Pages>, cards: Rc<Cards>, servers: bool) -> gtk::GridView {
     let store = pages.store.clone();
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(|_, item| {
@@ -1253,7 +1507,7 @@ fn grid(pages: &Rc<Pages>, cards: Rc<Cards>) -> gtk::GridView {
                 return;
             };
             let card = match &*cell.borrow::<Cell>() {
-                Some(media) => views::grid_card(media, &cards),
+                Some(media) => views::grid_card(media, &cards, servers),
                 None => {
                     pages.want(item.position());
                     views::placeholder_card()
@@ -1380,6 +1634,7 @@ mod tests {
             asked: RefCell::new(HashSet::new()),
             request: None,
             refused: None,
+            offline: RefCell::new(Vec::new()),
         }
     }
 
@@ -1432,6 +1687,7 @@ mod tests {
             add_to_playlist: None,
             hearts: None,
             servers: Default::default(),
+            shows: Default::default(),
         });
         let scroller = gtk::ScrolledWindow::new();
         let slots = Slots {
@@ -1604,7 +1860,7 @@ mod tests {
     fn the_filters_button_opens_the_pane() {
         let (_cache, view, _) = opened(LibraryKind::Movies);
         view.widgets.filters.set_active(true);
-        assert!(view.shared.slots.pane.shows_sidebar());
+        assert!(view.shared.base.slots.pane.shows_sidebar());
     }
 
     /// A choice saved before this session, as one read from the file.
@@ -1623,7 +1879,7 @@ mod tests {
         let (view, _) = open_in(&cache, LibraryKind::Movies);
         assert_eq!(
             *view.toasted.borrow(),
-            vec![browse::restored_text(&view.shared.library.title)]
+            vec![browse::restored_text(&view.shared.base.library.title)]
         );
     }
 
@@ -1670,7 +1926,7 @@ mod tests {
     #[ignore = "needs a display; run on its own"]
     fn a_choice_the_library_refuses_falls_back_to_everything() {
         let (cache, view, _) = opened(LibraryKind::Shows);
-        let id = view.shared.library.id.to_string();
+        let id = view.shared.base.library.id.to_string();
         let refused = Choice {
             sort: ItemSort {
                 key: SortKey::Duration,
@@ -1705,5 +1961,203 @@ mod tests {
             [None, Some(1995)],
             "place to year"
         );
+    }
+
+    fn source(key: &str, title: &str, server: &str) -> LibrarySource {
+        LibrarySource {
+            id: key.parse().unwrap(),
+            title: title.into(),
+            server: server.into(),
+        }
+    }
+
+    /// The paired server's Movies, a source in All only.
+    fn bobs_movies() -> LibrarySource {
+        source("fed:bob:plex:1", "Movies", "Bob's Media")
+    }
+
+    /// Movies as a meta library a paired server has a match for: Tower's
+    /// Movies in Home, Bob's too in All, Cabin's Kids offline.
+    fn meta_cache() -> Rc<Cache> {
+        meta_parts().0
+    }
+
+    /// [`meta_cache`] and its server, whose sharing a test changes.
+    fn meta_parts() -> (Rc<Cache>, Arc<MockCatalog>) {
+        gtk::init().unwrap();
+        adw::init().unwrap();
+        let movies = Library {
+            id: LibraryId::meta(LibraryKind::Movies),
+            title: "Movies".into(),
+            kind: LibraryKind::Movies,
+            server: None,
+            sources: Vec::new(),
+        };
+        let home = ItemFilterValues {
+            sorts: vec![SortKey::Title],
+            filters: vec![FilterPart::Sources, FilterPart::Scope, FilterPart::Watched],
+            sources: vec![source("plex:1", "Movies", "Tower")],
+            ..ItemFilterValues::default()
+        };
+        let all = ItemFilterValues {
+            sources: vec![source("plex:1", "Movies", "Tower"), bobs_movies()],
+            ..home.clone()
+        };
+        let id = movies.id.clone();
+        let catalog = MockCatalog::new()
+            .with_library(movies, films(), home)
+            .with_scope_values(&id, MetaScope::All, all)
+            .with_offline_sources(&id, vec![source("plex:cabin:3", "Kids", "Cabin")])
+            .with_sorted(|_, _, _| Ok(films()));
+        let catalog = Arc::new(catalog);
+        let cache = Cache::new(catalog.clone(), SavedChoices::default());
+        (cache, catalog)
+    }
+
+    /// Movies' values in Home with `sources`.
+    fn movies_with(sources: Vec<LibrarySource>) -> ItemFilterValues {
+        ItemFilterValues {
+            sorts: vec![SortKey::Title],
+            filters: vec![FilterPart::Sources, FilterPart::Scope, FilterPart::Watched],
+            sources,
+            ..ItemFilterValues::default()
+        }
+    }
+
+    /// Sharing changed while Movies is open with Kids chosen: Kids is no
+    /// longer shared. The page is made again without it, the choice is
+    /// saved without it, and the Filters pane stays open.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_source_no_longer_shared_goes_from_the_open_page() {
+        let (cache, catalog) = meta_parts();
+        let id = LibraryId::meta(LibraryKind::Movies);
+        let tower = source("plex:1", "Movies", "Tower");
+        let kids = source("plex:cabin:3", "Kids", "Cabin");
+        catalog.set_values(&id, movies_with(vec![tower.clone(), kids.clone()]));
+        let (view, _) = open_in(&cache, LibraryKind::Movies);
+        view.change(|c| c.set(&Value::Source(kids.id.clone()), true));
+        view.widgets.filters.set_active(true);
+        catalog.set_values(&id, movies_with(vec![tower]));
+        cache.refresh_shown();
+        let again = remade(&cache, &view);
+        assert!(again.choice.borrow().filter.sources.is_empty());
+        let saved = cache.choices.borrow().get(&id.to_string()).cloned();
+        assert!(saved.unwrap_or_default().filter.sources.is_empty());
+        assert!(again.widgets.filters.is_active());
+        assert!(
+            !again
+                .widgets
+                .checks
+                .iter()
+                .any(|(v, _)| *v == Value::Source(kids.id.clone()))
+        );
+    }
+
+    /// Sharing that changed nothing the page shows leaves it be.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn sharing_that_changed_nothing_here_keeps_the_page() {
+        let cache = meta_cache();
+        let (view, _) = open_in(&cache, LibraryKind::Movies);
+        cache.refresh_shown();
+        crate::ui_test::spin_until(std::time::Duration::from_millis(300), || false);
+        assert!(Rc::ptr_eq(&cache.shown.borrow().clone().unwrap(), &view));
+    }
+
+    /// The view showing once it is no longer `old`: the page made again.
+    fn remade(cache: &Cache, old: &Rc<View>) -> Rc<View> {
+        assert!(crate::ui_test::spin_until(
+            std::time::Duration::from_secs(5),
+            || cache
+                .shown
+                .borrow()
+                .as_ref()
+                .is_some_and(|v| !Rc::ptr_eq(v, old))
+        ));
+        cache.shown.borrow().clone().unwrap()
+    }
+
+    fn scope_toggle(view: &View, scope: MetaScope) -> &gtk::ToggleButton {
+        &view
+            .widgets
+            .scopes
+            .iter()
+            .find(|(s, _)| *s == scope)
+            .unwrap()
+            .1
+    }
+
+    /// Home | Federated | All shows where the library offers a scope, in
+    /// Home; All makes the page again with All's sources (the paired
+    /// server's Movies) and names where the films are from, the Filters
+    /// pane open as it was.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn all_lists_the_paired_servers_sources_and_says_so() {
+        let cache = meta_cache();
+        let (home, _) = open_in(&cache, LibraryKind::Movies);
+        assert_eq!(home.widgets.scopes.len(), 3);
+        assert!(scope_toggle(&home, MetaScope::Home).is_active());
+        assert_eq!(count_text(&home), "8 films on your server");
+        home.widgets.filters.set_active(true);
+        scope_toggle(&home, MetaScope::All).set_active(true);
+        let all = remade(&cache, &home);
+        assert!(scope_toggle(&all, MetaScope::All).is_active());
+        assert!(
+            all.widgets
+                .checks
+                .iter()
+                .any(|(v, _)| *v == Value::Source(bobs_movies().id))
+        );
+        assert!(crate::ui_test::spin_until(
+            std::time::Duration::from_secs(5),
+            || count_text(&all) == "8 films from all your servers"
+        ));
+        assert!(all.widgets.filters.is_active());
+    }
+
+    /// Clear all is back in Home, with Home's sources.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn clear_all_returns_to_home() {
+        let cache = meta_cache();
+        let (home, _) = open_in(&cache, LibraryKind::Movies);
+        scope_toggle(&home, MetaScope::All).set_active(true);
+        let all = remade(&cache, &home);
+        all.change(|c| c.filter = ItemFilter::default());
+        let back = remade(&cache, &all);
+        assert!(scope_toggle(&back, MetaScope::Home).is_active());
+        assert!(
+            !back
+                .widgets
+                .checks
+                .iter()
+                .any(|(v, _)| *v == Value::Source(bobs_movies().id))
+        );
+    }
+
+    /// A source out of reach is named under the header bar.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn an_offline_source_is_named_over_the_library() {
+        let cache = meta_cache();
+        let (view, _) = open_in(&cache, LibraryKind::Movies);
+        let banner = &view.widgets.offline;
+        assert!(banner.is_revealed());
+        assert_eq!(
+            banner.title(),
+            "Kids (Cabin) is offline. Some items are missing."
+        );
+    }
+
+    /// A library with no scope part has no scope control and no banner.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_plain_library_has_no_scope_and_no_notice() {
+        let (_cache, view, _) = opened(LibraryKind::Movies);
+        assert!(view.widgets.scopes.is_empty());
+        assert!(!view.widgets.offline.is_revealed());
+        assert_eq!(count_text(&view), "8 films");
     }
 }
