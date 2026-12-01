@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.7.0 — 2026-11-30
+
+Built with the Spoolframe SDK crates 0.18.2, for the server's 0.18.
+
+- Meta libraries:
+  - **The sidebar:** it lists Movies, Shows and Music, gathered from this
+    server's sources. A paired server's libraries stay in their own
+    group.
+  - **Source filter:** Source is the first section of the Filters pane,
+    one row per source with its server. Each source chosen has its own
+    chip.
+  - **Home | Federated | All:** the header bar picks what a library
+    shows, this server's or the paired servers' too. The choice is kept
+    for each library. Past Home, a paired server's posters carry its
+    badge. A banner names sources that are offline.
+  - **Sharing changes:** the open library follows them. A source that is
+    no longer shared leaves the filters. If the whole library goes, the
+    window goes to Home.
+  - **Search:** it offers a scope only for the kinds of library you can
+    see.
+- Shows by type:
+  - **Periodic (a daily or weekly show):** it lists its episodes by year,
+    newest first, by the day each aired. The four newest years are tabs,
+    with "Earlier…" for the rest, and "Mark year as watched" marks a
+    whole year.
+  - **Anime:** it switches between Seasons and Absolute order. The order
+    is kept on the server for each person.
+  - **Everywhere:** an episode is named as its show's type says: by date
+    for a periodic show, by its number for an anime in absolute order.
+    This applies on Continue watching, Next up, Resume and the episode's
+    page.
+- The log:
+  - **Started from the desktop:** it goes to the journal, with no unit
+    needed (`journalctl --user -t spoolframe-linux`). Panics and GTK and
+    GStreamer warnings go there too.
+  - **`SPOOLFRAME_LINUX_LOG_FILE`:** it sends the log to a file instead.
+    The README lists the environment variables.
+- Dependencies are updated, among them qrcode 0.15.
+
 ## 0.6.4 — 2026-11-27
 
 Built with the Spoolframe SDK crates 0.18.1, for the server's 0.18.
