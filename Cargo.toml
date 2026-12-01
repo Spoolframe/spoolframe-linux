@@ -68,8 +68,9 @@ gst-base = { package = "gstreamer-base", version = "0.25" }
 # decoder and converted on the CPU, which 4K cannot keep up with.
 gst-plugin-gtk4 = { version = "0.15", features = ["gtk_v4_20", "dmabuf", "wayland", "x11egl"] }
 # QR codes for a phone to scan (P3-05's sign-in with your phone); the
-# encoder only, the app draws the modules itself.
-qrcode = { version = "0.14", default-features = false }
+# encoder only, the app draws the modules itself. `std` for its error to
+# be a std::error::Error (since 0.15, which is no_std without it).
+qrcode ={ version = "0.15", default-features = false, features = ["std"] }
 # A test's own directory under a random name, removed with it, so tests
 # running at once never share one (core's `testing` feature).
 spoolframe-test-dir = "=0.18.2"
