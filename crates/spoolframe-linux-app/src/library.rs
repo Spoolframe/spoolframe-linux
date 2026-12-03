@@ -1,7 +1,7 @@
 //! A library as a grid of posters that loads as it scrolls.
 //!
 //! A library can hold thousands of items, and the server serves them in
-//! pages of at most 500. The grid is a GtkGridView over a list as long as
+//! pages (100 items by default, a setting; at most 500). The grid is a GtkGridView over a list as long as
 //! the library: it builds widgets only for the rows on screen and recycles
 //! them, and a page is fetched the first time one of its items comes into
 //! view. Until then its items are placeholder tiles.
@@ -41,8 +41,25 @@ use crate::perf::{self, Cause};
 use crate::saved_choices::SavedChoices;
 use crate::views::{self, Cards};
 
-/// The server's largest page.
-const PAGE: u32 = 500;
+/// The scroller's class while a change is on its way ([`View::pending`]).
+const PENDING: &str = "library-pending";
+
+/// How many items a page asks for: the setting read at start-up
+/// ([`set_page_size`], Settings › Connection › Library), the default
+/// until then. The server's largest is 500.
+static PAGE_SIZE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(crate::settings::DEFAULT_PAGE_SIZE);
+
+/// Sets the page size for this run; once, at start-up, before a library
+/// is fetched: a page fetched is kept by the size it was asked for.
+pub fn set_page_size(size: u32) {
+    PAGE_SIZE.store(size, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The page size this run.
+fn page_size() -> u32 {
+    PAGE_SIZE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// One cell of the grid: an item once its page has loaded.
 type Cell = Option<Item>;
@@ -71,7 +88,7 @@ impl Pages {
         if perf::experiments().no_bind_paging {
             return;
         }
-        let page = position / PAGE;
+        let page = position / page_size();
         if self.asked.borrow_mut().insert(page) {
             self.fetch(page, Asker::Bind(position));
         }
@@ -106,7 +123,14 @@ impl Pages {
         let request = self.request.clone();
         let fetch = relm4::spawn(
             perf::timed(async move {
-                browse::page(session.as_ref(), &id, request.as_ref(), page * PAGE, PAGE).await
+                browse::page(
+                    session.as_ref(),
+                    &id,
+                    request.as_ref(),
+                    page * page_size(),
+                    page_size(),
+                )
+                .await
             })
             .in_current_span(),
         );
@@ -126,7 +150,7 @@ impl Pages {
                         span.record("total", fetched.total);
                         span.record("outcome", "ok");
                         pages.resize(fetched.total);
-                        pages.fill(page * PAGE, fetched.items);
+                        pages.fill(page * page_size(), fetched.items);
                         pages.offline.replace(fetched.unavailable_sources);
                     }
                     Ok((Err(BackendError::InvalidInput(why)), _)) if pages.refused.is_some() => {
@@ -340,7 +364,8 @@ impl Cache {
         let first = {
             let (session, id) = (self.session.clone(), library.id.clone());
             let (first, done) = relm4::spawn(
-                perf::timed(async move { session.items(&id, 0, PAGE).await }).in_current_span(),
+                perf::timed(async move { session.items(&id, 0, page_size()).await })
+                    .in_current_span(),
             )
             .await
             .map_err(|e| BackendError::Other(format!("the call did not finish: {e}")))?;
@@ -447,7 +472,7 @@ impl Cache {
     pub fn changed(&self, library: &LibraryId, offset: u32) {
         let pages = self.libraries.borrow().get(&library.to_string()).cloned();
         let Some(pages) = pages else { return };
-        let page = offset / PAGE;
+        let page = offset / page_size();
         let refetch = pages.asked.borrow().contains(&page);
         tracing::Span::current().record("refetched", refetch);
         if refetch {
@@ -641,8 +666,10 @@ fn plan_kind(plan: &Plan) -> &'static str {
 async fn sorted_first(session: &Arc<dyn Session>, library: &LibraryId, request: &Request) -> First {
     let (session, id, request) = (session.clone(), library.clone(), request.clone());
     let first = match relm4::spawn(
-        perf::timed(async move { browse::first(session.as_ref(), &id, &request, PAGE).await })
-            .in_current_span(),
+        perf::timed(
+            async move { browse::first(session.as_ref(), &id, &request, page_size()).await },
+        )
+        .in_current_span(),
     )
     .await
     {
@@ -755,6 +782,8 @@ struct Widgets {
     /// The two together, named as one line for a screen reader.
     counted: gtk::Box,
     empty: adw::StatusPage,
+    /// By the count while a change is on its way ([`View::pending`]).
+    loading: gtk::Spinner,
 }
 
 impl View {
@@ -889,6 +918,7 @@ impl View {
             .set(&self.shared.base.library.id.to_string(), choice.clone());
         if choice.scope() != self.choice.borrow().scope() {
             tracing::Span::current().record("branch", "rescope");
+            self.pending(true);
             self.rescope(choice);
             return;
         }
@@ -932,6 +962,10 @@ impl View {
                     Err(e) => {
                         tracing::Span::current().record("outcome", "error");
                         tracing::warn!(error = %e, "library not loaded in its new scope");
+                        // What showed stays, no longer pending.
+                        if let Some(view) = holder.borrow().as_ref() {
+                            view.pending(false);
+                        }
                         toasts.add_toast(crate::markup::toast(&e.to_string()));
                     }
                 }
@@ -957,6 +991,7 @@ impl View {
             Plan::Plain => self.plain(),
             Plan::Refused(why) => self.fall_back(&why),
             Plan::Sorted(request) => {
+                self.pending(true);
                 let view = Rc::downgrade(self);
                 let (session, id) = (
                     self.shared.base.session.clone(),
@@ -978,6 +1013,7 @@ impl View {
                         }
                         span.record("outcome", "shown");
                         if let Some(e) = view.show(request, first, generation) {
+                            view.pending(false);
                             span.record("outcome", "error");
                             tracing::warn!(error = %e, "sorted library not loaded");
                             view.toast(&e.to_string());
@@ -1008,6 +1044,23 @@ impl View {
             )
             .upcast(),
         );
+    }
+
+    /// While a change is on its way, the grid showing is dimmed and takes
+    /// no clicks, and a spinner turns by the count: the toggle or the tick
+    /// says at once what was asked, and this that it is coming, so the
+    /// old content is not taken for the new. The next content put in
+    /// ([`View::put`]) ends it, and so does a failure.
+    fn pending(&self, on: bool) {
+        let scroller = &self.shared.base.slots.scroller;
+        if on {
+            scroller.add_css_class(PENDING);
+        } else {
+            scroller.remove_css_class(PENDING);
+        }
+        scroller.set_can_target(!on);
+        self.widgets.loading.set_visible(on);
+        self.widgets.loading.set_spinning(on);
     }
 
     /// The notice under the header bar while `sources` are out of reach;
@@ -1119,6 +1172,7 @@ impl View {
     /// outlives `library.put`, which times the swap alone, the old child's
     /// teardown with it).
     fn put(&self, widget: gtk::Widget) {
+        self.pending(false);
         let scroller = &self.shared.base.slots.scroller;
         // Apart: the old child's teardown, then the new one's attaching,
         // where a new grid builds and binds its cards as it is mapped.
@@ -1482,6 +1536,12 @@ impl Widgets {
         counted.append(&count.0);
         counted.append(&count.1);
         title.append(&counted);
+        let loading = gtk::Spinner::builder()
+            .visible(false)
+            .valign(gtk::Align::Center)
+            .tooltip_text("Loading")
+            .build();
+        title.append(&loading);
         let chips = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .column_spacing(8)
@@ -1543,6 +1603,7 @@ impl Widgets {
             count,
             counted,
             empty,
+            loading,
         }
     }
 
@@ -2820,6 +2881,31 @@ mod tests {
             built > 0 && built <= columns * 34,
             "{built} cards for {columns} columns at {width}px"
         );
+    }
+
+    /// A scope asked for is seen to be coming at once: the grid dims and
+    /// the spinner turns before any answer, and both end with the new
+    /// content.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_scope_change_shows_it_is_coming_until_it_comes() {
+        let cache = meta_cache();
+        let (home, scroller) = open_in(&cache, LibraryKind::Movies);
+        scope_toggle(&home, MetaScope::All).set_active(true);
+        let at_once = (
+            scroller.has_css_class(PENDING),
+            home.widgets.loading.is_visible(),
+        );
+        let all = remade(&cache, &home);
+        assert!(crate::ui_test::spin_until(
+            std::time::Duration::from_secs(5),
+            || count_text(&all) == "8 films from all your servers"
+        ));
+        let after = (
+            scroller.has_css_class(PENDING),
+            all.widgets.loading.is_visible(),
+        );
+        assert_eq!((at_once, after), ((true, true), (false, false)));
     }
 
     /// A page fetched again behind a reopened library says so, and names

@@ -546,6 +546,10 @@ mod tests {
                 set_skip_intros: off.clone(),
                 show_diagnostics: false,
                 set_show_diagnostics: off,
+                page_size: crate::settings::DEFAULT_PAGE_SIZE,
+                set_page_size: std::rc::Rc::new(|_| {}),
+                texture_cache_mib: crate::settings::DEFAULT_TEXTURE_CACHE_MIB,
+                set_texture_cache_mib: std::rc::Rc::new(|_| {}),
                 telemetry: None,
             },
             servers: Servers {

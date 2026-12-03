@@ -132,6 +132,18 @@ In Tempo, search `{resource.service.name="spoolframe-linux" && name="library.int
 and read each trace's critical path. Do not add up overlapping spans. Record
 p50, p95 and p99 per run, with the sample count.
 
+## Settings
+
+Settings › Connection › Library, kept in `settings.ini` under `[library]`.
+Both apply from the next start:
+
+- `page-size`: how many items a library asks for at once. The default is 100,
+  from 25 to 500. The server reads every item of a page before it answers, so
+  a smaller page comes sooner.
+- `texture-cache-mib`: how much decoded artwork is kept in memory. The default
+  is 192 MiB, from 32 to 1024. Compare budgets by `art_texture_hit` against
+  `art_requested` in `frame.settle`.
+
 ## Experiments
 
 `SPOOLFRAME_LINUX_EXPERIMENT`, a comma list, turns one suspected cost off for a

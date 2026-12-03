@@ -285,7 +285,7 @@ fn textures() -> &'static foyer::Cache<String, gdk::Texture> {
     static TEXTURES: std::sync::OnceLock<foyer::Cache<String, gdk::Texture>> =
         std::sync::OnceLock::new();
     TEXTURES.get_or_init(|| {
-        foyer::Cache::builder(TEXTURE_BUDGET)
+        foyer::Cache::builder(TEXTURE_BUDGET.load(Ordering::Relaxed))
             .with_weighter(|key: &String, texture: &gdk::Texture| {
                 key.len() + texture_bytes(texture)
             })
@@ -293,8 +293,17 @@ fn textures() -> &'static foyer::Cache<String, gdk::Texture> {
     })
 }
 
-/// How much decoded artwork is kept: some 240 small posters.
-const TEXTURE_BUDGET: usize = 128 * 1024 * 1024;
+/// How much decoded artwork is kept, in bytes: the setting read at
+/// start-up ([`set_texture_budget`], Settings › Connection › Library).
+static TEXTURE_BUDGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(
+    crate::settings::DEFAULT_TEXTURE_CACHE_MIB as usize * 1024 * 1024,
+);
+
+/// Sets how much decoded artwork is kept, in MiB, for this run: once, at
+/// start-up, before the first artwork is drawn (the cache is made then).
+pub fn set_texture_budget(mib: u32) {
+    TEXTURE_BUDGET.store(mib as usize * 1024 * 1024, Ordering::Relaxed);
+}
 
 /// A texture's pixels in memory, four bytes each.
 fn texture_bytes(texture: &gdk::Texture) -> usize {

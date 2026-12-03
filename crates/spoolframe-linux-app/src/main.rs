@@ -222,6 +222,12 @@ fn main() -> Result<()> {
         application.connect_startup(move |_| export.start(settings::Settings::load().telemetry()));
     }
 
+    {
+        // Read once: pages and the decoded artwork are kept by them.
+        let settings = settings::Settings::load();
+        library::set_page_size(settings.page_size());
+        artwork::set_texture_budget(settings.texture_cache_mib());
+    }
     let artwork_cache = open_artwork_cache(&runtime);
     app.run::<app::App>(app::Init {
         client,

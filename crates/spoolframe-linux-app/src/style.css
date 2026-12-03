@@ -1385,6 +1385,24 @@ button.alert-response.destructive {
   margin: 20px 28px 4px;
 }
 
+/* Home's rows while they load (views.rs, loading_rows): their blank
+   tiles pulse. */
+@keyframes loading-pulse {
+  from { opacity: 1; }
+  to { opacity: 0.45; }
+}
+
+.loading-row .tile-placeholder {
+  animation: loading-pulse 900ms ease-in-out infinite alternate;
+}
+
+/* A library's grid while a change is on its way: dimmed, so the old
+   content is not taken for the new (library.rs, View::pending). */
+.library-pending {
+  opacity: 0.45;
+  transition: opacity 120ms ease-out;
+}
+
 .library-grid {
   padding: 16px 20px;
 }

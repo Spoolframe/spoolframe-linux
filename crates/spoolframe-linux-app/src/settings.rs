@@ -29,6 +29,9 @@ const SHOW_HDR: &str = "show-hdr";
 const PLAYBACK: &str = "playback";
 const SKIP_INTROS: &str = "skip-intros";
 const DIAGNOSTICS: &str = "show-diagnostics";
+const LIBRARY: &str = "library";
+const PAGE_SIZE: &str = "page-size";
+const TEXTURE_CACHE: &str = "texture-cache-mib";
 const TELEMETRY: &str = "telemetry";
 const TELEMETRY_ENABLED: &str = "enabled";
 /// Only `http` (OTLP/HTTP with protobuf) is read; kept so a later
@@ -40,6 +43,13 @@ const TELEMETRY_METRICS: &str = "metrics";
 const TELEMETRY_LOGS: &str = "logs";
 const TELEMETRY_SAMPLE_RATIO: &str = "sample-ratio";
 const TELEMETRY_PLAINTEXT: &str = "allow-plaintext";
+
+/// The page sizes a library may ask for: the server's largest is 500.
+pub const PAGE_SIZES: std::ops::RangeInclusive<u32> = 25..=500;
+pub const DEFAULT_PAGE_SIZE: u32 = 100;
+/// The decoded artwork kept, in MiB.
+pub const TEXTURE_CACHE_MIBS: std::ops::RangeInclusive<u32> = 32..=1024;
+pub const DEFAULT_TEXTURE_CACHE_MIB: u32 = 192;
 
 pub struct Settings {
     /// `None` without a home directory: settings then last for this run.
@@ -198,6 +208,50 @@ impl Settings {
         self.save();
     }
 
+    /// How many items a library asks the server for at once (Settings ›
+    /// Connection › Library); [`PAGE_SIZES`], 100 by default. Fewer come
+    /// sooner: the server reads every item of a page before it answers.
+    /// Read once at start-up: pages already fetched are kept by it.
+    pub fn page_size(&self) -> u32 {
+        self.file
+            .integer(LIBRARY, PAGE_SIZE)
+            .ok()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| PAGE_SIZES.contains(n))
+            .unwrap_or(DEFAULT_PAGE_SIZE)
+    }
+
+    pub fn set_page_size(&mut self, size: u32) {
+        self.file.set_integer(
+            LIBRARY,
+            PAGE_SIZE,
+            size.clamp(*PAGE_SIZES.start(), *PAGE_SIZES.end()) as i32,
+        );
+        self.save();
+    }
+
+    /// How much decoded artwork is kept in memory, in MiB (Settings ›
+    /// Connection › Library); [`TEXTURE_CACHE_MIBS`], 192 by default. More
+    /// keeps more posters drawn at once when a grid is made again. Read
+    /// once at start-up.
+    pub fn texture_cache_mib(&self) -> u32 {
+        self.file
+            .integer(LIBRARY, TEXTURE_CACHE)
+            .ok()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| TEXTURE_CACHE_MIBS.contains(n))
+            .unwrap_or(DEFAULT_TEXTURE_CACHE_MIB)
+    }
+
+    pub fn set_texture_cache_mib(&mut self, mib: u32) {
+        self.file.set_integer(
+            LIBRARY,
+            TEXTURE_CACHE,
+            mib.clamp(*TEXTURE_CACHE_MIBS.start(), *TEXTURE_CACHE_MIBS.end()) as i32,
+        );
+        self.save();
+    }
+
     /// Telemetry export's settings (Settings › This computer ›
     /// Telemetry). What is kept and does not pass [`TelemetryConfig::check`]
     /// (edited by hand, or from a later version) reads as off: export is
@@ -278,6 +332,36 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A library asks for 100 items at once, and keeps 192 MiB of decoded
+    /// artwork, until changed; a change is kept for the next start.
+    #[test]
+    fn library_loading_has_its_defaults_until_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        let mut settings = Settings::at(&path);
+        let defaults = (settings.page_size(), settings.texture_cache_mib());
+        settings.set_page_size(250);
+        settings.set_texture_cache_mib(256);
+        let kept = Settings::at(&path);
+        assert_eq!(
+            (defaults, (kept.page_size(), kept.texture_cache_mib())),
+            ((100, 192), (250, 256))
+        );
+    }
+
+    /// A value out of range (edited by hand) reads as the default.
+    #[test]
+    fn a_page_size_out_of_range_reads_as_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        std::fs::write(&path, "[library]\npage-size=5000\ntexture-cache-mib=1\n").unwrap();
+        let settings = Settings::at(&path);
+        assert_eq!(
+            (settings.page_size(), settings.texture_cache_mib()),
+            (100, 192)
+        );
+    }
 
     /// Relays are used unless the user turned them off, and turning them
     /// off is kept for the next start (P6-03).

@@ -464,6 +464,9 @@ pub type SetRecent = Rc<dyn Fn(RecentlyPlayedPreferences)>;
 /// Turns skipping intros on or off.
 pub type SetSkipIntros = Rc<dyn Fn(bool)>;
 
+/// Keeps a number setting.
+pub type SetNumber = Rc<dyn Fn(u32)>;
+
 /// The quality a playback starts at (P6-06), Original by default: the
 /// player's Quality menu offers the same choices, for the one playing.
 fn streaming(
@@ -558,6 +561,11 @@ pub struct Device {
     pub set_skip_intros: SetSkipIntros,
     pub show_diagnostics: bool,
     pub set_show_diagnostics: SetSkipIntros,
+    /// Items a library asks for at once, and decoded artwork kept (MiB).
+    pub page_size: u32,
+    pub set_page_size: SetNumber,
+    pub texture_cache_mib: u32,
+    pub set_texture_cache_mib: SetNumber,
     /// Telemetry export; `None` where there is none (in tests).
     pub telemetry: Option<crate::telemetry_page::Telemetry>,
 }
@@ -636,7 +644,54 @@ pub(crate) fn connection(device: &Device) -> adw::PreferencesPage {
         .build();
     group.add(&relays);
     page.add(&group);
+    page.add(&library(device));
     page
+}
+
+/// How a library loads: items asked for at once, and the decoded artwork
+/// kept. Both apply from the next start.
+fn library(device: &Device) -> adw::PreferencesGroup {
+    let number = |value: u32, range: &std::ops::RangeInclusive<u32>, step: f64| {
+        gtk::Adjustment::new(
+            f64::from(value),
+            f64::from(*range.start()),
+            f64::from(*range.end()),
+            step,
+            step * 4.0,
+            0.0,
+        )
+    };
+    let page_size = adw::SpinRow::builder()
+        .use_markup(false)
+        .title("Items loaded at once")
+        .subtitle("Fewer show sooner; more scroll further before loading again.")
+        .adjustment(&number(
+            device.page_size,
+            &crate::settings::PAGE_SIZES,
+            25.0,
+        ))
+        .build();
+    let set_page_size = device.set_page_size.clone();
+    page_size.connect_value_notify(move |row| set_page_size(row.value() as u32));
+    let textures = adw::SpinRow::builder()
+        .use_markup(false)
+        .title("Artwork kept in memory (MiB)")
+        .subtitle("More draws posters seen before at once, and takes more memory.")
+        .adjustment(&number(
+            device.texture_cache_mib,
+            &crate::settings::TEXTURE_CACHE_MIBS,
+            32.0,
+        ))
+        .build();
+    let set_textures = device.set_texture_cache_mib.clone();
+    textures.connect_value_notify(move |row| set_textures(row.value() as u32));
+    let group = adw::PreferencesGroup::builder()
+        .title("Library")
+        .description("Applies when Spoolframe next starts.")
+        .build();
+    group.add(&page_size);
+    group.add(&textures);
+    group
 }
 
 /// Downloads (PX-38), as the LinuxSettingsDevice board has them: the room

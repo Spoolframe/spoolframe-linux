@@ -513,6 +513,27 @@ pub fn caption_label(text: &str, classes: &[&str]) -> gtk::Label {
         .build()
 }
 
+/// How many blank tiles a loading row shows: more than fit, so its end
+/// is not seen.
+const LOADING_TILES: usize = 10;
+
+/// A page's rows while it loads: each heading over blank tiles that
+/// pulse, so the page is seen to be coming rather than empty. Their
+/// accessible label says so. Replaced whole by the loaded rows.
+pub fn loading_rows(titles: &[&str]) -> Vec<gtk::Box> {
+    titles
+        .iter()
+        .map(|title| {
+            let row = row(title, (0..LOADING_TILES).map(|_| placeholder_card()));
+            row.add_css_class("loading-row");
+            row.update_property(&[gtk::accessible::Property::Label(&format!(
+                "{title}, loading"
+            ))]);
+            row
+        })
+        .collect()
+}
+
 /// A poster-sized blank for an item whose page has not loaded yet.
 pub fn placeholder_card() -> gtk::Widget {
     crate::perf::count(|c| c.placeholders += 1);
@@ -1142,6 +1163,21 @@ mod tests {
             child = c.next_sibling();
         }
         false
+    }
+
+    /// A page loading shows its rows' shape, blank tiles that pulse, not
+    /// an empty page.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_loading_page_shows_rows_of_blank_tiles() {
+        gtk::init().unwrap();
+        adw::init().unwrap();
+        let rows = loading_rows(&["Continue watching", "Recently added"]);
+        assert!(
+            rows.len() == 2
+                && rows.iter().all(|r| r.has_css_class("loading-row")
+                    && has_class(r.upcast_ref(), "tile-placeholder"))
+        );
     }
 
     /// A grid builds a few hundred cards: a card's menu is made only when

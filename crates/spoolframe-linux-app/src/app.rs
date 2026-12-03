@@ -599,6 +599,8 @@ pub enum Msg {
     /// ended the session here (P4-01).
     StoppedRemembering,
     SetShowDiagnostics(bool),
+    SetPageSize(u32),
+    SetTextureCacheMib(u32),
     /// Leave the full player and keep playing in the bar.
     MinimizePlayer,
     /// Take a card out of its home row (`true`), or put it back (`false`,
@@ -1858,6 +1860,10 @@ impl Component for App {
                 self.library = None;
                 widgets.stack.pop_to_page(&widgets.root_page);
                 self.load_home(&sender);
+                // Not when there is no session to load them from.
+                if self.session.is_some() {
+                    home_loading(widgets);
+                }
             }
             Msg::Select(Row::Search) => {
                 widgets.new_playlist.set_visible(false);
@@ -2741,6 +2747,8 @@ impl Component for App {
                 }
             }
             Msg::SetShowDiagnostics(on) => self.settings.set_show_diagnostics(on),
+            Msg::SetPageSize(size) => self.settings.set_page_size(size),
+            Msg::SetTextureCacheMib(mib) => self.settings.set_texture_cache_mib(mib),
             Msg::SessionEnded => self.signed_out(widgets, &sender),
             Msg::ProfileChanged(event) => {
                 // The profile in use, while its session is: once left or
@@ -4099,6 +4107,16 @@ impl App {
                     set_skip_intros,
                     show_diagnostics: self.settings.show_diagnostics(),
                     set_show_diagnostics,
+                    page_size: self.settings.page_size(),
+                    set_page_size: {
+                        let sender = sender.clone();
+                        Rc::new(move |size| sender.input(Msg::SetPageSize(size)))
+                    },
+                    texture_cache_mib: self.settings.texture_cache_mib(),
+                    set_texture_cache_mib: {
+                        let sender = sender.clone();
+                        Rc::new(move |mib| sender.input(Msg::SetTextureCacheMib(mib)))
+                    },
                     telemetry: Some(telemetry),
                 },
             },
@@ -4311,11 +4329,11 @@ impl App {
         self.restore_queue(sender);
         widgets.stack.pop_to_page(&widgets.root_page);
         widgets.window_stack.pop_to_page(&widgets.library_page);
-        clear(&widgets.content);
         widgets.screens.set_visible_child_name("library");
         self.load_libraries(sender);
         self.load_playlists(sender);
         self.load_home(sender);
+        home_loading(widgets);
     }
 
     /// Hears the server's playlist changes for the session in use,
@@ -6287,6 +6305,16 @@ fn scope_of(kind: LibraryKind) -> SearchScope {
         LibraryKind::Shows => SearchScope::Shows,
         LibraryKind::Music => SearchScope::Music,
     }
+}
+
+/// Home's rows' shape at once, until they load ([`views::loading_rows`]):
+/// not an empty page while the server answers.
+fn home_loading(widgets: &AppWidgets) {
+    show(
+        widgets,
+        "Home",
+        views::loading_rows(&["Continue watching", "Recently added"]),
+    );
 }
 
 fn show_error(widgets: &AppWidgets, title: &str, error: &BackendError, retry: Rc<dyn Fn()>) {
