@@ -347,6 +347,28 @@ fn scan_plugins_in_process() {
     unsafe { std::env::set_var("GST_REGISTRY_FORK", "no") };
 }
 
+/// Confined, the app may not write /tmp or /var/tmp, where SQLite, GLib
+/// and the rest make their temporary files: SQLite then fails a query
+/// whose temporary table outgrows memory with "unable to open database
+/// file" (the SDK's offline database, reading a long playlist). Its own
+/// temporary directory instead, in its cache, which it may write.
+fn private_temp() {
+    let Some(dir) = spoolframe_linux_core::paths::cache_dir().map(|dir| dir.join(TEMP)) else {
+        return;
+    };
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(error = %e, dir = %dir.display(), "no temporary directory of the app's own");
+        return;
+    }
+    // SAFETY: called from `confine`, before GTK, GStreamer or the SDK
+    // start a thread (it warns when others run), so nothing reads the
+    // environment while it changes.
+    unsafe { std::env::set_var("TMPDIR", &dir) };
+}
+
+/// The app's temporary directory, in its cache ([`private_temp`]).
+const TEMP: &str = "tmp";
+
 /// The key helper's confinement (P7-08), run in the helper the app forks
 /// before it confines itself ([`spoolframe_linux_core::fido2::broker`]):
 /// the same seccomp filter, so it starts no program; Landlock with the
@@ -430,6 +452,7 @@ pub fn confine() -> Confinement {
     }
     if confinement.landlock.is_some() {
         let _ = KEYS_AT_START.set(keys.len());
+        private_temp();
     }
     match (landlock, seccomp) {
         (Ok(abi), Ok(())) => tracing::info!(
@@ -780,6 +803,15 @@ pub fn self_check(confinement: Confinement, probe: &Path) -> bool {
         },
         None => say("data: no directory", false),
     }
+    // The SDK's offline database (downloads, playlists kept offline), as
+    // it opens it: SQLite in WAL mode, with its -wal and -shm files.
+    match spoolframe_linux_core::paths::data_dir().map(|dir| dir.join("self-check.sqlite3")) {
+        Some(file) => match sqlite(&file) {
+            Ok(()) => say("sqlite: written", true),
+            Err(e) => say(&format!("sqlite: {e}"), false),
+        },
+        None => say("sqlite: no directory", false),
+    }
     match crate::playback::init()
         .map_err(|e| e.to_string())
         .and_then(|()| {
@@ -849,6 +881,37 @@ pub fn self_check(confinement: Confinement, probe: &Path) -> bool {
         Err(e) => say(&format!("fido: cannot list keys ({e})"), false),
     }
     ok
+}
+
+/// Opens `file` as the SDK opens its offline database, in WAL mode,
+/// writes to it and reads it back; then removes it, with its -wal and
+/// -shm files.
+fn sqlite(file: &Path) -> Result<(), String> {
+    let used = || -> rusqlite::Result<i64> {
+        let db = rusqlite::Connection::open(file)?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS checked (n INTEGER); INSERT INTO checked VALUES (1);",
+        )?;
+        // A sort or an index too large for memory goes to a temporary
+        // file, which SQLite makes in its temporary directory.
+        // The SDK's playlist reads fill a temporary table with a playlist's
+        // items; a long one spills it, as these rows do past a small cache.
+        db.execute_batch(
+            "PRAGMA temp_store = FILE; PRAGMA temp.cache_size = 8; \
+             CREATE TEMP TABLE spilled (id TEXT PRIMARY KEY) WITHOUT ROWID; \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) \
+             INSERT INTO spilled SELECT printf('item-%08d', i) FROM n;",
+        )?;
+        db.query_row("SELECT count(*) FROM checked", [], |row| row.get(0))
+    };
+    let result = used().map(|_| ()).map_err(|e| e.to_string());
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = file.as_os_str().to_owned();
+        name.push(suffix);
+        let _ = std::fs::remove_file(name);
+    }
+    result
 }
 
 /// What the SDK's TLS provider (aws-lc-rs, iroh's) does on its first

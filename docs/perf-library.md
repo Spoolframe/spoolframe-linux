@@ -39,11 +39,19 @@ linked to the wait, with the same `interaction_id`:
   interaction's start;
 - `timed_out`: true when work was still pending 3 s after the start;
 - the counts: `setup`, `bind`, `unbind`, `bind_us`, `cards`, `placeholders`;
-- the artwork: `art_requested`, `art_cached` (served from the device cache),
-  `art_decoded`, `art_decode_us` (on the main thread), `art_slow_decodes`
-  (longer than a 60 Hz frame), `art_painted`, `art_dropped` (its tile was gone),
-  `art_failed`, and `art_fetch_us` (bytes from the cache or server, off the main
-  thread).
+- the artwork:
+  - `art_requested`;
+  - `art_texture_hit`: painted at once from the decoded artwork kept in memory,
+    with no decode;
+  - `art_cached`: bytes served from the device cache;
+  - `art_decoded` and `art_decode_us`: decoded on a worker thread, two to four
+    at once;
+  - `art_slow_decodes`: decodes longer than a 60 Hz frame;
+  - `art_painted` and `art_paint_us`: painted on the main thread;
+  - `art_dropped`: its tile was gone, nothing decoded;
+  - `art_failed`;
+  - `art_fetch_us`: the bytes, from the cache or the server, off the main
+    thread.
 
 The counts are of everything on the main thread meanwhile, not only this
 grid's.
@@ -59,7 +67,7 @@ Its children:
 | `library.present`, `library.view`, `library.show`, `library.sync` (`chips` made, `reentries`: handlers run while it set the controls) | GTK work. |
 | `pages.resize` (`alloc_us`, `splice_us`), `pages.fill` (`convert_us`, `splice_us`) | The grid's model: placeholders made per total, then a page's items put in. |
 | `library.widgets` | The header, menus and Filters pane built for a page: `sections`, `checks`. |
-| `library.grid` | A new grid and its factory, over `items`. |
+| `library.grid` | A new grid and its factory, over `items`, with `columns`: the most columns it has, fitted to its width. GTK keeps 30 rows of them built. |
 | `library.put` | Swapping the scroller's child: `teardown_us` (the old one), then `attach_us` (the new one), with what attaching did: `attach_binds`, `attach_bind_us`, `attach_cards`, `attach_art`. A new grid builds and binds its cards as it is mapped. |
 | `sdk.call` | The Linux adapter's call, named by `op` (`items`, `artwork` and so on), only inside another span. |
 | `sdk.*` | The SDK's own: `sdk.items`, `sdk.filter_values`, `sdk.catalog_read` (`cache`), `sdk.rpc`, `sdk.connection`, `sdk.exchange`. |

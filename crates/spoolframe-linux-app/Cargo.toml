@@ -23,6 +23,11 @@ pango = { workspace = true }
 imagesize = { workspace = true }
 qrcode = { workspace = true }
 anyhow = { workspace = true }
+# The decoded artwork kept in memory (src/artwork.rs), as core keeps the bytes.
+foyer = { workspace = true }
+# The sandbox's self-check opens a database as the SDK's offline one is
+# (src/sandbox.rs); the SDK's own version and build of SQLite.
+rusqlite = { version = "0.43", features = ["bundled"] }
 thiserror = { workspace = true }
 spoolframe-telemetry = { workspace = true }
 opentelemetry = { workspace = true }

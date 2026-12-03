@@ -17,7 +17,7 @@ use crate::artwork::Art;
 use crate::show_order;
 
 const LANDSCAPE: (i32, i32) = (300, 169);
-const PORTRAIT: (i32, i32) = (140, 210);
+pub(crate) const PORTRAIT: (i32, i32) = (140, 210);
 /// Albums and artists: square, as their covers are.
 const ALBUM: (i32, i32) = (160, 160);
 
@@ -481,14 +481,21 @@ fn poster(item: &Item, cards: &Cards, detail: bool, servers: bool, art: bool) ->
         caption.append(&caption_label(&facts.title, &["card-caption"]));
     }
     let card = card(item, &tile, &caption, size.0, &cards.open);
-    let mut groups = Vec::new();
-    if music && let Some(enqueue) = &cards.enqueue {
-        let (item, enqueue) = (item.clone(), enqueue.clone());
-        groups.push(enqueue_entries(move |at| enqueue(item.clone(), at)));
-    }
-    groups.extend(add_entry(item, cards.add_to_playlist.as_ref()).map(|e| vec![e]));
-    if !groups.is_empty() {
-        context_menu(&card, &menu_popover(groups));
+    // The menu is made when first opened: a grid builds a few hundred
+    // cards, and a popover each was a good part of building them.
+    let enqueue = if music { cards.enqueue.clone() } else { None };
+    let add = cards.add_to_playlist.clone();
+    if enqueue.is_some() || add.is_some() {
+        let item = item.clone();
+        lazy_context_menu(&card, move || {
+            let mut groups = Vec::new();
+            if let Some(enqueue) = &enqueue {
+                let (item, enqueue) = (item.clone(), enqueue.clone());
+                groups.push(enqueue_entries(move |at| enqueue(item.clone(), at)));
+            }
+            groups.extend(add_entry(&item, add.as_ref()).map(|e| vec![e]));
+            menu_popover(groups)
+        });
     }
     card
 }
@@ -1124,6 +1131,40 @@ mod tests {
             child = c.next_sibling();
         }
         false
+    }
+
+    fn has_popover(widget: &gtk::Widget) -> bool {
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            if c.is::<gtk::Popover>() || has_popover(&c) {
+                return true;
+            }
+            child = c.next_sibling();
+        }
+        false
+    }
+
+    /// A grid builds a few hundred cards: a card's menu is made only when
+    /// it is first opened, not with the card.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_card_has_no_menu_made_until_it_is_opened() {
+        gtk::init().unwrap();
+        adw::init().unwrap();
+        let cards = Cards {
+            open: std::rc::Rc::new(|_| {}),
+            art: None,
+            set_watched: None,
+            hide: None,
+            enqueue: None,
+            open_person: None,
+            add_to_playlist: Some(std::rc::Rc::new(|_| {})),
+            hearts: None,
+            servers: Default::default(),
+            shows: Default::default(),
+        };
+        let film = spoolframe_linux_core::mock::movie("12", "Fargo");
+        assert!(!has_popover(&grid_card(&film, &cards, false)));
     }
 
     /// A meta library's grid past Home mixes servers: a paired server's

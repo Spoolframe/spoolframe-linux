@@ -6594,6 +6594,7 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
+ "foyer",
  "glib-build-tools",
  "gst-plugin-gtk4",
  "gstreamer",
@@ -6609,6 +6610,7 @@ dependencies = [
  "pyroscope",
  "qrcode",
  "relm4",
+ "rusqlite",
  "rustls",
  "seccompiler",
  "serde",

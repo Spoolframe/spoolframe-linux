@@ -6,6 +6,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
@@ -81,14 +82,7 @@ impl Art {
         let Some(id) = first_of(artwork, kinds) else {
             return;
         };
-        let (session, server, cache) = (
-            self.session.clone(),
-            self.server.clone(),
-            self.cache.clone(),
-        );
-        load(tile, move |network| async move {
-            fetch(session, server, cache, id, size, network).await
-        });
+        self.show_id(tile, &id, size);
     }
 
     /// Draws the first of `kinds` the item has over `tile` as a wide hero
@@ -168,13 +162,22 @@ impl Art {
     /// Draws the artwork `id` names over `tile`, once it loads: a
     /// playlist's cover (PX-53), which is not one of an item's kinds.
     pub fn show_id(self: &Rc<Self>, tile: &gtk::Overlay, id: &ArtworkId, size: ArtworkSize) {
+        let key = texture_key(&self.server, id, size);
+        perf::count(|c| c.art_requested += 1);
+        // Decoded before, and kept: painted now, the same texture, so the
+        // renderer keeps its upload too.
+        if let Some(texture) = textures().get(&key) {
+            perf::count(|c| c.art_texture_hit += 1);
+            painted(tile, texture.value());
+            return;
+        }
         let (session, server, cache, id) = (
             self.session.clone(),
             self.server.clone(),
             self.cache.clone(),
             id.clone(),
         );
-        load(tile, move |network| async move {
+        load(tile, key, move |network| async move {
             fetch(session, server, cache, id, size, network).await
         });
     }
@@ -271,70 +274,211 @@ async fn fetch_backdrop(
 const FACE_ASKS: u32 = 4;
 const FACE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// The decoded artwork kept for every session, by memory: textures the
+/// size of [`TEXTURE_BUDGET`] at most, the least used going first. A grid
+/// made again (another scope, a filter) shows mostly the posters it showed:
+/// kept, they are neither decoded nor uploaded to the GPU again, as the
+/// renderer keeps the upload of a texture it is handed again. Keyed as the
+/// device's cache keys the bytes ([`ArtworkCache`]): per server, as those
+/// are.
+fn textures() -> &'static foyer::Cache<String, gdk::Texture> {
+    static TEXTURES: std::sync::OnceLock<foyer::Cache<String, gdk::Texture>> =
+        std::sync::OnceLock::new();
+    TEXTURES.get_or_init(|| {
+        foyer::Cache::builder(TEXTURE_BUDGET)
+            .with_weighter(|key: &String, texture: &gdk::Texture| {
+                key.len() + texture_bytes(texture)
+            })
+            .build()
+    })
+}
+
+/// How much decoded artwork is kept: some 240 small posters.
+const TEXTURE_BUDGET: usize = 128 * 1024 * 1024;
+
+/// A texture's pixels in memory, four bytes each.
+fn texture_bytes(texture: &gdk::Texture) -> usize {
+    let pixels = texture.width().max(0) as usize * texture.height().max(0) as usize;
+    pixels * 4
+}
+
+/// The key artwork `id` at `size` from `server` is kept under.
+fn texture_key(server: &ServerKey, id: &ArtworkId, size: ArtworkSize) -> String {
+    format!("{}/{}/{}", server.0, size.as_str(), id)
+}
+
+/// What became of a tile's artwork off the main thread.
+#[derive(Debug)]
+enum Prepared {
+    /// Its texture, with how long the bytes took to come, and the decode
+    /// when this request made it (`None`: another request decoded it, or
+    /// it was kept).
+    Texture {
+        texture: gdk::Texture,
+        fetch: Duration,
+        decode: Option<Duration>,
+    },
+    /// The bytes did not come.
+    NoBytes(BackendError, Duration),
+    /// The bytes are no image to show.
+    NotImage(String, Duration),
+    /// The tile went before its turn to be decoded: nothing was decoded.
+    TileGone(Duration),
+}
+
+/// How many artworks are decoded at once: half the processors, two to
+/// four. A grid asks for a few hundred at a time; unbounded, they would
+/// start as many threads and starve playback.
+fn decoders() -> &'static tokio::sync::Semaphore {
+    static DECODERS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    DECODERS.get_or_init(|| {
+        let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
+        tokio::sync::Semaphore::new((processors / 2).clamp(2, 4))
+    })
+}
+
+/// Fetches `bytes` and decodes them off the main thread, in turn with the
+/// other artworks ([`decoders`]), unless `wanted` turns false first (the
+/// tile was dropped). Decoding there is what keeps a grid's few hundred
+/// posters from stalling the main loop: a texture is safe to make on any
+/// thread (`gdk_texture_new_from_bytes` is documented thread-safe, and
+/// `gdk::Texture` is `Send`); only painting it needs the main thread.
+/// The texture is kept ([`textures`]) under `key`, and two requests for
+/// one key at once decode it once. Runs on the tokio runtime, where the
+/// cache spawns its decode.
+async fn prepare(
+    key: String,
+    bytes: impl std::future::Future<Output = Result<Vec<u8>, BackendError>>,
+    wanted: Arc<AtomicBool>,
+) -> Prepared {
+    let started = Instant::now();
+    let bytes = bytes.await;
+    let fetch = started.elapsed();
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(e) => return Prepared::NoBytes(e, fetch),
+    };
+    let gone = || !wanted.load(Ordering::Relaxed);
+    if gone() {
+        return Prepared::TileGone(fetch);
+    }
+    let Ok(_turn) = decoders().acquire().await else {
+        unreachable!("the decoders' semaphore is never closed")
+    };
+    if gone() {
+        return Prepared::TileGone(fetch);
+    }
+    // Set by the decode, when this request is the one that runs it.
+    let took = Arc::new(std::sync::Mutex::new(None));
+    let decoded = {
+        let took = took.clone();
+        textures()
+            .get_or_fetch(&key, move || async move {
+                let (texture, decode) = tokio::task::spawn_blocking(move || {
+                    let started = Instant::now();
+                    (decode(&bytes), started.elapsed())
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("the decode did not finish: {e}"))?;
+                *took
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(decode);
+                texture.map_err(anyhow::Error::msg)
+            })
+            .await
+    };
+    let decode = *took
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match decoded {
+        Ok(entry) => Prepared::Texture {
+            texture: entry.value().clone(),
+            fetch,
+            decode,
+        },
+        Err(e) => Prepared::NotImage(e.to_string(), fetch),
+    }
+}
+
 /// Runs `bytes` on Relm4's tokio runtime, where the SDK's networking lives,
-/// and paints the image over `tile` on the main loop. Decoded images are
-/// not kept: tiles come and go as a grid scrolls, and decoding cached
-/// bytes again is cheap next to holding every image seen. `bytes` is told
-/// where to mark that it went to the server; each step is counted
-/// ([`perf::Counts`]).
-fn load<B, F>(tile: &gtk::Overlay, bytes: B)
+/// decodes them there too ([`prepare`]), and paints the image over `tile`
+/// on the main loop. `bytes` is told where to mark that it went to the
+/// server; each step is counted ([`perf::Counts`]).
+fn load<B, F>(tile: &gtk::Overlay, key: String, bytes: B)
 where
     B: FnOnce(Option<Arc<AtomicBool>>) -> F,
     F: std::future::Future<Output = Result<Vec<u8>, BackendError>> + Send + 'static,
 {
-    perf::count(|c| c.art_requested += 1);
     let network = Arc::new(AtomicBool::new(false));
+    let wanted = Arc::new(AtomicBool::new(true));
+    {
+        let wanted = wanted.clone();
+        tile.connect_destroy(move |_| wanted.store(false, Ordering::Relaxed));
+    }
     let bytes = bytes(Some(network.clone()));
-    let fetch = relm4::spawn(async move {
-        let started = std::time::Instant::now();
-        let bytes = bytes.await;
-        (bytes, started.elapsed())
-    });
+    let work = relm4::spawn(prepare(key, bytes, wanted));
     let tile = tile.downgrade();
     glib::spawn_future_local(async move {
-        let fetched = match fetch.await {
-            Ok((bytes, took)) => {
-                perf::count(|c| c.art_fetch_us += perf::micros(took));
-                Ok(bytes)
-            }
-            Err(e) => Err(e),
-        };
+        let prepared = work.await;
         if !network.load(Ordering::Relaxed) {
             perf::count(|c| c.art_cached += 1);
         }
-        let bytes = match fetched {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(e)) => {
-                perf::count(|c| c.art_failed += 1);
+        let texture = match prepared {
+            Ok(Prepared::Texture {
+                texture,
+                fetch,
+                decode,
+            }) => {
+                perf::count(|c| {
+                    c.art_fetch_us += perf::micros(fetch);
+                    if let Some(decode) = decode {
+                        c.art_decoded += 1;
+                        c.art_decode_us += perf::micros(decode);
+                        c.art_slow_decodes += u64::from(decode > perf::SLOW_DECODE);
+                    }
+                });
+                texture
+            }
+            Ok(Prepared::TileGone(fetch)) => {
+                perf::count(|c| {
+                    c.art_fetch_us += perf::micros(fetch);
+                    c.art_dropped += 1;
+                });
+                return;
+            }
+            Ok(Prepared::NoBytes(e, fetch)) => {
+                perf::count(|c| {
+                    c.art_fetch_us += perf::micros(fetch);
+                    c.art_failed += 1;
+                });
                 return tracing::debug!(error = %e, "no artwork");
+            }
+            Ok(Prepared::NotImage(e, fetch)) => {
+                perf::count(|c| {
+                    c.art_fetch_us += perf::micros(fetch);
+                    c.art_failed += 1;
+                });
+                return tracing::warn!(error = %e, "artwork is not an image to show");
             }
             Err(e) => {
                 perf::count(|c| c.art_failed += 1);
                 return tracing::warn!(error = %e, "artwork fetch panicked");
             }
         };
-        let started = std::time::Instant::now();
-        let decoded = decode(&bytes);
-        let took = started.elapsed();
-        perf::count(|c| {
-            c.art_decoded += 1;
-            c.art_decode_us += perf::micros(took);
-            c.art_slow_decodes += u64::from(took > perf::SLOW_DECODE);
-        });
-        let texture = match decoded {
-            Ok(texture) => texture,
-            Err(e) => {
-                perf::count(|c| c.art_failed += 1);
-                return tracing::warn!(error = %e, "artwork is not an image to show");
-            }
-        };
         match tile.upgrade() {
-            Some(tile) => {
-                paint(&tile, &texture);
-                perf::count(|c| c.art_painted += 1);
-            }
+            Some(tile) => painted(&tile, &texture),
             None => perf::count(|c| c.art_dropped += 1),
         }
+    });
+}
+
+/// [`paint`], counted.
+fn painted(tile: &gtk::Overlay, texture: &gdk::Texture) {
+    let started = Instant::now();
+    paint(tile, texture);
+    perf::count(|c| {
+        c.art_painted += 1;
+        c.art_paint_us += perf::micros(started.elapsed());
     });
 }
 
@@ -530,6 +674,100 @@ mod tests {
     #[test]
     fn a_small_image_is_decoded() {
         assert!(decode(&SMALL_PNG).is_ok_and(|t| t.width() == 1));
+    }
+    /// Runs `work` on a runtime of its own, as the app's tokio one runs
+    /// [`prepare`].
+    fn on_runtime<T>(work: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Runtime::new().unwrap().block_on(work)
+    }
+
+    /// Each test its own key: the decoded artwork kept is the process's.
+    fn key(test: &str) -> String {
+        texture_key(
+            &ServerKey(format!("test-{test}")),
+            &ArtworkId::new(spoolframe_types::Namespace::Preview, "poster").unwrap(),
+            ArtworkSize::Small,
+        )
+    }
+
+    fn wanted() -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(true))
+    }
+
+    /// Whether `prepared` decoded its texture itself.
+    fn decoded(prepared: &Prepared) -> bool {
+        matches!(
+            prepared,
+            Prepared::Texture {
+                decode: Some(_),
+                ..
+            }
+        )
+    }
+
+    #[test]
+    fn artwork_is_decoded_off_the_main_thread_into_a_texture() {
+        let prepared = on_runtime(prepare(
+            key("decoded"),
+            async { Ok(SMALL_PNG.to_vec()) },
+            wanted(),
+        ));
+        assert!(
+            matches!(&prepared, Prepared::Texture { texture, decode: Some(_), .. } if texture.width() == 1),
+            "{prepared:?}"
+        );
+    }
+
+    /// Shown again (a grid made again), artwork decoded before is kept,
+    /// the same texture.
+    #[test]
+    fn artwork_shown_again_is_not_decoded_again() {
+        let key = key("again");
+        let (first, second) = on_runtime(async {
+            let first = prepare(key.clone(), async { Ok(SMALL_PNG.to_vec()) }, wanted()).await;
+            let second = prepare(key.clone(), async { Ok(SMALL_PNG.to_vec()) }, wanted()).await;
+            (first, second)
+        });
+        assert_eq!((decoded(&first), decoded(&second)), (true, false));
+    }
+
+    /// Two cards with one poster, asked for at once, decode it once.
+    #[test]
+    fn one_artwork_asked_for_twice_at_once_is_decoded_once() {
+        let key = key("twice");
+        let (a, b) = on_runtime(async {
+            tokio::join!(
+                prepare(key.clone(), async { Ok(SMALL_PNG.to_vec()) }, wanted()),
+                prepare(key.clone(), async { Ok(SMALL_PNG.to_vec()) }, wanted()),
+            )
+        });
+        assert_eq!(
+            u8::from(decoded(&a)) + u8::from(decoded(&b)),
+            1,
+            "{a:?} {b:?}"
+        );
+    }
+
+    /// A tile gone before its turn (scrolled past, a grid replaced) has
+    /// nothing decoded for it.
+    #[test]
+    fn artwork_for_a_tile_gone_is_not_decoded() {
+        let key = key("gone");
+        let prepared = on_runtime(prepare(
+            key.clone(),
+            async { Ok(SMALL_PNG.to_vec()) },
+            Arc::new(AtomicBool::new(false)),
+        ));
+        assert!(
+            matches!(prepared, Prepared::TileGone(_)) && textures().get(&key).is_none(),
+            "{prepared:?}"
+        );
+    }
+
+    #[test]
+    fn a_texture_weighs_four_bytes_a_pixel() {
+        let texture = decode(&SMALL_PNG).unwrap();
+        assert_eq!(texture_bytes(&texture), 4);
     }
 
     #[test]

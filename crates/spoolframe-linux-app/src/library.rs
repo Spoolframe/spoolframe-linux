@@ -867,7 +867,7 @@ impl View {
             return;
         }
         span.record("outcome", "changed");
-        perf::begin();
+        let _interaction = perf::begin();
         self.choose(choice);
     }
 
@@ -916,8 +916,10 @@ impl View {
         let open = self.widgets.filters.is_active();
         let values = values_in(&base.session, &base.library.id, choice.filter.scope);
         let toasts = base.slots.toasts.clone();
+        let interaction = perf::hold();
         glib::spawn_future_local(
             async move {
+                let _interaction = interaction;
                 let holder = base.holder.clone();
                 let values = loaded(values.await);
                 match present(base, values, choice, false).await {
@@ -960,8 +962,10 @@ impl View {
                     self.shared.base.session.clone(),
                     self.shared.base.library.id.clone(),
                 );
+                let interaction = perf::hold();
                 glib::spawn_future_local(
                     async move {
+                        let _interaction = interaction;
                         let first = sorted_first(&session, &id, &request).await;
                         let span = tracing::Span::current();
                         let Some(view) = view.upgrade() else {
@@ -1000,6 +1004,7 @@ impl View {
                 &self.shared.base.plain,
                 self.shared.base.cards.clone(),
                 false,
+                self.shared.base.slots.scroller.width(),
             )
             .upcast(),
         );
@@ -1079,7 +1084,8 @@ impl View {
                 // Past Home the grid mixes servers: each paired one's
                 // items are badged.
                 let servers = self.choice.borrow().scope() != MetaScope::Home;
-                self.put(grid(&pages, self.shared.base.cards.clone(), servers).upcast());
+                let width = self.shared.base.slots.scroller.width();
+                self.put(grid(&pages, self.shared.base.cards.clone(), servers, width).upcast());
                 None
             }
             First::Nothing(offline) => {
@@ -1128,7 +1134,18 @@ impl View {
         );
         span.in_scope(|| {
             let started = std::time::Instant::now();
+            // Kept until the main loop is idle: its last reference going
+            // disposes a grid's few hundred cards, which the new grid's
+            // first frame need not wait for.
+            let old = scroller.child();
             scroller.set_child(gtk::Widget::NONE);
+            if let Some(old) = old {
+                let mut old = Some(old);
+                glib::idle_add_local_full(glib::Priority::LOW, move || {
+                    drop(old.take());
+                    glib::ControlFlow::Break
+                });
+            }
             span.record("teardown_us", perf::micros(started.elapsed()));
             let (started, before) = (std::time::Instant::now(), perf::counts());
             scroller.set_child(Some(&widget));
@@ -1429,7 +1446,7 @@ impl Widgets {
                 origin = perf::origin(),
             );
             let _entered = span.enter();
-            perf::begin();
+            let _interaction = perf::begin();
             let weak = button.downgrade();
             perf::first_frame(button, move || weak.upgrade().is_some());
         });
@@ -1933,16 +1950,72 @@ fn heading(text: &str) -> gtk::Label {
         .build()
 }
 
+/// The most columns a grid `width` pixels wide shows: GTK keeps 30 rows
+/// of `max_columns` cards built whatever the width (gtkgridview.c,
+/// `GTK_GRID_VIEW_MAX_VISIBLE_ROWS`), so
+/// 16 built some 480 cards for the twenty on screen, and decoded as many
+/// posters. Never fewer than fit: the narrowest card (a poster) with its
+/// padding, in the grid's own, rounded up by one; so the grid looks as it
+/// did with 16. `None` before the grid has a width.
+fn fit_columns(width: i32) -> Option<u32> {
+    /// `.library-grid`'s side padding and `> child`'s, in style.css.
+    const GRID_PADDING: i32 = 20;
+    const CHILD_PADDING: i32 = 8;
+    let card = views::PORTRAIT.0 + 2 * CHILD_PADDING;
+    let room = width - 2 * GRID_PADDING;
+    (width > 0).then(|| (room.max(0) / card + 1).clamp(1, MAX_COLUMNS as i32) as u32)
+}
+
+/// The most columns a library grid has, on the widest screen.
+const MAX_COLUMNS: u32 = 16;
+
+/// Keeps `grid`'s most columns to what its width fits ([`fit_columns`]),
+/// as its window is resized: its horizontal adjustment's page is its
+/// width. The `max_columns` experiment, when set, is kept instead.
+fn fit_to_width(grid: &gtk::GridView) {
+    if perf::experiments().max_columns.is_some() {
+        return;
+    }
+    type Watch = Rc<RefCell<Option<(gtk::Adjustment, glib::SignalHandlerId)>>>;
+    let watch: Watch = Rc::default();
+    let unwatch = |watch: &Watch| {
+        if let Some((adjustment, id)) = watch.borrow_mut().take() {
+            adjustment.disconnect(id);
+        }
+    };
+    {
+        let watch = watch.clone();
+        grid.connect_hadjustment_notify(move |grid| {
+            unwatch(&watch);
+            let Some(adjustment) = grid.hadjustment() else {
+                return;
+            };
+            let weak = grid.downgrade();
+            let id = adjustment.connect_page_size_notify(move |adjustment| {
+                if let (Some(grid), Some(columns)) =
+                    (weak.upgrade(), fit_columns(adjustment.page_size() as i32))
+                    && grid.max_columns() != columns
+                {
+                    grid.set_max_columns(columns);
+                }
+            });
+            watch.replace(Some((adjustment, id)));
+        });
+    }
+    grid.connect_destroy(move |_| unwatch(&watch));
+}
+
 /// A grid over `pages`; their items fill in as they arrive, a paired
-/// server's badged with `servers`.
+/// server's badged with `servers`. `width` is the scroller's, to build no
+/// more cards than its columns need ([`fit_columns`]).
 #[tracing::instrument(
     target = "spoolframe_perf",
     level = "trace",
     name = "library.grid",
     skip_all,
-    fields(items = pages.store.n_items(), servers)
+    fields(items = pages.store.n_items(), servers, columns = Empty)
 )]
-fn grid(pages: &Rc<Pages>, cards: Rc<Cards>, servers: bool) -> gtk::GridView {
+fn grid(pages: &Rc<Pages>, cards: Rc<Cards>, servers: bool, width: i32) -> gtk::GridView {
     let store = pages.store.clone();
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(|_, item| {
@@ -1985,13 +2058,20 @@ fn grid(pages: &Rc<Pages>, cards: Rc<Cards>, servers: bool) -> gtk::GridView {
         }
     });
 
-    gtk::GridView::builder()
+    let columns = perf::experiments()
+        .max_columns
+        .or(fit_columns(width))
+        .unwrap_or(MAX_COLUMNS);
+    tracing::Span::current().record("columns", columns);
+    let grid = gtk::GridView::builder()
         .model(&gtk::NoSelection::new(Some(store)))
         .factory(&factory)
-        .max_columns(perf::experiments().max_columns.unwrap_or(16))
+        .max_columns(columns)
         .min_columns(1)
         .css_classes(["library-grid"])
-        .build()
+        .build();
+    fit_to_width(&grid);
+    grid
 }
 
 #[cfg(test)]
@@ -2142,10 +2222,9 @@ mod tests {
         (open_with(cache, kind, &scroller), scroller)
     }
 
-    /// [`open_in`], into a scroller the test made: one in a window draws.
-    fn open_with(cache: &Rc<Cache>, kind: LibraryKind, scroller: &gtk::ScrolledWindow) -> Rc<View> {
-        let library = library_of(cache, kind);
-        let cards = Rc::new(Cards {
+    /// Cards that open nothing and draw no artwork.
+    fn no_cards() -> Rc<Cards> {
+        Rc::new(Cards {
             open: Rc::new(|_| {}),
             art: None,
             set_watched: None,
@@ -2156,7 +2235,13 @@ mod tests {
             hearts: None,
             servers: Default::default(),
             shows: Default::default(),
-        });
+        })
+    }
+
+    /// [`open_in`], into a scroller the test made: one in a window draws.
+    fn open_with(cache: &Rc<Cache>, kind: LibraryKind, scroller: &gtk::ScrolledWindow) -> Rc<View> {
+        let library = library_of(cache, kind);
+        let cards = no_cards();
         let slots = Slots {
             scroller: scroller.clone(),
             controls: adw::Bin::new(),
@@ -2670,6 +2755,70 @@ mod tests {
         assert!(
             !pages.is_empty() && pages.iter().all(|p| p.parent.is_none()),
             "{pages:#?}"
+        );
+    }
+
+    /// No width yet (not allocated): the default is kept.
+    #[test]
+    fn a_grid_with_no_width_has_no_fitted_columns() {
+        assert_eq!(fit_columns(0), None);
+    }
+
+    /// Never fewer columns than fit (so the grid looks as it did), one more
+    /// at most.
+    #[test]
+    fn a_grid_keeps_the_columns_its_width_fits_and_one_more() {
+        let fits = |width: i32| ((width - 40) / 156) as u32;
+        for width in [400, 1280, 1920] {
+            let columns = fit_columns(width).unwrap();
+            assert!(
+                columns == fits(width) + 1,
+                "{width}px: {columns} columns, {} fit",
+                fits(width)
+            );
+        }
+    }
+
+    #[test]
+    fn a_narrow_grid_keeps_one_column() {
+        assert_eq!(fit_columns(100), Some(1));
+    }
+
+    #[test]
+    fn a_wide_grid_keeps_sixteen_columns_at_most() {
+        assert_eq!(fit_columns(7680), Some(MAX_COLUMNS));
+    }
+
+    /// GTK keeps 30 rows of a grid's most columns built: fitted to its
+    /// width, a grid of thousands builds some 30 rows of the columns it
+    /// shows, not of 16 (480 cards, and as many posters decoded).
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_grid_builds_cards_for_the_columns_its_width_fits() {
+        gtk::init().unwrap();
+        adw::init().unwrap();
+        let pages = Rc::new(pages());
+        pages.resize(2000);
+        let scroller = gtk::ScrolledWindow::new();
+        let window = gtk::Window::builder()
+            .default_width(1280)
+            .default_height(800)
+            .child(&scroller)
+            .build();
+        window.present();
+        crate::ui_test::spin_until(std::time::Duration::from_secs(2), || scroller.width() > 0);
+        let before = perf::counts();
+        let width = scroller.width();
+        scroller.set_child(Some(&grid(&pages, no_cards(), false, width)));
+        crate::ui_test::spin_until(std::time::Duration::from_millis(500), || false);
+        // Cards made, not binds: a page coming in binds its cards again.
+        let built = perf::counts().since(before).setup;
+        let columns = u64::from(fit_columns(width).unwrap());
+        window.destroy();
+        // A few rows past the 30 GTK keeps, as it builds around its anchor.
+        assert!(
+            built > 0 && built <= columns * 34,
+            "{built} cards for {columns} columns at {width}px"
         );
     }
 

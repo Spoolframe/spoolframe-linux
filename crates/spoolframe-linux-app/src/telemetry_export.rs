@@ -328,6 +328,43 @@ mod tests {
         assert_eq!((names, app), (vec!["library.interaction".to_owned()], true));
     }
 
+    /// An interaction lasts until the last of its work ends: work that
+    /// goes on after its handler returns holds it ([`crate::perf::hold`]),
+    /// and the root's exported end is when that work let go, not when the
+    /// handler returned.
+    #[test]
+    fn an_interaction_ends_when_its_work_does() {
+        let (export, dispatch, runtime) = export();
+        let collector = runtime.block_on(Collector::http());
+        runtime.block_on(export.apply(to(&collector), Vec::new()));
+        tracing::dispatcher::with_default(&dispatch, || {
+            let root = tracing::trace_span!(target: "spoolframe_perf", parent: None, "library.interaction");
+            let (work, child) = root.in_scope(|| {
+                let _interaction = crate::perf::begin();
+                let child = tracing::trace_span!(target: "spoolframe_perf", "library.rescope");
+                (crate::perf::hold(), child)
+            });
+            drop(root);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(child);
+            drop(work);
+        });
+        flush(&export, &runtime);
+        let spans = collector.spans();
+        let end = |name: &str| {
+            spans
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.end_time_unix_nano)
+                .unwrap()
+        };
+        assert!(
+            end("library.interaction") >= end("library.rescope"),
+            "the interaction ended {} ns before its work",
+            end("library.rescope").saturating_sub(end("library.interaction"))
+        );
+    }
+
     #[test]
     fn turned_off_nothing_more_is_sent() {
         let (export, dispatch, runtime) = export();

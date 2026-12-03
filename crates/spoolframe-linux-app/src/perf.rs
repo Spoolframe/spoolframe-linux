@@ -151,9 +151,11 @@ pub(crate) struct Counts {
     pub placeholders: u64,
     /// Artwork asked for by a tile, and how each ended: bytes from the
     /// device's cache (`art_cached`) or the server; decoded (with the time
-    /// it took on the main thread, and how many took over a frame);
+    /// it took, off the main thread, and how many took over a frame);
     /// painted, or dropped because its tile had gone, or failed.
     pub art_requested: u64,
+    /// Painted at once from the decoded artwork kept.
+    pub art_texture_hit: u64,
     pub art_cached: u64,
     pub art_decoded: u64,
     pub art_decode_us: u64,
@@ -162,8 +164,10 @@ pub(crate) struct Counts {
     pub art_dropped: u64,
     pub art_failed: u64,
     /// Time artwork bytes took to come back from the device cache or the
-    /// server, off the main thread.
+    /// server, off the main thread; the decode is off it too, and painting
+    /// the decoded image is on it.
     pub art_fetch_us: u64,
+    pub art_paint_us: u64,
     /// A control's handler run while the app set its own controls.
     pub reentries: u64,
 }
@@ -179,6 +183,7 @@ impl Counts {
             cards: self.cards - start.cards,
             placeholders: self.placeholders - start.placeholders,
             art_requested: self.art_requested - start.art_requested,
+            art_texture_hit: self.art_texture_hit - start.art_texture_hit,
             art_cached: self.art_cached - start.art_cached,
             art_decoded: self.art_decoded - start.art_decoded,
             art_decode_us: self.art_decode_us - start.art_decode_us,
@@ -187,6 +192,7 @@ impl Counts {
             art_dropped: self.art_dropped - start.art_dropped,
             art_failed: self.art_failed - start.art_failed,
             art_fetch_us: self.art_fetch_us - start.art_fetch_us,
+            art_paint_us: self.art_paint_us - start.art_paint_us,
             reentries: self.reentries - start.reentries,
         }
     }
@@ -240,10 +246,49 @@ thread_local! {
     static LAST_ID: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Marks now as the start of the interaction given an id last.
-pub(crate) fn begin() {
+/// An interaction under way, holding its root span (the one current when
+/// it [`begin`]s): the work that goes on after the root's own code returns
+/// (a load on its way, the wait for its frame) holds it too ([`hold`]),
+/// and the last to let go ends the interaction.
+///
+/// The export takes a span's end from its last exit, not its close
+/// (tracing-opentelemetry 0.34), and the root is entered once, by the
+/// handler that began it: its work goes on in child spans. Its duration
+/// read a fraction of a millisecond. Entered once more as it is let go,
+/// it ends with its work.
+pub(crate) struct Interaction {
+    span: Span,
+}
+
+impl Drop for Interaction {
+    fn drop(&mut self) {
+        self.span.in_scope(|| {});
+    }
+}
+
+thread_local! {
+    /// The latest interaction, while anything holds it.
+    static CURRENT: RefCell<std::rc::Weak<Interaction>> = const { RefCell::new(std::rc::Weak::new()) };
+}
+
+/// Begins the interaction given an id last, in the span current now (its
+/// root): its start for [`first_frame`], and what its work holds. The
+/// caller keeps it until its own code returns.
+#[must_use = "the interaction ends when this is dropped, unless its work holds it"]
+pub(crate) fn begin() -> Rc<Interaction> {
     let id = LAST_ID.with(Cell::get);
     BEGAN.with(|b| b.set(Some((Instant::now(), id, counts()))));
+    let interaction = Rc::new(Interaction {
+        span: Span::current(),
+    });
+    CURRENT.with(|c| c.replace(Rc::downgrade(&interaction)));
+    interaction
+}
+
+/// The interaction under way, for work that goes on after its handler
+/// returns to hold until it is done; `None` when none is.
+pub(crate) fn hold() -> Option<Rc<Interaction>> {
+    CURRENT.with(|c| c.borrow().upgrade())
 }
 
 /// Probes the first frame `widget` draws after now, in a `frame.wait` span
@@ -284,6 +329,7 @@ pub(crate) fn first_frame(widget: &impl IsA<gtk::Widget>, current: impl Fn() -> 
         wait: RefCell::new(Some(wait)),
         settle: RefCell::new(None),
         busy_us: Cell::new(0),
+        interaction: RefCell::new(hold()),
         handler: RefCell::new(None),
         timeout: RefCell::new(None),
         current: Box::new(current),
@@ -319,6 +365,9 @@ struct Probe {
     settle: RefCell<Option<Span>>,
     /// The last frame with work in it, from the interaction's start.
     busy_us: Cell<u64>,
+    /// Held until the first frame, or until none came: the interaction
+    /// ends then, if nothing else holds it.
+    interaction: RefCell<Option<Rc<Interaction>>>,
     handler: RefCell<Option<glib::SignalHandlerId>>,
     timeout: RefCell<Option<glib::SourceId>>,
     current: Box<dyn Fn() -> bool>,
@@ -415,6 +464,7 @@ impl Probe {
             source.remove();
         }
         self.untime_phases(clock);
+        self.interaction.borrow_mut().take();
         let (update_us, layout_us, paint_us) = phase_times(&self.phases.borrow());
         if !(self.current)() {
             tracing::trace!(target: TARGET, parent: wait, since_us, "frame.superseded");
@@ -453,6 +503,7 @@ impl Probe {
             cards = Empty,
             placeholders = Empty,
             art_requested = Empty,
+            art_texture_hit = Empty,
             art_cached = Empty,
             art_decoded = Empty,
             art_decode_us = Empty,
@@ -461,6 +512,7 @@ impl Probe {
             art_dropped = Empty,
             art_failed = Empty,
             art_fetch_us = Empty,
+            art_paint_us = Empty,
         );
         settle.follows_from(wait);
         self.settle.replace(Some(settle));
@@ -487,6 +539,7 @@ impl Probe {
                 ("cards", work.cards),
                 ("placeholders", work.placeholders),
                 ("art_requested", work.art_requested),
+                ("art_texture_hit", work.art_texture_hit),
                 ("art_cached", work.art_cached),
                 ("art_decoded", work.art_decoded),
                 ("art_decode_us", work.art_decode_us),
@@ -495,6 +548,7 @@ impl Probe {
                 ("art_dropped", work.art_dropped),
                 ("art_failed", work.art_failed),
                 ("art_fetch_us", work.art_fetch_us),
+                ("art_paint_us", work.art_paint_us),
             ] {
                 settle.record(name, value);
             }
@@ -512,10 +566,12 @@ impl Probe {
         if let Some(wait) = self.wait.borrow_mut().take() {
             tracing::trace!(target: TARGET, parent: &wait, "frame.missed");
         }
+        self.interaction.borrow_mut().take();
         self.stop(clock);
     }
 
     fn stop(&self, clock: &gtk::gdk::FrameClock) {
+        self.interaction.borrow_mut().take();
         if let Some(id) = self.handler.borrow_mut().take() {
             clock.disconnect(id);
         }

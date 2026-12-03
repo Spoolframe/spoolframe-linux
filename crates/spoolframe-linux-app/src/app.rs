@@ -1971,9 +1971,12 @@ impl Component for App {
                     experiment = crate::perf::experiments().label.as_str(),
                     outcome = tracing::field::Empty,
                 );
-                crate::perf::begin();
+                // Begun in the root, and held while it opens: the frame
+                // probe holds it on until the first frame.
+                let interaction = root.in_scope(crate::perf::begin);
                 self.root_load = Some(glib::spawn_future_local(
                     async move {
+                        let _interaction = interaction;
                         // The grid goes in the scroller, its name and chips
                         // over it, the menus in the header and the filters
                         // in the pane.
