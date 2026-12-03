@@ -505,6 +505,8 @@ impl Probe {
             art_requested = Empty,
             art_texture_hit = Empty,
             art_cached = Empty,
+            art_cache_bytes = Empty,
+            rss_bytes = Empty,
             art_decoded = Empty,
             art_decode_us = Empty,
             art_slow_decodes = Empty,
@@ -551,6 +553,13 @@ impl Probe {
                 ("art_paint_us", work.art_paint_us),
             ] {
                 settle.record(name, value);
+            }
+            // To weigh the decoded-artwork budget (a setting): what it
+            // holds, and the process's resident memory, as the change
+            // settles.
+            settle.record("art_cache_bytes", crate::artwork::texture_usage() as u64);
+            if let Some(rss) = resident_bytes() {
+                settle.record("rss_bytes", rss);
             }
         }
         if let Some(source) = self.timeout.borrow_mut().take() {
@@ -710,9 +719,25 @@ pub(crate) fn heartbeat() -> Option<glib::SourceId> {
     }))
 }
 
+/// The process's resident memory, from `/proc/self/statm`; `None` where
+/// it cannot be read.
+fn resident_bytes() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    Some(pages * u64::try_from(page).ok()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The resident memory is read, and is more than nothing.
+    #[test]
+    fn the_resident_memory_is_read() {
+        assert!(resident_bytes().is_some_and(|bytes| bytes > 0));
+    }
 
     #[test]
     fn a_handler_run_while_syncing_is_the_app_s() {

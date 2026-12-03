@@ -141,8 +141,17 @@ Both apply from the next start:
   from 25 to 500. The server reads every item of a page before it answers, so
   a smaller page comes sooner.
 - `texture-cache-mib`: how much decoded artwork is kept in memory. The default
-  is 192 MiB, from 32 to 1024. Compare budgets by `art_texture_hit` against
-  `art_requested` in `frame.settle`.
+  is 192 MiB, from 32 to 1024.
+
+To compare budgets, run the same steps (for example, cycle the scopes three
+times) once with each value, 128, 192 and 256, and read `frame.settle`:
+
+- `art_texture_hit` against `art_requested`: the share drawn from the cache.
+- `art_cache_bytes`: what the cache holds as the change settles.
+- `rss_bytes`: the process's resident memory then.
+
+GPU memory is not recorded: GTK does not tell. Read it from the GPU's own tool
+(`nvtop`, `radeontop` or `intel_gpu_top`) during the run.
 
 ## Experiments
 

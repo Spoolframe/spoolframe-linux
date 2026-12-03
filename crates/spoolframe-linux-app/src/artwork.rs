@@ -354,6 +354,11 @@ static TEXTURE_BUDGET: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
     crate::settings::DEFAULT_TEXTURE_CACHE_MIB as usize * 1024 * 1024,
 );
 
+/// What the decoded artwork kept weighs, in bytes.
+pub fn texture_usage() -> usize {
+    textures().usage()
+}
+
 /// Sets how much decoded artwork is kept, in MiB, for this run: once, at
 /// start-up, before the first artwork is drawn (the cache is made then).
 pub fn set_texture_budget(mib: u32) {

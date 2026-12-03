@@ -171,9 +171,20 @@ pub struct MockCatalog {
     /// The Recently played row's cards; `None`: a server without it.
     row: Option<Vec<RecentCard>>,
     row_preferences: Mutex<RecentlyPlayedPreferences>,
+    /// Scopes whose values are held back until released ([`Self::hold_values`]).
+    held: Mutex<HashMap<MetaScope, std::sync::Arc<tokio::sync::Notify>>>,
 }
 
 impl MockCatalog {
+    /// Holds back the values asked for in `scope` until the returned gate
+    /// is opened (`notify_one`), as a slow server would: for tests of
+    /// answers that come in another order than asked.
+    pub fn hold_values(&self, scope: MetaScope) -> std::sync::Arc<tokio::sync::Notify> {
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        self.held.lock().unwrap().insert(scope, gate.clone());
+        gate
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -375,7 +386,13 @@ impl Session for MockCatalog {
             .cloned()
             .or_else(|| self.values.lock().unwrap().get(library).cloned())
             .ok_or_else(|| BackendError::NotFound(library.to_string()));
-        Box::pin(async move { answer })
+        let gate = scope.and_then(|s| self.held.lock().unwrap().get(&s).cloned());
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            answer
+        })
     }
 
     fn item<'a>(

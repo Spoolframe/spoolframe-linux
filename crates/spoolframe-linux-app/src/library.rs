@@ -289,10 +289,18 @@ pub struct Cache {
     /// weakly; the next library opened replaces it, and so does the page
     /// itself in another scope.
     shown: Holder,
+    /// The pages made for the library open, by scope ([`present`]).
+    scoped: Scoped,
 }
 
 /// Where the library page showing is kept alive.
 type Holder = Rc<RefCell<Option<Rc<View>>>>;
+
+/// A library's pages made in each scope, to be shown again when the user
+/// comes back to one and what it offers is the same: its menus, pane
+/// and toggles are not made again. Only the library open's: opening
+/// another forgets them, and with them the pages' hold on each other.
+type Scoped = Rc<RefCell<Vec<(MetaScope, Rc<View>)>>>;
 
 impl Cache {
     /// The cache of `session`'s libraries, opening them as `choices` has
@@ -304,6 +312,7 @@ impl Cache {
             choices: Rc::new(RefCell::new(choices)),
             opened: RefCell::new(HashSet::new()),
             shown: Rc::new(RefCell::new(None)),
+            scoped: Rc::default(),
         })
     }
 
@@ -424,6 +433,8 @@ impl Cache {
         let shown = view.shared.values.clone();
         let open = view.widgets.filters.is_active();
         let values = values_in(&base.session, &base.library.id, choice.filter.scope);
+        // A change the user makes meanwhile wins over this.
+        let ticket = base.intent.get();
         glib::spawn_future_local(
             async move {
                 let values = loaded(values.await);
@@ -441,7 +452,7 @@ impl Cache {
                     span.record("outcome", "stale");
                     return;
                 }
-                match present(base, values, choice, false).await {
+                match present(base, values, choice, false, Some(ticket), None).await {
                     Ok(()) => {
                         span.record("outcome", "rebuilt");
                         if let Some(view) = holder.borrow().as_ref() {
@@ -502,6 +513,9 @@ impl Cache {
         // Asked alongside the first page, in the scope the library was
         // left in; the page works without it.
         let values = values_in(&self.session, &library.id, choice.filter.scope);
+        // So is the sorted first page: the values only say whether the
+        // library still offers it, which it mostly does.
+        let early = ask_early(&self.session, &library.id, &choice, None);
         let kept = self.libraries.borrow().get(&key).cloned();
         tracing::Span::current().record("kept", kept.is_some());
         let plain = match kept {
@@ -522,8 +536,12 @@ impl Cache {
             choices: self.choices.clone(),
             holder: self.shown.clone(),
             grid: Rc::default(),
+            scoped: self.scoped.clone(),
+            intent: Rc::default(),
+            desired: Rc::default(),
+            inflight: Rc::default(),
         };
-        present(base, values, choice, first_time).await
+        present(base, values, choice, first_time, None, early).await
     }
 }
 
@@ -542,6 +560,45 @@ struct Base {
     /// The one grid its pages show, kept across scopes, sorts and filters
     /// ([`View::grid_for`]); made the first time.
     grid: KeptGrid,
+    scoped: Scoped,
+    /// The changes asked for this opening, counted: an answer to one
+    /// overtaken by a later is dropped ([`View::choose`]).
+    intent: Rc<std::cell::Cell<u64>>,
+    /// The choice on its way and not yet shown, if one is.
+    desired: Rc<RefCell<Option<Choice>>>,
+    /// The fetches on the runtime for the changes asked: stopped when a
+    /// later one is asked, as their answers would be dropped.
+    inflight: Inflight,
+}
+
+/// Fetches that a later change stops ([`Base::stop_inflight`]).
+type Inflight = Rc<RefCell<Vec<tokio::task::AbortHandle>>>;
+
+impl Base {
+    /// Stops the fetches for earlier changes: a later change's answer is
+    /// the one waited for, and the server need not finish theirs.
+    fn stop_inflight(&self) {
+        let handles: Vec<_> = self.inflight.borrow_mut().drain(..).collect();
+        let mut stopped = 0;
+        for handle in handles.iter().filter(|h| !h.is_finished()) {
+            handle.abort();
+            stopped += 1;
+        }
+        if stopped > 0 {
+            tracing::trace!(target: perf::TARGET, stopped, "library.stopped");
+        }
+    }
+
+    /// Whether this library's page still shows: the user did not go to
+    /// another place meanwhile.
+    fn showing(&self) -> bool {
+        self.holder.borrow().as_ref().is_some_and(|view| {
+            view.shown
+                .borrow()
+                .as_ref()
+                .is_some_and(|shown| holds(&self.slots.scroller, shown))
+        })
+    }
 }
 
 /// A library's kept grid and what it shows, once made.
@@ -603,13 +660,15 @@ fn loaded(
     level = "trace",
     name = "library.present",
     skip_all,
-    fields(values = values.is_some(), sources_dropped = Empty, plan = Empty)
+    fields(values = values.is_some(), sources_dropped = Empty, plan = Empty, reused = Empty, stale = Empty, early = Empty)
 )]
 async fn present(
     base: Base,
     values: Option<ItemFilterValues>,
     mut choice: Choice,
     first_time: bool,
+    ticket: Option<u64>,
+    early: Early,
 ) -> Result<(), BackendError> {
     if let Some(values) = &values {
         let before = choice.clone();
@@ -628,23 +687,100 @@ async fn present(
     // A sorted or filtered first page is waited for as a plain one is,
     // so the page lands whole.
     let first = match &plan {
-        Plan::Sorted(request) => match sorted_first(&base.session, &base.library.id, request).await
-        {
+        Plan::Sorted(request) => match early_or_now(early, &base, request).await {
             First::Failed(e) => return Err(e),
             first => Some(first),
         },
         Plan::Plain | Plan::Refused(_) => None,
     };
+    // Asked for while a page showed: not when a later change overtook
+    // it, or the user went elsewhere.
+    if let Some(ticket) = ticket
+        && (base.intent.get() != ticket || !base.showing())
+    {
+        tracing::Span::current().record("stale", true);
+        return Ok(());
+    }
     let greet = browse::greets(&choice, &plan, first_time);
     let holder = base.holder.clone();
+    let view = scoped_view(base, values, choice.scope());
+    if let Some(shown) = holder.borrow().as_ref() {
+        shown.uninstall();
+    }
+    view.install();
+    view.start(choice, first, greet);
+    holder.replace(Some(view));
+    Ok(())
+}
+
+/// The page made before in `scope` for this library, when what it offers
+/// is still `values`; else a new one, kept for next time.
+fn scoped_view(base: Base, values: Option<ItemFilterValues>, scope: MetaScope) -> Rc<View> {
+    let scoped = base.scoped.clone();
+    let mut scoped = scoped.borrow_mut();
+    // Only this opening's: a library opened again is made afresh, its
+    // grid and pages with it.
+    scoped.retain(|(_, view)| Rc::ptr_eq(&view.shared.base.grid, &base.grid));
+    let views = &mut *scoped;
+    if let Some((_, view)) = views
+        .iter()
+        .find(|(kept, view)| *kept == scope && view.shared.values == values)
+    {
+        tracing::Span::current().record("reused", true);
+        return view.clone();
+    }
+    views.retain(|(kept, _)| *kept != scope);
     let view = View::new(Shared {
         noun: browse::noun(base.library.kind),
         base,
         values,
     });
-    view.start(choice, first, greet);
-    holder.replace(Some(view));
-    Ok(())
+    views.push((scope, view.clone()));
+    view
+}
+
+/// A sorted first page asked for before the library's values came, and
+/// what it asked.
+type Early = Option<(Request, glib::JoinHandle<First>)>;
+
+/// `choice`'s sorted first page, asked for now, alongside the values that
+/// say whether the library still offers it; `None` for the plain library.
+fn ask_early(
+    session: &Arc<dyn Session>,
+    library: &LibraryId,
+    choice: &Choice,
+    inflight: Option<&Inflight>,
+) -> Early {
+    let request = choice.request()?;
+    let (session, id, asked) = (session.clone(), library.clone(), request.clone());
+    let inflight = inflight.cloned();
+    let first = glib::spawn_future_local(
+        async move { sorted_first(&session, &id, &asked, inflight.as_ref()).await }
+            .in_current_span(),
+    );
+    Some((request, first))
+}
+
+/// The early page when it asked for `request` (the values left the choice
+/// as it was); else `request`'s, asked for now.
+async fn early_or_now(early: Early, base: &Base, request: &Request) -> First {
+    match early {
+        Some((asked, first)) if asked == *request => {
+            tracing::Span::current().record("early", true);
+            first.await.unwrap_or_else(|e| {
+                First::Failed(BackendError::Other(format!("the call did not finish: {e}")))
+            })
+        }
+        _ => {
+            sorted_first(
+                &base.session,
+                &base.library.id,
+                request,
+                Some(&base.inflight),
+            )
+            .await
+        }
+    }
 }
 
 /// A plan's kind, for a span: never a refusal's reason, which is text.
@@ -670,16 +806,23 @@ fn plan_kind(plan: &Plan) -> &'static str {
         total = Empty,
     )
 )]
-async fn sorted_first(session: &Arc<dyn Session>, library: &LibraryId, request: &Request) -> First {
+async fn sorted_first(
+    session: &Arc<dyn Session>,
+    library: &LibraryId,
+    request: &Request,
+    inflight: Option<&Inflight>,
+) -> First {
     let (session, id, request) = (session.clone(), library.clone(), request.clone());
-    let first = match relm4::spawn(
+    let task = relm4::spawn(
         perf::timed(
             async move { browse::first(session.as_ref(), &id, &request, page_size()).await },
         )
         .in_current_span(),
-    )
-    .await
-    {
+    );
+    if let Some(inflight) = inflight {
+        inflight.borrow_mut().push(task.abort_handle());
+    }
+    let first = match task.await {
         Ok((first, done)) => {
             perf::delivered(done);
             first
@@ -735,6 +878,13 @@ struct Shared {
 /// A library page: its grid, the Sort menu and the Filters pane.
 pub struct View {
     shared: Shared,
+    /// Its Filters button following the pane, while installed.
+    pane: RefCell<Option<glib::Binding>>,
+    /// The choice its grid shows; [`View::choice`] is the one asked for
+    /// last, ahead of it while a change is on its way.
+    displayed: RefCell<Choice>,
+    /// Its toggles and menus at the header bar's end, made once.
+    header: std::cell::OnceCell<gtk::Box>,
     choice: RefCell<Choice>,
     /// Counts the loads; an answer to an older one is dropped.
     generation: Rc<std::cell::Cell<u64>>,
@@ -803,22 +953,10 @@ impl View {
     fn new(shared: Shared) -> Rc<Self> {
         Rc::new_cyclic(|view: &Weak<View>| {
             let widgets = Widgets::new(view, &shared);
-            shared
-                .base
-                .slots
-                .controls
-                .set_child(Some(&widgets.header()));
-            shared.base.slots.bar.set_child(Some(&widgets.bar));
-            shared.base.slots.pane.set_sidebar(Some(&widgets.pane));
-            // The pane opens closed; the button and the pane (closed by a
-            // click beside it when it overlays) follow each other.
-            widgets
-                .filters
-                .bind_property("active", &shared.base.slots.pane, "show-sidebar")
-                .bidirectional()
-                .sync_create()
-                .build();
             View {
+                pane: RefCell::new(None),
+                displayed: RefCell::new(Choice::default()),
+                header: std::cell::OnceCell::new(),
                 shared,
                 choice: RefCell::new(Choice::default()),
                 generation: Rc::new(std::cell::Cell::new(0)),
@@ -830,6 +968,59 @@ impl View {
         })
     }
 
+    /// The change on its way is dropped: the user is back at what shows.
+    fn take_back(self: &Rc<Self>) {
+        let base = &self.shared.base;
+        base.intent.set(base.intent.get() + 1);
+        base.stop_inflight();
+        self.give_up();
+    }
+
+    /// A change that did not come: the page goes back to what it shows,
+    /// its controls and the choice saved with it.
+    fn give_up(self: &Rc<Self>) {
+        let base = &self.shared.base;
+        base.desired.replace(None);
+        let shown = self.displayed.borrow().clone();
+        base.choices
+            .borrow_mut()
+            .set(&base.library.id.to_string(), shown.clone());
+        self.choice.replace(shown);
+        self.pending(false);
+        self.sync();
+    }
+
+    /// Puts its menus, bar and pane in the root page's places. The pane
+    /// opens closed; the Filters button and the pane (closed by a click
+    /// beside it when it overlays) follow each other.
+    fn install(&self) {
+        let slots = &self.shared.base.slots;
+        let header = self.header.get_or_init(|| self.widgets.header());
+        slots.controls.set_child(Some(header));
+        slots.bar.set_child(Some(&self.widgets.bar));
+        slots.pane.set_sidebar(Some(&self.widgets.pane));
+        let binding = self
+            .widgets
+            .filters
+            .bind_property("active", &slots.pane, "show-sidebar")
+            .bidirectional()
+            .sync_create()
+            .build();
+        self.pane.replace(Some(binding));
+    }
+
+    /// Lets go of the pane, as another page takes the places: kept, it
+    /// would follow the other page's Filters button.
+    /// Its spinner stops: left while a change was on its way, it would
+    /// still turn when shown again.
+    fn uninstall(&self) {
+        if let Some(binding) = self.pane.take() {
+            binding.unbind();
+        }
+        self.widgets.loading.set_visible(false);
+        self.widgets.loading.set_spinning(false);
+    }
+
     /// Shows `choice`, with its `first` page when it was fetched; a choice
     /// the library refuses falls back. With `greet`, the user is told the
     /// saved choice is back, once it shows.
@@ -838,7 +1029,7 @@ impl View {
         self.sync();
         match (browse::plan(&choice, self.shared.values.as_ref()), first) {
             (Plan::Sorted(request), Some(first)) => {
-                if let Some(e) = self.show(request, first, 0) {
+                if let Some(e) = self.show(request, first, self.generation.get()) {
                     self.toast(&e.to_string());
                 }
             }
@@ -898,8 +1089,20 @@ impl View {
         span.record("sort", tracing::field::debug(choice.sort.key));
         span.record("descending", choice.sort.descending);
         span.record("filter_parts", browse::parts_in_use(&choice.filter));
+        let desired = self.shared.base.desired.borrow().clone();
         if choice == *self.choice.borrow() {
+            if desired.is_some_and(|desired| desired != choice) {
+                // Back to what shows while another is on its way: that
+                // one is dropped when it comes.
+                span.record("outcome", "taken_back");
+                self.take_back();
+                return;
+            }
             span.record("outcome", "no_change");
+            return;
+        }
+        if desired.as_ref() == Some(&choice) {
+            span.record("outcome", "on_its_way");
             return;
         }
         span.record("outcome", "changed");
@@ -918,15 +1121,17 @@ impl View {
         fields(branch = Empty)
     )]
     fn choose(self: &Rc<Self>, choice: Choice) {
-        self.shared
-            .base
-            .choices
+        let base = &self.shared.base;
+        base.choices
             .borrow_mut()
-            .set(&self.shared.base.library.id.to_string(), choice.clone());
+            .set(&base.library.id.to_string(), choice.clone());
+        base.intent.set(base.intent.get() + 1);
+        base.stop_inflight();
+        base.desired.replace(Some(choice.clone()));
         if choice.scope() != self.choice.borrow().scope() {
             tracing::Span::current().record("branch", "rescope");
             self.pending(true);
-            self.rescope(choice);
+            self.rescope(choice, base.intent.get());
             return;
         }
         tracing::Span::current().record("branch", "load");
@@ -946,34 +1151,51 @@ impl View {
         skip_all,
         fields(generation = self.generation.get() + 1, outcome = Empty)
     )]
-    fn rescope(self: &Rc<Self>, choice: Choice) {
+    fn rescope(self: &Rc<Self>, choice: Choice, ticket: u64) {
         // An answer still on its way to this page is dropped.
         self.generation.set(self.generation.get() + 1);
         let base = self.shared.base.clone();
         let open = self.widgets.filters.is_active();
         let values = values_in(&base.session, &base.library.id, choice.filter.scope);
+        base.inflight.borrow_mut().push(values.abort_handle());
+        // Asked with the values, not after them ([`ask_early`]).
+        let early = ask_early(
+            &base.session,
+            &base.library.id,
+            &choice,
+            Some(&base.inflight),
+        );
         let toasts = base.slots.toasts.clone();
+        let base_intent = base.intent.clone();
         let interaction = perf::hold();
         glib::spawn_future_local(
             async move {
                 let _interaction = interaction;
                 let holder = base.holder.clone();
                 let values = loaded(values.await);
-                match present(base, values, choice, false).await {
+                match present(base, values, choice, false, Some(ticket), early).await {
                     Ok(()) => {
                         tracing::Span::current().record("outcome", "ok");
                         if let Some(view) = holder.borrow().as_ref() {
                             view.widgets.filters.set_active(open);
                         }
                     }
+                    Err(_) if base_intent.get() != ticket => {
+                        // Stopped, or overtaken: a later change is shown.
+                        tracing::Span::current().record("outcome", "stale");
+                    }
                     Err(e) => {
                         tracing::Span::current().record("outcome", "error");
                         tracing::warn!(error = %e, "library not loaded in its new scope");
-                        // What showed stays, no longer pending.
-                        if let Some(view) = holder.borrow().as_ref() {
-                            view.pending(false);
+                        // What showed stays, no longer pending, and so do
+                        // its toggles and the choice saved; unless a later
+                        // change is on its way.
+                        if let Some(view) = holder.borrow().as_ref()
+                            && view.shared.base.intent.get() == ticket
+                        {
+                            view.give_up();
+                            toasts.add_toast(crate::markup::toast(&e.to_string()));
                         }
-                        toasts.add_toast(crate::markup::toast(&e.to_string()));
                     }
                 }
             }
@@ -1000,15 +1222,16 @@ impl View {
             Plan::Sorted(request) => {
                 self.pending(true);
                 let view = Rc::downgrade(self);
-                let (session, id) = (
+                let (session, id, inflight) = (
                     self.shared.base.session.clone(),
                     self.shared.base.library.id.clone(),
+                    self.shared.base.inflight.clone(),
                 );
                 let interaction = perf::hold();
                 glib::spawn_future_local(
                     async move {
                         let _interaction = interaction;
-                        let first = sorted_first(&session, &id, &request).await;
+                        let first = sorted_first(&session, &id, &request, Some(&inflight)).await;
                         let span = tracing::Span::current();
                         let Some(view) = view.upgrade() else {
                             span.record("outcome", "gone");
@@ -1020,7 +1243,7 @@ impl View {
                         }
                         span.record("outcome", "shown");
                         if let Some(e) = view.show(request, first, generation) {
-                            view.pending(false);
+                            view.give_up();
                             span.record("outcome", "error");
                             tracing::warn!(error = %e, "sorted library not loaded");
                             view.toast(&e.to_string());
@@ -1190,6 +1413,12 @@ impl View {
     /// teardown with it).
     fn put(&self, widget: gtk::Widget) {
         self.pending(false);
+        // What shows is what was asked for now.
+        self.displayed.replace(self.choice.borrow().clone());
+        let base = &self.shared.base;
+        if base.desired.borrow().as_ref() == Some(&*self.choice.borrow()) {
+            base.desired.replace(None);
+        }
         let scroller = &self.shared.base.slots.scroller;
         // Apart: the old child's teardown, then the new one's attaching,
         // where a new grid builds and binds its cards as it is mapped.
@@ -3511,6 +3740,117 @@ mod tests {
             "{} asked, drawn: {drawn} {did:?}",
             did.art_requested
         );
+    }
+
+    /// A scope shown before, offering the same, is shown again with the
+    /// menus and pane made for it then: none are made again.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_scope_shown_again_keeps_its_menus() {
+        let cache = meta_cache();
+        let (home, _scroller) = open_in(&cache, LibraryKind::Movies);
+        scope_toggle(&home, MetaScope::All).set_active(true);
+        let all = remade(&cache, &home);
+        let header = home.header.get().cloned();
+        scope_toggle(&all, MetaScope::Home).set_active(true);
+        let back = remade(&cache, &all);
+        let same_header = back.header.get().cloned() == header && header.is_some();
+        assert_eq!(
+            (
+                Rc::ptr_eq(&back, &home),
+                same_header,
+                all.pane.borrow().is_none()
+            ),
+            (true, true, true)
+        );
+    }
+
+    /// A scope whose answer comes after a later one's is not shown: the
+    /// later choice stays.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_scope_overtaken_by_a_later_one_is_not_shown() {
+        let (cache, catalog) = meta_parts();
+        let federated = catalog.hold_values(MetaScope::Federated);
+        let (home, _scroller) = open_in(&cache, LibraryKind::Movies);
+        scope_toggle(&home, MetaScope::Federated).set_active(true);
+        scope_toggle(&home, MetaScope::All).set_active(true);
+        let all = remade(&cache, &home);
+        federated.notify_one();
+        crate::ui_test::spin_until(std::time::Duration::from_millis(500), || false);
+        let shown = cache.shown.borrow().clone().unwrap();
+        assert_eq!(
+            (Rc::ptr_eq(&shown, &all), shown.choice.borrow().scope()),
+            (true, MetaScope::All)
+        );
+    }
+
+    /// Back to the scope that shows while another is on its way: the other
+    /// is dropped when it comes, and nothing waits on it meanwhile.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_scope_taken_back_is_not_shown() {
+        let (cache, catalog) = meta_parts();
+        let all = catalog.hold_values(MetaScope::All);
+        let (home, scroller) = open_in(&cache, LibraryKind::Movies);
+        scope_toggle(&home, MetaScope::All).set_active(true);
+        scope_toggle(&home, MetaScope::Home).set_active(true);
+        let settled = !scroller.has_css_class(PENDING) && !home.widgets.loading.is_visible();
+        all.notify_one();
+        crate::ui_test::spin_until(std::time::Duration::from_millis(500), || false);
+        let shown = cache.shown.borrow().clone().unwrap();
+        assert_eq!(
+            (
+                settled,
+                Rc::ptr_eq(&shown, &home),
+                scope_toggle(&shown, MetaScope::Home).is_active()
+            ),
+            (true, true, true)
+        );
+    }
+
+    /// Another scope's first page is asked for alongside its values, not
+    /// after them, and only once when the values leave the choice as it
+    /// was.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_scope_asks_its_first_page_with_its_values() {
+        let (cache, catalog) = meta_parts();
+        let (home, _scroller) = open_in(&cache, LibraryKind::Movies);
+        let before = catalog.sorted_asked().len();
+        let values = catalog.hold_values(MetaScope::All);
+        scope_toggle(&home, MetaScope::All).set_active(true);
+        crate::ui_test::spin_until(std::time::Duration::from_secs(2), || {
+            catalog.sorted_asked().len() > before
+        });
+        let asked_while_held = catalog.sorted_asked().len() - before;
+        values.notify_one();
+        let all = remade(&cache, &home);
+        assert!(crate::ui_test::spin_until(
+            std::time::Duration::from_secs(5),
+            || count_text(&all) == "8 films from all your servers"
+        ));
+        assert_eq!(
+            (asked_while_held, catalog.sorted_asked().len() - before),
+            (1, 1)
+        );
+    }
+
+    /// A change taken back stops its fetch: the server is not waited on
+    /// for an answer that would be dropped.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_change_taken_back_stops_its_fetch() {
+        let (cache, catalog) = meta_parts();
+        let (home, _scroller) = open_in(&cache, LibraryKind::Movies);
+        let values = catalog.hold_values(MetaScope::All);
+        let held = || Arc::strong_count(&values);
+        scope_toggle(&home, MetaScope::All).set_active(true);
+        // The test's, the catalog's and the waiting fetch's.
+        let waiting = crate::ui_test::spin_until(std::time::Duration::from_secs(2), || held() == 3);
+        scope_toggle(&home, MetaScope::Home).set_active(true);
+        let stopped = crate::ui_test::spin_until(std::time::Duration::from_secs(2), || held() == 2);
+        assert_eq!((waiting, stopped), (true, true));
     }
 
     /// A scope asked for is seen to be coming at once: the grid dims and
