@@ -5201,6 +5201,11 @@ impl App {
             None => {}
             Some(Refresh::Home) => self.load_home(sender),
             Some(Refresh::Libraries) => self.load_libraries(sender),
+            Some(Refresh::LibraryValues) => {
+                if let Some(cache) = &self.library_cache {
+                    cache.refresh_shown();
+                }
+            }
             Some(Refresh::LibraryPage(library, offset)) => {
                 if let Some(cache) = &self.library_cache {
                     cache.changed(&library, offset);
@@ -5222,6 +5227,11 @@ impl App {
                     .is_some_and(|page| widgets.window_stack.visible_page().as_ref() == Some(&page))
         });
         Shown {
+            library: self
+                .library
+                .as_ref()
+                .filter(|_| self.root == Root::Library)
+                .map(|library| library.id.clone()),
             home: self.on_home(widgets),
             playlist: self.shown_playlist_id(widgets),
             item: item_on_top.map(|shown| shown.reads.clone()),
@@ -5848,6 +5858,8 @@ async fn show_with_seasons(
 struct Shown {
     /// Home, with nothing over it.
     home: bool,
+    /// The library open, when its page shows.
+    library: Option<LibraryId>,
     /// The playlist whose page is on its stack.
     playlist: Option<String>,
     /// What the item page on top read, unless another page is loading.
@@ -5860,6 +5872,9 @@ enum Refresh {
     Home,
     Libraries,
     LibraryPage(LibraryId, u32),
+    /// The library open's sorts and filters, and its page made again
+    /// with them.
+    LibraryValues,
     /// The item page on top, drawn again.
     Item,
     Playlists,
@@ -5890,6 +5905,11 @@ fn refresh_for(key: &CatalogKey, shown: &Shown) -> Option<Refresh> {
         CatalogKey::Playlists => Some(Refresh::Playlists),
         CatalogKey::Playlist { id, .. } => {
             (shown.playlist.as_ref() == Some(id)).then(|| Refresh::Playlist(id.clone()))
+        }
+        // Any scope's: the page reads its own scope's again, and is made
+        // again only if they differ from what it shows.
+        CatalogKey::FilterValues { library, .. } => {
+            (shown.library.as_ref() == Some(library)).then_some(Refresh::LibraryValues)
         }
     }
 }
@@ -7276,10 +7296,33 @@ mod tests {
 
     fn nothing_shown() -> Shown {
         Shown {
+            library: None,
             home: false,
             playlist: None,
             item: None,
         }
+    }
+
+    /// A library's values changed: its page is made again while it shows,
+    /// and not when another shows.
+    #[test]
+    fn changed_values_make_the_library_page_again_only_where_it_shows() {
+        let movies = LibraryId::meta(spoolframe_types::LibraryKind::Movies);
+        let key = CatalogKey::FilterValues {
+            library: movies.clone(),
+            scope: Some(spoolframe_types::MetaScope::All),
+        };
+        let shown = Shown {
+            library: Some(movies),
+            ..nothing_shown()
+        };
+        assert_eq!(
+            (
+                refresh_for(&key, &shown),
+                refresh_for(&key, &nothing_shown())
+            ),
+            (Some(Refresh::LibraryValues), None)
+        );
     }
 
     fn movie(key: &str) -> MediaId {

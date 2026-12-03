@@ -1749,7 +1749,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2472,7 +2472,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps 9.0.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2646,7 +2646,7 @@ dependencies = [
  "gstreamer-gl-wayland",
  "gstreamer-video",
  "gtk4",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3220,7 +3220,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -4546,7 +4546,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5406,7 +5406,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools 0.13.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -5511,7 +5511,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5906,7 +5906,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5964,7 +5964,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6554,9 +6554,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-client-sdk"
-version = "0.18.2-gea54ad4"
+version = "0.18.2-g24a025f"
 source = "sparse+https://cargo.coldsteel.casa/api/v1/crates/"
-checksum = "38f2f4fcd4a636a8f7276f98fcb22cc6a28d9a827d0ea28729672b81be5b61d2"
+checksum = "bbde5dd8980f56a400c4c546218803ae4b5199c64ff9f4d963ab9688237a8f07"
 dependencies = [
  "argon2 0.6.0",
  "async-trait",
@@ -6666,9 +6666,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-policy"
-version = "0.18.2-gea54ad4"
+version = "0.18.2-g24a025f"
 source = "sparse+https://cargo.coldsteel.casa/api/v1/crates/"
-checksum = "da48fec7bd31eb949f7483836b561978dc9ff80a8cced7bd7dfceb52810746ce"
+checksum = "e6e3f4ba2132a107aa5728e28ba99ae54ddb0ba83c8a904db11472ec3e865c46"
 dependencies = [
  "serde",
  "spoolframe-protocol",
@@ -6677,9 +6677,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-protocol"
-version = "0.18.2-gea54ad4"
+version = "0.18.2-g24a025f"
 source = "sparse+https://cargo.coldsteel.casa/api/v1/crates/"
-checksum = "987bc09374bcbe09bdc9e3b4dbac9f549e1b8da1c0488120d4ad61e7ef68a5ff"
+checksum = "a3a1f0e6e6ee8c6d8ef21f3ee35f88e7ec766c4562daacf5f2fa083b9241127f"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -6698,9 +6698,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-telemetry"
-version = "0.18.2-gea54ad4"
+version = "0.18.2-g24a025f"
 source = "sparse+https://cargo.coldsteel.casa/api/v1/crates/"
-checksum = "02626f001fab2349e1ffe7ab255a72db8d6d94249f49abe1eeebe35c585a5e8b"
+checksum = "7f2a3db62b3e0c30c01e2219a9a0d413f37d446953e75d95bb3ae43954f3c0ec"
 dependencies = [
  "async-trait",
  "axum",
@@ -6726,9 +6726,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-test-dir"
-version = "0.18.2-gea54ad4"
+version = "0.18.2-g24a025f"
 source = "sparse+https://cargo.coldsteel.casa/api/v1/crates/"
-checksum = "4b7d35bfc91b95cf564d108fd8abe56e10e4cb6e81fa24b6c8427372daa147a6"
+checksum = "5beef302cd3e93a41fbd1eaa75aaf4a25309766244de0ad3f06f54ec13a27c66"
 dependencies = [
  "tmpdir",
  "tokio",
@@ -6736,9 +6736,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-types"
-version = "0.18.2-gea54ad4"
+version = "0.18.2-g24a025f"
 source = "sparse+https://cargo.coldsteel.casa/api/v1/crates/"
-checksum = "56a1a33eb45f000c476de93b68d604830f0f8d144a866568dbbbfcffefa5374f"
+checksum = "ecf49a640fb2fa42f823402ddebccbcd7b7be9fbb4ee1161970cc2568d50663f"
 dependencies = [
  "serde",
  "serde_json",
@@ -7168,7 +7168,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8054,7 +8054,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -8653,8 +8653,8 @@ dependencies = [
  "log",
  "serde",
  "thiserror 2.0.21",
- "windows 0.62.2",
- "windows-core 0.62.2",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
 ]
 
 [[package]]

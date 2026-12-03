@@ -607,9 +607,20 @@ type KeptGrid = Rc<RefCell<Option<(gtk::GridView, Rc<Shown>)>>>;
 /// What [`values_in`] hands back: the values, and when they were ready.
 type Values = tokio::task::JoinHandle<(Result<ItemFilterValues, BackendError>, std::time::Instant)>;
 
+/// The scope to ask `library`'s values in: a meta library's always named
+/// (Home when none is chosen), as the SDK keeps `None` and Home apart and
+/// would read them twice; none for any other library, which has no
+/// scopes.
+fn asked_scope(library: &LibraryId, scope: Option<MetaScope>) -> Option<MetaScope> {
+    library
+        .meta_kind()
+        .map(|_| scope.unwrap_or(MetaScope::Home))
+}
+
 /// `library`'s sorts and filters in `scope`, fetched on the runtime.
 fn values_in(session: &Arc<dyn Session>, library: &LibraryId, scope: Option<MetaScope>) -> Values {
     let (session, id) = (session.clone(), library.clone());
+    let scope = asked_scope(library, scope);
     let span = tracing::trace_span!(
         target: "spoolframe_perf",
         "library.values",
@@ -3806,6 +3817,22 @@ mod tests {
                 scope_toggle(&shown, MetaScope::Home).is_active()
             ),
             (true, true, true)
+        );
+    }
+
+    /// A meta library's values are always asked in a named scope; any
+    /// other library's in none.
+    #[test]
+    fn values_are_asked_in_one_form_of_their_scope() {
+        let meta = LibraryId::meta(LibraryKind::Movies);
+        let source = LibraryId::new(spoolframe_types::Namespace::Plex, "1").unwrap();
+        assert_eq!(
+            (
+                asked_scope(&meta, None),
+                asked_scope(&meta, Some(MetaScope::All)),
+                asked_scope(&source, None),
+            ),
+            (Some(MetaScope::Home), Some(MetaScope::All), None)
         );
     }
 
