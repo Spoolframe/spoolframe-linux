@@ -1067,9 +1067,25 @@ impl View {
         self.toasted.borrow_mut().push(text);
     }
 
-    /// Changes the choice by `edit`, and shows it if it changed. One call
-    /// is one interaction: its span is the root of the work it sets off,
-    /// and ends with the last of it.
+    /// Changes the choice by `edit`, and shows it if it changed. The page
+    /// setting its own controls to what it shows ([`View::sync`]) calls
+    /// here too, changing nothing: that is counted (`reentries`), and is
+    /// no interaction of the user's.
+    fn change(self: &Rc<Self>, cause: Cause, edit: impl FnOnce(&mut Choice)) {
+        let mut choice = self.choice.borrow().clone();
+        edit(&mut choice);
+        if perf::origin() == "programmatic" {
+            perf::count(|c| c.reentries += 1);
+            if choice == *self.choice.borrow() {
+                return;
+            }
+        }
+        self.change_to(cause, choice);
+    }
+
+    /// Changes the choice to `choice`, and shows it if it changed. One
+    /// call is one interaction: its span is the root of the work it sets
+    /// off, and ends with the last of it.
     #[tracing::instrument(
         parent = None,
         target = "spoolframe_perf",
@@ -1089,12 +1105,7 @@ impl View {
             outcome = Empty,
         )
     )]
-    fn change(self: &Rc<Self>, cause: Cause, edit: impl FnOnce(&mut Choice)) {
-        if perf::origin() == "programmatic" {
-            perf::count(|c| c.reentries += 1);
-        }
-        let mut choice = self.choice.borrow().clone();
-        edit(&mut choice);
+    fn change_to(self: &Rc<Self>, cause: Cause, choice: Choice) {
         let span = tracing::Span::current();
         span.record("scope", tracing::field::debug(choice.scope()));
         span.record("sort", tracing::field::debug(choice.sort.key));
@@ -3377,25 +3388,28 @@ mod tests {
     }
 
     /// The toggles the new page sets to its scope run their handlers; those
-    /// are the app's, change nothing, and start no work.
+    /// are the app's, change nothing, and are no interaction: one click is
+    /// one, and the handlers run are only counted.
     #[test]
     #[ignore = "needs a display; run on its own"]
     fn the_app_setting_its_own_toggles_is_no_interaction_of_the_user_s() {
+        let before = perf::counts();
         let ((), trace) = perf::capture::capture(|| {
             let cache = meta_cache();
             let (home, _) = open_in(&cache, LibraryKind::Movies);
             scope_toggle(&home, MetaScope::All).set_active(true);
             remade(&cache, &home);
         });
-        let outcomes: Vec<_> = trace
+        let causes: Vec<_> = trace
             .spans("library.interaction")
             .into_iter()
-            .filter(|r| r.field("origin") == Some("programmatic"))
-            .map(|r| r.field("outcome").map(str::to_owned))
+            .filter(|r| r.field("cause") != Some("open"))
+            .map(|r| r.field("cause").map(str::to_owned))
             .collect();
+        let reentries = perf::counts().since(before).reentries;
         assert!(
-            !outcomes.is_empty() && outcomes.iter().all(|o| o.as_deref() == Some("no_change")),
-            "{outcomes:?}"
+            causes == [Some("scope".to_owned())] && reentries > 0,
+            "{causes:?}, {reentries} reentries"
         );
     }
 

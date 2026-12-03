@@ -903,6 +903,8 @@ impl Component for App {
         // How late the main loop runs, while performance spans are asked
         // for (Proposal 3); it beats for as long as the app does.
         let _beat = crate::perf::heartbeat();
+        // And what the window draws, to tell a redraw of its own apart.
+        crate::perf::watch_frames(&root);
         let settings = Settings::load();
         let theme = ThemeApplier::new();
         theme.apply(settings.theme());

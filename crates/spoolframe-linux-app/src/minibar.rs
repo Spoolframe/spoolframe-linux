@@ -501,7 +501,10 @@ impl MiniBar {
 /// Clip long text to its slot and gently pan back and forth, pausing at
 /// either end. The viewport never contributes the text's natural width.
 /// The pan runs on the frame clock only while the text overflows and is
-/// shown: text that fits costs no frames.
+/// shown, and only [`PAN_CYCLES`] times: then it rests at the start until
+/// the text changes or the pointer comes over it. Each frame it moves
+/// redraws the window, and a paused track's title panned forever kept
+/// the app drawing with nothing happening.
 fn scrolling_label(label: &gtk::Label) -> gtk::ScrolledWindow {
     let viewport = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::External)
@@ -534,6 +537,18 @@ fn scrolling_label(label: &gtk::Label) -> gtk::ScrolledWindow {
         // The text's width or the slot's changed.
         let update = update.clone();
         viewport.hadjustment().connect_changed(move |_| update());
+    }
+    {
+        // Pointed at: once more.
+        let (pan, update) = (pan.clone(), update.clone());
+        let hover = gtk::EventControllerMotion::new();
+        hover.connect_enter(move |_, _, _| {
+            if pan.tick.borrow().is_none() {
+                pan.start.set(None);
+                update();
+            }
+        });
+        viewport.add_controller(hover);
     }
     viewport.connect_map(move |_| update());
     viewport.connect_unmap(move |viewport| pan.stop(viewport));
@@ -586,6 +601,11 @@ impl Pan {
                 now
             });
             let elapsed = (now - began) as f64 / 1_000_000.0;
+            if pan_done(elapsed, range) {
+                pan.tick.take();
+                viewport.hadjustment().set_value(0.0);
+                return gtk::glib::ControlFlow::Break;
+            }
             viewport.hadjustment().set_value(pan_offset(elapsed, range));
             gtk::glib::ControlFlow::Continue
         });
@@ -601,26 +621,57 @@ impl Pan {
     }
 }
 
+/// How many times the text pans along and back before it rests.
+const PAN_CYCLES: f64 = 2.0;
+/// The pause at either end, in seconds.
+const PAN_PAUSE: f64 = 1.8;
+/// How fast the text pans, in pixels a second.
+const PAN_SPEED: f64 = 28.0;
+
+/// One pan along and back over text `range` px too wide, in seconds.
+fn pan_cycle(range: f64) -> f64 {
+    2.0 * (PAN_PAUSE + range / PAN_SPEED)
+}
+
+/// Whether the pan has run its [`PAN_CYCLES`] `elapsed` seconds in.
+fn pan_done(elapsed: f64, range: f64) -> bool {
+    elapsed >= PAN_CYCLES * pan_cycle(range)
+}
+
 /// Where the pan is `elapsed` seconds in, over text `range` px too wide:
 /// a pause, 28 px a second along, a pause, and back.
 fn pan_offset(elapsed: f64, range: f64) -> f64 {
-    let pause = 1.8;
-    let travel = range / 28.0;
-    let phase = elapsed % (2.0 * (pause + travel));
+    let pause = PAN_PAUSE;
+    let travel = range / PAN_SPEED;
+    let phase = elapsed % pan_cycle(range);
     let offset = if phase < pause {
         0.0
     } else if phase < pause + travel {
-        (phase - pause) * 28.0
+        (phase - pause) * PAN_SPEED
     } else if phase < 2.0 * pause + travel {
         range
     } else {
-        range - (phase - 2.0 * pause - travel) * 28.0
+        range - (phase - 2.0 * pause - travel) * PAN_SPEED
     };
     offset.clamp(0.0, range)
 }
 
 #[cfg(test)]
 mod tests {
+    /// The pan runs its cycles, then rests: not before, and not forever.
+    #[test]
+    fn the_pan_rests_after_its_cycles() {
+        let range = 100.0;
+        let cycles = super::PAN_CYCLES * super::pan_cycle(range);
+        assert_eq!(
+            (
+                super::pan_done(cycles - 0.1, range),
+                super::pan_done(cycles, range)
+            ),
+            (false, true)
+        );
+    }
+
     use super::*;
 
     /// The volume, tracks, queue and stop controls are drawn at full

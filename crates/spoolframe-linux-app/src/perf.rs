@@ -719,6 +719,94 @@ pub(crate) fn heartbeat() -> Option<glib::SourceId> {
     }))
 }
 
+/// How often [`watch_frames`] reports.
+const FRAMES_EVERY: u32 = 10;
+
+/// What the window drew since the last `ui.frames` report.
+struct Drawn {
+    frames: u64,
+    /// Layout to the end of painting, summed over the frames.
+    work_us: u64,
+    began: Option<Instant>,
+    counts: Counts,
+    last_id: u64,
+}
+
+/// Reports, as one `ui.frames` event every ten seconds, how many frames
+/// `window` drew and how long they took, with what the user's work did
+/// meanwhile: the interactions begun, the cards bound and the posters
+/// asked for. Frames with none of those are the window redrawing on its
+/// own (an animation, a tick), which a CPU profile cannot tell from the
+/// user scrolling. Not started while performance spans are off.
+pub(crate) fn watch_frames(window: &impl IsA<gtk::Widget>) {
+    watch_frames_every(window, FRAMES_EVERY);
+}
+
+/// [`watch_frames`], reporting every `seconds`.
+fn watch_frames_every(window: &impl IsA<gtk::Widget>, seconds: u32) {
+    if !on() {
+        return;
+    }
+    let hook = move |widget: &gtk::Widget| {
+        let Some(clock) = widget.frame_clock() else {
+            return;
+        };
+        let drawn = Rc::new(RefCell::new(Drawn {
+            frames: 0,
+            work_us: 0,
+            began: None,
+            counts: counts(),
+            last_id: LAST_ID.with(Cell::get),
+        }));
+        {
+            let drawn = drawn.clone();
+            clock.connect_layout(move |_| {
+                drawn.borrow_mut().began.get_or_insert_with(Instant::now);
+            });
+        }
+        {
+            let drawn = drawn.clone();
+            clock.connect_after_paint(move |_| {
+                let mut drawn = drawn.borrow_mut();
+                drawn.frames += 1;
+                if let Some(began) = drawn.began.take() {
+                    drawn.work_us += micros(began.elapsed());
+                }
+            });
+        }
+        let clock = clock.downgrade();
+        glib::timeout_add_seconds_local(seconds, move || {
+            if clock.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            let mut drawn = drawn.borrow_mut();
+            let now = counts();
+            let did = now.since(drawn.counts);
+            let last_id = LAST_ID.with(Cell::get);
+            tracing::trace!(
+                target: TARGET,
+                frames = drawn.frames,
+                work_us = drawn.work_us,
+                interactions = last_id - drawn.last_id,
+                binds = did.bind,
+                art_requested = did.art_requested,
+                "ui.frames"
+            );
+            drawn.frames = 0;
+            drawn.work_us = 0;
+            drawn.counts = now;
+            drawn.last_id = last_id;
+            glib::ControlFlow::Continue
+        });
+    };
+    let widget = window.as_ref();
+    if widget.is_realized() {
+        hook(widget);
+    } else {
+        widget.connect_realize(move |widget| hook(widget));
+    }
+}
+
 /// The process's resident memory, from `/proc/self/statm`; `None` where
 /// it cannot be read.
 fn resident_bytes() -> Option<u64> {
@@ -732,6 +820,33 @@ fn resident_bytes() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window left alone reports its frames, with no work of the user's
+    /// in them: the count a redraw of its own would show in.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_window_reports_the_frames_it_drew() {
+        gtk::init().unwrap();
+        let ((), trace) = capture::capture(|| {
+            let window = gtk::Window::new();
+            watch_frames_every(&window, 1);
+            window.present();
+            crate::ui_test::spin_until(Duration::from_millis(2500), || false);
+            window.destroy();
+        });
+        let reports: Vec<_> = trace
+            .records()
+            .into_iter()
+            .filter(|r| r.event && r.field("message") == Some("ui.frames"))
+            .collect();
+        assert!(
+            !reports.is_empty()
+                && reports
+                    .iter()
+                    .all(|r| r.field("interactions") == Some("0") && r.field("frames").is_some()),
+            "{reports:#?}"
+        );
+    }
 
     /// The resident memory is read, and is more than nothing.
     #[test]

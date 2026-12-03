@@ -132,6 +132,15 @@ In Tempo, search `{resource.service.name="spoolframe-linux" && name="library.int
 and read each trace's critical path. Do not add up overlapping spans. Record
 p50, p95 and p99 per run, with the sample count.
 
+## Frames drawn
+
+`ui.frames`, every 10 s, is what the window drew: `frames` and `work_us`
+(layout to the end of painting, summed), with what the user's work did in the
+same 10 s: `interactions` begun, cards bound (`binds`), and posters asked for
+(`art_requested`). Frames when the last three are 0 are the window redrawing
+on its own (an animation, a tick callback), which a CPU profile cannot tell
+apart from the user scrolling.
+
 ## Settings
 
 Settings › Connection › Library, kept in `settings.ini` under `[library]`.
