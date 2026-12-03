@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.8.0 — 2026-12-03
+
+Built with the Spoolframe SDK crates 0.19.0, for the server's 0.19.
+
+- Libraries are faster:
+  - **A scope, sort or filter change:** about 130 ms to the new content
+    (it was about a second), and 25–80 ms for one seen before. A library
+    opens in about 190 ms.
+  - **Posters:** decoded off the main thread and kept decoded (192 MiB by
+    default), and asked for only for cards near the screen. A grid builds
+    only the cards its width fits, and keeps them across changes.
+  - **Scopes:** a scope's first page is asked for with its filters, not
+    after them. A scope seen before keeps its menus.
+  - **Changes in a row:** a change overtaken by a later one, or taken back,
+    is never shown, and its fetch is stopped (the server stops too).
+- Seen to be loading:
+  - **A change on its way:** the grid dims and a spinner turns by the count
+    until it comes.
+  - **Home:** rows of blank posters while it loads, not an empty page.
+- Navigation:
+  - **Beside the sidebar:** items, people and playlists open beside the
+    sidebar; only the player and Now Playing cover the window.
+  - **Breadcrumbs:** a page's header shows where it is ("Movies › Alien ›
+    Sigourney Weaver"); a crumb goes back to its page.
+- Settings › Connection › Library: items loaded at once (100) and artwork
+  kept in memory (192 MiB), from the next start.
+- Settings › This computer › Telemetry: the app's traces, metrics and, if
+  asked, its log, sent over OTLP to a collector of your own. Off by
+  default; the OTEL_EXPORTER_OTLP_* variables are offered, never used
+  unasked.
+- Fixes:
+  - **Idle:** a long title in the mini player pans twice, then rests; it
+    panned forever and kept the app drawing.
+  - **Offline database:** the sandboxed app keeps its temporary files in
+    its own cache, so the offline database opens.
+  - **Leaving a library mid-change:** the next page is no longer left
+    dimmed.
+
 ## 0.7.0 — 2026-11-30
 
 Built with the Spoolframe SDK crates 0.18.2, for the server's 0.18.
