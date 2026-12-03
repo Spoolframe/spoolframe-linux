@@ -270,8 +270,8 @@ struct ShownItem {
 /// Where a playlist's page goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlaylistPlace {
-    /// In the library, over the sidebar's choice; an item page covering
-    /// the window is left for it.
+    /// Over the sidebar's choice (or All playlists); the item pages over
+    /// it are dropped, as the sidebar drops them.
     Library,
     /// Over the item page it was opened from (a show's playlist tab), so
     /// Back returns there, on the season it was on.
@@ -369,18 +369,14 @@ pub struct AppWidgets {
     sidebar: Sidebar,
     /// "New playlist", in the root header while Playlists shows.
     new_playlist: gtk::Button,
-    stack: adw::NavigationView,
-    /// Above the split view: the player is pushed here, over the whole
-    /// window, so the sidebar is not beside the video.
-    window_stack: adw::NavigationView,
-    library_page: adw::NavigationPage,
+    /// The panel beside the sidebar, and the window's stack over both.
+    layers: Layers,
     /// What plays while the player is minimized, under the library.
     mini_bar: Rc<MiniBar>,
     /// The desktop's Now Playing and media keys (P1-24).
     mpris: Rc<Mpris>,
     /// Checks the connections after a wake or a network change.
     _wake: crate::wake::Wake,
-    root_page: adw::NavigationPage,
     /// The root page's scrolled area: `content`, or a library's grid,
     /// which must be the scrolled child itself to load row by row.
     scroller: gtk::ScrolledWindow,
@@ -1101,17 +1097,8 @@ impl Component for App {
             .bind_property("title", &root_title, "label")
             .sync_create()
             .build();
-        let stack = adw::NavigationView::new();
-        stack.add(&root_page);
-        let content_page = adw::NavigationPage::builder()
-            .title("Spoolframe")
-            .child(&stack)
-            .build();
-
-        let split = adw::NavigationSplitView::builder()
-            .sidebar(&sidebar_page)
-            .content(&content_page)
-            .build();
+        let layers = Layers::new(&sidebar_page, &root_page);
+        let split = layers.split.clone();
         // Short of room for the grid beside it, the Filters pane goes over
         // the grid. Added first: of the breakpoints that match, the last
         // added applies, and the narrow one collapses the pane too.
@@ -1193,10 +1180,6 @@ impl Component for App {
                 Rc::new(move || window.close())
             },
         );
-        let library_page = adw::NavigationPage::builder()
-            .title("Spoolframe")
-            .child(&split)
-            .build();
         // Space plays and pauses what plays, wherever the focus is (the
         // library, the player, Now Playing), except where Space types (a
         // search entry, a dialog field).
@@ -1223,19 +1206,11 @@ impl Component for App {
             });
             keys
         };
-        let window_stack = adw::NavigationView::builder().vexpand(true).build();
-        window_stack.add(&library_page);
-        window_stack.add_controller(space_keys);
-        // Item pages cover the window, as designed, and the bar stays under
-        // them; only the full player and Now Playing hide it.
-        {
-            let bar = mini_bar.revealer.clone();
-            window_stack.connect_visible_page_notify(move |stack| {
-                bar.set_visible(!stack.visible_page().is_some_and(|p| is_player(&p)));
-            });
-        }
+        // On the window's stack, so it hears the player too.
+        layers.window_stack.add_controller(space_keys);
+        layers.hide_under_player(&mini_bar.revealer);
         let shell = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        shell.append(&window_stack);
+        shell.append(&layers.window_stack);
         shell.append(&mini_bar.revealer);
         screens.add_named(&shell, Some("library"));
         let toasts = adw::ToastOverlay::new();
@@ -1371,10 +1346,7 @@ impl Component for App {
                 invite: None,
                 sidebar,
                 new_playlist,
-                stack,
-                root_page,
-                window_stack,
-                library_page,
+                layers,
                 mini_bar,
                 mpris,
                 _wake: wake,
@@ -1858,7 +1830,7 @@ impl Component for App {
                 self.select_root(Root::Home);
                 plain_header(widgets);
                 self.library = None;
-                widgets.stack.pop_to_page(&widgets.root_page);
+                widgets.layers.to_root();
                 self.load_home(&sender);
                 // Not when there is no session to load them from.
                 if self.session.is_some() {
@@ -1868,8 +1840,8 @@ impl Component for App {
             Msg::Select(Row::Search) => {
                 widgets.new_playlist.set_visible(false);
                 self.select_root(Root::Search);
-                widgets.stack.pop_to_page(&widgets.root_page);
-                widgets.root_page.set_title("Search");
+                widgets.layers.to_root();
+                widgets.layers.root_page.set_title("Search");
                 show_content(widgets);
                 clear(&widgets.content);
                 if widgets.search.is_none() {
@@ -1894,8 +1866,8 @@ impl Component for App {
                 self.select_root(Root::Playlists);
                 plain_header(widgets);
                 self.library = None;
-                widgets.stack.pop_to_page(&widgets.root_page);
-                widgets.root_page.set_title("Playlists");
+                widgets.layers.to_root();
+                widgets.layers.root_page.set_title("Playlists");
                 show_content(widgets);
                 clear(&widgets.content);
                 // What was listed last at once, then what the server has.
@@ -1907,8 +1879,8 @@ impl Component for App {
                 self.select_root(Root::Downloads);
                 plain_header(widgets);
                 self.library = None;
-                widgets.stack.pop_to_page(&widgets.root_page);
-                widgets.root_page.set_title("Downloads");
+                widgets.layers.to_root();
+                widgets.layers.root_page.set_title("Downloads");
                 show_content(widgets);
                 clear(&widgets.content);
                 let page = crate::downloads::DownloadsPage::new(
@@ -1945,9 +1917,10 @@ impl Component for App {
                 self.select_root(Root::Library);
                 plain_header(widgets);
                 self.library = Some(library.clone());
-                widgets.stack.pop_to_page(&widgets.root_page);
+                widgets.layers.to_root();
                 // A paired server's: "Bob's Media › Movies" (Browse).
                 widgets
+                    .layers
                     .root_page
                     .set_title(&crate::federation::library_title(&library));
                 show_content(widgets);
@@ -2584,11 +2557,9 @@ impl Component for App {
                         // Video opens the player; music keeps the page it
                         // was started from, playing in the bar.
                         if playback.is_video() {
-                            widgets.window_stack.push(&player_page(
-                                &playback,
-                                &sender,
-                                &self.cards,
-                            ));
+                            widgets
+                                .layers
+                                .cover(&player_page(&playback, &sender, &self.cards));
                         }
                         self.playback = Some(playback);
                     }
@@ -2606,16 +2577,12 @@ impl Component for App {
                 self.redraw_item(&sender);
             }
             Msg::ExpandPlayer => {
-                let showing_player = widgets
-                    .window_stack
-                    .visible_page()
-                    .is_some_and(|p| is_player(&p));
                 if let Some(playback) = &self.playback
-                    && !showing_player
+                    && !widgets.layers.showing_player()
                 {
                     widgets
-                        .window_stack
-                        .push(&player_page(playback, &sender, &self.cards));
+                        .layers
+                        .cover(&player_page(playback, &sender, &self.cards));
                 }
             }
             Msg::StopPlayback => {
@@ -3694,7 +3661,7 @@ impl Component for App {
             Loaded::TracksForgotten(item, Ok(())) => {
                 toast_text(widgets, "Back to your default tracks");
                 // Reopen the page so its pickers show the server's choice.
-                widgets.window_stack.pop();
+                widgets.layers.stack.pop();
                 self.open_item(*item, &sender);
             }
             Loaded::TracksForgotten(_, Err(e)) => toast(widgets, &e),
@@ -3715,7 +3682,11 @@ impl Component for App {
                 {
                     shown.view.set_pinned(playlist.pinned.is_some());
                 }
-                if widgets.stack.find_page(PLAYLIST_BROWSER_TAG).is_some()
+                if widgets
+                    .layers
+                    .stack
+                    .find_page(PLAYLIST_BROWSER_TAG)
+                    .is_some()
                     && let Some(browser) = self.playlist_browser.borrow().as_ref()
                 {
                     browser.update(&list.playlists);
@@ -3777,34 +3748,32 @@ impl Component for App {
                 let nav_page = pages::page(&page.playlist.name, &body);
                 nav_page.set_tag(Some(PLAYLIST_TAG));
                 // One playlist page at a time. The one shown before keeps
-                // no tag, which is one per stack; under item pages it is
+                // no tag, which is one per stack; under an item page it is
                 // left as it was.
                 if let Some(old) = self.shown_playlist.take() {
                     old.page.set_tag(None);
                 }
-                let browser = widgets
-                    .stack
-                    .find_page(PLAYLIST_BROWSER_TAG)
-                    .filter(|browser| {
-                        widgets.stack.visible_page().is_some_and(|visible| {
-                            &visible == browser
-                                || widgets.stack.previous_page(&visible).as_ref() == Some(browser)
-                        })
-                    });
-                if let Some(browser) = browser {
-                    widgets.stack.pop_to_page(&browser);
-                } else {
-                    widgets.stack.pop_to_page(&widgets.root_page);
-                }
+                let stack = &widgets.layers.stack;
                 match place {
-                    // Over the sidebar's choice; opened from an item's
-                    // page, which covers the window, it is left for the
-                    // library.
+                    // Over the sidebar's choice (or All playlists, opened
+                    // from it), the item pages over it dropped.
                     PlaylistPlace::Library => {
-                        widgets.window_stack.pop_to_page(&widgets.library_page);
-                        widgets.stack.push(&nav_page);
+                        let browser = stack.find_page(PLAYLIST_BROWSER_TAG).filter(|browser| {
+                            stack.visible_page().is_some_and(|visible| {
+                                &visible == browser
+                                    || stack.previous_page(&visible).as_ref() == Some(browser)
+                            })
+                        });
+                        match browser {
+                            Some(browser) => {
+                                stack.pop_to_page(&browser);
+                            }
+                            None => widgets.layers.to_root(),
+                        }
+                        widgets.layers.push(&nav_page);
                     }
-                    PlaylistPlace::OverItem => widgets.window_stack.push(&nav_page),
+                    // Over the item page it was opened from, left as it is.
+                    PlaylistPlace::OverItem => widgets.layers.push(&nav_page),
                 }
                 self.shown_playlist = Some(ShownPlaylist {
                     view,
@@ -4327,8 +4296,8 @@ impl App {
             &profile,
         )));
         self.restore_queue(sender);
-        widgets.stack.pop_to_page(&widgets.root_page);
-        widgets.window_stack.pop_to_page(&widgets.library_page);
+        widgets.layers.to_root();
+        widgets.layers.uncover();
         widgets.screens.set_visible_child_name("library");
         self.load_libraries(sender);
         self.load_playlists(sender);
@@ -4579,8 +4548,8 @@ impl App {
             Ok(playback) => {
                 self.attach_playback(&playback, widgets, sender);
                 widgets
-                    .window_stack
-                    .push(&player_page(&playback, sender, &self.cards));
+                    .layers
+                    .cover(&player_page(&playback, sender, &self.cards));
                 self.playback = Some(playback);
             }
             Err(e) => {
@@ -4642,10 +4611,10 @@ impl App {
             let sender = sender.clone();
             Rc::new(move || sender.input(Msg::ShowServers))
         };
-        widgets.window_stack.pop_to_page(&widgets.library_page);
+        widgets.layers.uncover();
         widgets
-            .window_stack
-            .push(&crate::downloads::offline_page(&page, back));
+            .layers
+            .cover(&crate::downloads::offline_page(&page, back));
         widgets.screens.set_visible_child_name("library");
         self.downloads_page = Some(page);
         self.offline = true;
@@ -4658,7 +4627,7 @@ impl App {
         }
         self.stop_playback(widgets);
         self.downloads_page = None;
-        widgets.window_stack.pop_to_page(&widgets.library_page);
+        widgets.layers.uncover();
     }
 
     /// Each item page's Download action, as the downloads are now.
@@ -4763,7 +4732,7 @@ impl App {
             body.set_margin_bottom(28);
             let page = pages::page("All playlists", body);
             page.set_tag(Some(PLAYLIST_BROWSER_TAG));
-            widgets.stack.push(&page);
+            widgets.layers.push(&page);
             self.playlist_browser.replace(Some(browser));
             return;
         }
@@ -4950,7 +4919,7 @@ impl App {
     /// no longer there to find.
     fn shown_playlist_id(&self, widgets: &AppWidgets) -> Option<String> {
         let shown = self.shown_playlist.as_ref()?;
-        let on_stack = playlist_stack(widgets, shown.place).find_page(PLAYLIST_TAG)?;
+        let on_stack = widgets.layers.stack.find_page(PLAYLIST_TAG)?;
         (on_stack == shown.page).then(|| shown.view.id.clone())
     }
 
@@ -5167,9 +5136,7 @@ impl App {
 
     /// Whether Home is what the window shows, nothing over it.
     fn on_home(&self, widgets: &AppWidgets) -> bool {
-        self.root == Root::Home
-            && widgets.stack.visible_page().as_ref() == Some(&widgets.root_page)
-            && widgets.window_stack.visible_page().as_ref() == Some(&widgets.library_page)
+        self.root == Root::Home && widgets.layers.on_top(&widgets.layers.root_page)
     }
 
     /// Hears the SDK's catalog changes for the session in use, replacing
@@ -5224,7 +5191,7 @@ impl App {
                 && shown
                     .page
                     .upgrade()
-                    .is_some_and(|page| widgets.window_stack.visible_page().as_ref() == Some(&page))
+                    .is_some_and(|page| widgets.layers.on_top(&page))
         });
         Shown {
             library: self
@@ -5265,7 +5232,7 @@ impl App {
         let Some(item) = self.opening_item.take() else {
             return push(widgets, title, body);
         };
-        let stack = &widgets.window_stack;
+        let stack = &widgets.layers.stack;
         let redraw = self.redrawing.take().filter(|(id, _)| id == item.id());
         if let Some((_, old)) = &redraw {
             let Some(old) = old.upgrade() else { return };
@@ -6311,7 +6278,7 @@ fn show_content(widgets: &AppWidgets) {
 
 fn show(widgets: &AppWidgets, title: &str, sections: impl IntoIterator<Item = gtk::Box>) {
     show_content(widgets);
-    widgets.root_page.set_title(title);
+    widgets.layers.root_page.set_title(title);
     clear(&widgets.content);
     for section in sections {
         widgets.content.append(&section);
@@ -6339,7 +6306,7 @@ fn home_loading(widgets: &AppWidgets) {
 
 fn show_error(widgets: &AppWidgets, title: &str, error: &BackendError, retry: Rc<dyn Fn()>) {
     show_content(widgets);
-    widgets.root_page.set_title(title);
+    widgets.layers.root_page.set_title(title);
     clear(&widgets.content);
     widgets.content.append(&error_status(error, Some(retry)));
 }
@@ -6353,25 +6320,14 @@ fn plain_header(widgets: &AppWidgets) {
         .set_title_widget(Some(&widgets.root_title));
 }
 
-/// The stack a playlist's page in `place` is on.
-fn playlist_stack(widgets: &AppWidgets, place: PlaylistPlace) -> &adw::NavigationView {
-    match place {
-        PlaylistPlace::Library => &widgets.stack,
-        PlaylistPlace::OverItem => &widgets.window_stack,
-    }
-}
-
 /// Leaves a playlist's page that is deleted or gone. In the library the
-/// sidebar's choice shows again, under any item page covering the window;
-/// over an item page, that page shows again, and what was opened from the
-/// playlist goes with it.
+/// sidebar's choice shows again; over an item page, that page shows
+/// again, and what was opened from the playlist goes with it.
 fn leave_playlist(widgets: &AppWidgets, shown: &ShownPlaylist) {
     match shown.place {
-        PlaylistPlace::Library => {
-            widgets.stack.pop_to_page(&widgets.root_page);
-        }
+        PlaylistPlace::Library => widgets.layers.to_root(),
         PlaylistPlace::OverItem => {
-            let stack = &widgets.window_stack;
+            let stack = &widgets.layers.stack;
             if stack.find_page(PLAYLIST_TAG).as_ref() == Some(&shown.page)
                 && let Some(under) = stack.previous_page(&shown.page)
             {
@@ -6381,10 +6337,110 @@ fn leave_playlist(widgets: &AppWidgets, shown: &ShownPlaylist) {
     }
 }
 
-/// An item page, over the whole window as designed: the sidebar is the
-/// library's, and the page's own header has Back.
+/// An item or person page, over the sidebar's choice in the panel: the
+/// sidebar stays beside it, and the page's own header has Back and the
+/// trail of pages under it.
 fn push(widgets: &AppWidgets, title: &str, body: &impl IsA<gtk::Widget>) {
-    widgets.window_stack.push(&pages::page(title, body));
+    widgets.layers.push(&pages::page(title, body));
+}
+
+/// Where pages go. Beside the sidebar, the panel's stack: the sidebar's
+/// choice at its root, and item, person and playlist pages over it, so
+/// the sidebar stays in reach however deep they go. Over the whole
+/// window, the window's stack: the full player and Now Playing, which
+/// want all of it, and Downloads with no server, which has no sidebar.
+struct Layers {
+    /// The panel beside the sidebar.
+    stack: adw::NavigationView,
+    /// The panel's root: Home, a library, search and the other choices.
+    root_page: adw::NavigationPage,
+    /// The sidebar and the panel.
+    split: adw::NavigationSplitView,
+    /// Over the split view and everything in it.
+    window_stack: adw::NavigationView,
+    /// The window stack's root: the split view.
+    library_page: adw::NavigationPage,
+}
+
+impl Layers {
+    /// `sidebar` beside a panel whose root is `root_page`, under the
+    /// window's stack.
+    fn new(sidebar: &adw::NavigationPage, root_page: &adw::NavigationPage) -> Self {
+        let stack = adw::NavigationView::new();
+        stack.add(root_page);
+        let content_page = adw::NavigationPage::builder()
+            .title("Spoolframe")
+            .child(&stack)
+            .build();
+        let split = adw::NavigationSplitView::builder()
+            .sidebar(sidebar)
+            .content(&content_page)
+            .build();
+        let library_page = adw::NavigationPage::builder()
+            .title("Spoolframe")
+            .child(&split)
+            .build();
+        let window_stack = adw::NavigationView::builder().vexpand(true).build();
+        window_stack.add(&library_page);
+        Self {
+            stack,
+            root_page: root_page.clone(),
+            split,
+            window_stack,
+            library_page,
+        }
+    }
+
+    /// An item, person or playlist page, on top of the panel.
+    fn push(&self, page: &adw::NavigationPage) {
+        self.stack.push(page);
+    }
+
+    /// The sidebar's choice again, the pages over it dropped.
+    fn to_root(&self) {
+        self.stack.pop_to_page(&self.root_page);
+    }
+
+    /// A page over the whole window, sidebar and all.
+    fn cover(&self, page: &adw::NavigationPage) {
+        self.window_stack.push(page);
+    }
+
+    /// The sidebar and the panel again, whatever covered them.
+    fn uncover(&self) {
+        self.window_stack.pop_to_page(&self.library_page);
+    }
+
+    /// Whether `page` is what the window shows: on top of the panel, with
+    /// nothing over the window.
+    fn on_top(&self, page: &adw::NavigationPage) -> bool {
+        self.stack.visible_page().as_ref() == Some(page)
+            && self.window_stack.visible_page().as_ref() == Some(&self.library_page)
+    }
+
+    /// Whether the full player or Now Playing covers the window.
+    fn showing_player(&self) -> bool {
+        self.window_stack
+            .visible_page()
+            .is_some_and(|p| is_player(&p))
+    }
+
+    /// Closes the full player or Now Playing, leaving whatever page was
+    /// under it.
+    fn close_player(&self) {
+        while self.showing_player() {
+            self.window_stack.pop();
+        }
+    }
+
+    /// The mini player's `bar` stays under every page but the full player
+    /// and Now Playing, which play what it shows.
+    fn hide_under_player(&self, bar: &gtk::Revealer) {
+        let bar = bar.clone();
+        self.window_stack.connect_visible_page_notify(move |stack| {
+            bar.set_visible(!stack.visible_page().is_some_and(|p| is_player(&p)));
+        });
+    }
 }
 
 /// The full player and Now Playing are tagged so: the bar hides under
@@ -6398,13 +6454,7 @@ fn is_player(page: &adw::NavigationPage) -> bool {
 /// Closes the full player or Now Playing, leaving whatever page was under
 /// it.
 fn close_player(widgets: &AppWidgets) {
-    while widgets
-        .window_stack
-        .visible_page()
-        .is_some_and(|p| is_player(&p))
-    {
-        widgets.window_stack.pop();
-    }
+    widgets.layers.close_player();
 }
 
 /// An item page that did not load; `reopen` gives it another go in its
@@ -6416,9 +6466,9 @@ fn push_error(
     reopen: Option<(Item, &ComponentSender<App>)>,
 ) {
     let retry = reopen.map(|(item, sender)| -> Rc<dyn Fn()> {
-        let (window_stack, sender) = (widgets.window_stack.clone(), sender.clone());
+        let (stack, sender) = (widgets.layers.stack.clone(), sender.clone());
         Rc::new(move || {
-            window_stack.pop();
+            stack.pop();
             sender.input(Msg::Open(Box::new(item.clone())));
         })
     });
@@ -7454,6 +7504,100 @@ mod tests {
         pane.set_collapsed(true);
         pane.set_collapsed(false);
         assert!(!pane.shows_sidebar());
+    }
+
+    /// The window's layers, with a library ("Movies") as the panel's root.
+    fn movies_layers() -> Layers {
+        gtk::init().unwrap();
+        adw::init().unwrap();
+        let blank = |title: &str| {
+            adw::NavigationPage::builder()
+                .title(title)
+                .child(&gtk::Label::new(None))
+                .build()
+        };
+        Layers::new(&blank("Spoolframe"), &blank("Movies"))
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn an_item_opened_from_a_library_keeps_the_sidebar_beside_it() {
+        let layers = movies_layers();
+        let item = pages::page("Alien", &gtk::Label::new(None));
+        layers.push(&item);
+        // On top of the panel, and the window's stack still on the split
+        // view, sidebar and all.
+        assert!(layers.on_top(&item));
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn the_player_covers_the_sidebar_too() {
+        let layers = movies_layers();
+        layers.push(&pages::page("Alien", &gtk::Label::new(None)));
+        let player = adw::NavigationPage::builder()
+            .title("Alien")
+            .tag(PLAYER_TAG)
+            .child(&gtk::Label::new(None))
+            .build();
+        layers.cover(&player);
+        assert_eq!(layers.window_stack.visible_page(), Some(player));
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn the_mini_bar_hides_under_the_player() {
+        let layers = movies_layers();
+        let bar = gtk::Revealer::new();
+        layers.hide_under_player(&bar);
+        let player = adw::NavigationPage::builder()
+            .title("Alien")
+            .tag(PLAYER_TAG)
+            .child(&gtk::Label::new(None))
+            .build();
+        layers.cover(&player);
+        assert!(!bar.is_visible());
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn the_mini_bar_stays_under_an_item_page() {
+        let layers = movies_layers();
+        let bar = gtk::Revealer::new();
+        layers.hide_under_player(&bar);
+        layers.cover(
+            &adw::NavigationPage::builder()
+                .title("Alien")
+                .tag(PLAYER_TAG)
+                .child(&gtk::Label::new(None))
+                .build(),
+        );
+        layers.close_player();
+        layers.push(&pages::page("Alien", &gtk::Label::new(None)));
+        assert!(bar.is_visible());
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn a_sidebar_choice_over_an_item_page_shows_its_root() {
+        let layers = movies_layers();
+        layers.push(&pages::page("Alien", &gtk::Label::new(None)));
+        layers.push(&pages::page("Sigourney Weaver", &gtk::Label::new(None)));
+        layers.to_root();
+        assert!(layers.on_top(&layers.root_page));
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn an_item_page_in_the_panel_trails_from_the_libraries_title() {
+        let layers = movies_layers();
+        layers.push(&pages::page("Alien", &gtk::Label::new(None)));
+        let person = pages::page("Sigourney Weaver", &gtk::Label::new(None));
+        layers.push(&person);
+        assert_eq!(
+            crate::breadcrumbs::probe::shown(&person),
+            ["Movies", "Alien", "Sigourney Weaver"]
+        );
     }
 
     #[test]

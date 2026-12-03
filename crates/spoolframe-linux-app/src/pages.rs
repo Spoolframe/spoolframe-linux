@@ -106,24 +106,28 @@ pub struct AlbumActions {
     pub enqueue: EnqueueTracks,
 }
 
-/// A page with its own header bar, which shows the Back button.
+/// A page with its own header bar: Back, and the trail of the pages under
+/// it ([`crate::breadcrumbs`]) for a title.
 pub fn page(title: &str, body: &impl IsA<gtk::Widget>) -> adw::NavigationPage {
     let toolbar = adw::ToolbarView::new();
-    toolbar.add_top_bar(
-        &adw::HeaderBar::builder()
-            .css_classes(["item-header"])
-            .build(),
-    );
+    let header = adw::HeaderBar::builder()
+        .css_classes(["item-header"])
+        .build();
+    toolbar.add_top_bar(&header);
     toolbar.set_content(Some(
         &gtk::ScrolledWindow::builder()
             .child(body)
             .vexpand(true)
             .build(),
     ));
-    adw::NavigationPage::builder()
+    let page = adw::NavigationPage::builder()
         .title(title)
         .child(&toolbar)
-        .build()
+        .build();
+    // Pushed over the sidebar's choice, and maybe over more pages: the
+    // trail of them stands in for the title.
+    crate::breadcrumbs::attach(&page, &header);
+    page
 }
 
 /// A movie or an episode: a backdrop, the poster overlapping it, and the

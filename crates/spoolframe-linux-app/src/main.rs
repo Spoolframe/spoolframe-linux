@@ -1,6 +1,7 @@
 mod admin_invites;
 mod app;
 mod artwork;
+mod breadcrumbs;
 mod browser;
 mod capabilities;
 mod closing;
