@@ -19,9 +19,34 @@ Its fields:
 | `sort`, `descending`, `filter_parts` | The choice's shape. `filter_parts` is a count, never values. |
 | `outcome` | `changed` or `no_change`. |
 
-The root lasts until the last of its work ends. That includes the first frame
-drawn with the result (`frame.presented`, with `since_us` and the grid
-factory's `setup`/`bind`/`unbind` counts) or `frame.missed` after a second.
+The root lasts until the last of its work ends. That includes the wait for the
+first frame drawn with the result (`frame.wait`, under the span that showed
+it). That wait ends with one of these:
+
+- `frame.presented`, with `since_us` and the work done since the interaction
+  began (a new grid's binds while it was put in included): the factory's
+  `setup`/`bind`/`unbind` counts, `bind_us`, the cards built, the artwork asked
+  for and decoded, and how long that frame's `update_us`, `layout_us` and
+  `paint_us` took;
+- `frame.superseded`, when a newer result replaced it;
+- `frame.missed`, after a second.
+
+The work behind that frame (cards bound, and artwork fetched, decoded and
+painted) goes on after it. It is reported in `frame.settle`, a root of its own
+linked to the wait, with the same `interaction_id`:
+
+- `settled_us`: the last frame with grid or artwork work in it, from the
+  interaction's start;
+- `timed_out`: true when work was still pending 3 s after the start;
+- the counts: `setup`, `bind`, `unbind`, `bind_us`, `cards`, `placeholders`;
+- the artwork: `art_requested`, `art_cached` (served from the device cache),
+  `art_decoded`, `art_decode_us` (on the main thread), `art_slow_decodes`
+  (longer than a 60 Hz frame), `art_painted`, `art_dropped` (its tile was gone),
+  `art_failed`, and `art_fetch_us` (bytes from the cache or server, off the main
+  thread).
+
+The counts are of everything on the main thread meanwhile, not only this
+grid's.
 
 Its children:
 
@@ -31,7 +56,12 @@ Its children:
 | `library.rescope` | A scope change: the metadata wait, then `library.present`. |
 | `library.values` | The scope's sorts and filters. `sources` count. |
 | `library.load`, `library.sorted_first` | The first page. `plan`, `returned`, `total`; `outcome` is `stale` when a newer change overtook it. |
-| `library.present`, `library.view`, `library.show`, `library.put`, `library.sync`, `pages.resize`, `pages.fill` | GTK work. `pages.resize` counts the placeholders made per total. |
+| `library.present`, `library.view`, `library.show`, `library.sync` (`chips` made, `reentries`: handlers run while it set the controls) | GTK work. |
+| `pages.resize` (`alloc_us`, `splice_us`), `pages.fill` (`convert_us`, `splice_us`) | The grid's model: placeholders made per total, then a page's items put in. |
+| `library.widgets` | The header, menus and Filters pane built for a page: `sections`, `checks`. |
+| `library.grid` | A new grid and its factory, over `items`. |
+| `library.put` | Swapping the scroller's child: `teardown_us` (the old one), then `attach_us` (the new one), with what attaching did: `attach_binds`, `attach_bind_us`, `attach_cards`, `attach_art`. A new grid builds and binds its cards as it is mapped. |
+| `sdk.call` | The Linux adapter's call, named by `op` (`items`, `artwork` and so on), only inside another span. |
 | `sdk.*` | The SDK's own: `sdk.items`, `sdk.filter_values`, `sdk.catalog_read` (`cache`), `sdk.rpc`, `sdk.connection`, `sdk.exchange`. |
 | server spans | Once the client and the server both run the stitching build: the server's spans join the same trace. |
 
@@ -44,7 +74,9 @@ Events:
 These roots are traced apart, linked by `follows_from`, so they do not stretch
 an interaction:
 
-- `library.page`: a page fetched for a scroll or a refresh;
+- `library.page`: a page fetched. `by` says what asked for it: `bind` (with the
+  grid `position` that showed its placeholder), `refresh` or `changed`;
+- `frame.settle`: see above;
 - `profile.write`: a choice written to the profile;
 - `sdk.revalidate`.
 
@@ -91,6 +123,31 @@ Repeat each run 30 to 50 times.
 In Tempo, search `{resource.service.name="spoolframe-linux" && name="library.interaction"}`
 and read each trace's critical path. Do not add up overlapping spans. Record
 p50, p95 and p99 per run, with the sample count.
+
+## Experiments
+
+`SPOOLFRAME_LINUX_EXPERIMENT`, a comma list, turns one suspected cost off for a
+run to compare with one without. Each `library.interaction` names the list in
+`experiment` (`none` without).
+
+| Experiment | What it isolates |
+|---|---|
+| `no_art` | Library grid cards draw no artwork. |
+| `no_bind_paging` | Binding a placeholder fetches no page. |
+| `max_columns=N` | GTK keeps `max_columns` × 30 cards built; the default is 16. |
+| `cap_model=N` | A library grid lists at most N items. |
+
+## Profiling
+
+`SPOOLFRAME_LINUX_PYROSCOPE=<base URL>` samples every thread's stack 100 times a
+second, and sends the profiles to that Pyroscope server every 10 s as
+`spoolframe-linux`, tagged by thread name. The main thread is
+`spoolframe-linux`. Build for it with symbols and frame pointers:
+
+```sh
+RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling -p spoolframe-linux-app
+SPOOLFRAME_LINUX_PYROSCOPE=https://pyroscope.example ./target/profiling/spoolframe-linux
+```
 
 ## Tests
 

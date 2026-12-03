@@ -162,3 +162,13 @@ crypto-glue = { path = "vendor/crypto-glue" }
 webauthn-attestation-ca = { path = "vendor/webauthn-attestation-ca" }
 webauthn-authenticator-rs = { path = "vendor/webauthn-authenticator-rs" }
 webauthn-rs-core = { path = "vendor/webauthn-rs-core" }
+
+# A release build to profile (SPOOLFRAME_LINUX_PYROSCOPE, see
+# crates/spoolframe-linux-app/src/profiling.rs): optimized as release is,
+# with line tables so sampled stacks name their functions and lines. Frame
+# pointers come from the build's flags, as a profile cannot set them on
+# stable Cargo:
+#   RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"

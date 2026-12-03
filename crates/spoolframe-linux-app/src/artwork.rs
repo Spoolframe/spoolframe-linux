@@ -5,6 +5,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
@@ -14,6 +15,8 @@ use spoolframe_linux_core::backend::{
     ArtworkFace, ArtworkSize, Backdrop, BackendError, ServerKey, Session,
 };
 use spoolframe_types::{Artwork, ArtworkId, ArtworkKind};
+
+use crate::perf;
 
 /// The most pixels an image from the server may have: 8192 × 8192, 256 MB
 /// decoded. A hostile server could send a few bytes that claim far more
@@ -83,8 +86,8 @@ impl Art {
             self.server.clone(),
             self.cache.clone(),
         );
-        load(tile, async move {
-            fetch(session, server, cache, id, size).await
+        load(tile, move |network| async move {
+            fetch(session, server, cache, id, size, network).await
         });
     }
 
@@ -171,8 +174,8 @@ impl Art {
             self.cache.clone(),
             id.clone(),
         );
-        load(tile, async move {
-            fetch(session, server, cache, id, size).await
+        load(tile, move |network| async move {
+            fetch(session, server, cache, id, size, network).await
         });
     }
 
@@ -193,7 +196,7 @@ impl Art {
         );
         let fetch = {
             let id = id.clone();
-            relm4::spawn(async move { fetch(session, server, cache, id, size).await })
+            relm4::spawn(async move { fetch(session, server, cache, id, size, None).await })
         };
         match fetch.await {
             Ok(Ok(bytes)) => Some((id, bytes)),
@@ -224,10 +227,16 @@ async fn fetch(
     cache: Option<Arc<ArtworkCache>>,
     id: ArtworkId,
     size: ArtworkSize,
+    network_used: Option<Arc<AtomicBool>>,
 ) -> Result<Vec<u8>, BackendError> {
     let network = {
         let id = id.clone();
-        async move { session.artwork(&id, size).await }
+        async move {
+            if let Some(used) = network_used {
+                used.store(true, Ordering::Relaxed);
+            }
+            session.artwork(&id, size).await
+        }
     };
     match cache {
         Some(cache) => cache.get_or_fetch(&server, &id, size, network).await,
@@ -265,25 +274,66 @@ const FACE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// Runs `bytes` on Relm4's tokio runtime, where the SDK's networking lives,
 /// and paints the image over `tile` on the main loop. Decoded images are
 /// not kept: tiles come and go as a grid scrolls, and decoding cached
-/// bytes again is cheap next to holding every image seen.
-fn load<F>(tile: &gtk::Overlay, bytes: F)
+/// bytes again is cheap next to holding every image seen. `bytes` is told
+/// where to mark that it went to the server; each step is counted
+/// ([`perf::Counts`]).
+fn load<B, F>(tile: &gtk::Overlay, bytes: B)
 where
+    B: FnOnce(Option<Arc<AtomicBool>>) -> F,
     F: std::future::Future<Output = Result<Vec<u8>, BackendError>> + Send + 'static,
 {
-    let fetch = relm4::spawn(bytes);
+    perf::count(|c| c.art_requested += 1);
+    let network = Arc::new(AtomicBool::new(false));
+    let bytes = bytes(Some(network.clone()));
+    let fetch = relm4::spawn(async move {
+        let started = std::time::Instant::now();
+        let bytes = bytes.await;
+        (bytes, started.elapsed())
+    });
     let tile = tile.downgrade();
     glib::spawn_future_local(async move {
-        let bytes = match fetch.await {
+        let fetched = match fetch.await {
+            Ok((bytes, took)) => {
+                perf::count(|c| c.art_fetch_us += perf::micros(took));
+                Ok(bytes)
+            }
+            Err(e) => Err(e),
+        };
+        if !network.load(Ordering::Relaxed) {
+            perf::count(|c| c.art_cached += 1);
+        }
+        let bytes = match fetched {
             Ok(Ok(bytes)) => bytes,
-            Ok(Err(e)) => return tracing::debug!(error = %e, "no artwork"),
-            Err(e) => return tracing::warn!(error = %e, "artwork fetch panicked"),
+            Ok(Err(e)) => {
+                perf::count(|c| c.art_failed += 1);
+                return tracing::debug!(error = %e, "no artwork");
+            }
+            Err(e) => {
+                perf::count(|c| c.art_failed += 1);
+                return tracing::warn!(error = %e, "artwork fetch panicked");
+            }
         };
-        let texture = match decode(&bytes) {
+        let started = std::time::Instant::now();
+        let decoded = decode(&bytes);
+        let took = started.elapsed();
+        perf::count(|c| {
+            c.art_decoded += 1;
+            c.art_decode_us += perf::micros(took);
+            c.art_slow_decodes += u64::from(took > perf::SLOW_DECODE);
+        });
+        let texture = match decoded {
             Ok(texture) => texture,
-            Err(e) => return tracing::warn!(error = %e, "artwork is not an image to show"),
+            Err(e) => {
+                perf::count(|c| c.art_failed += 1);
+                return tracing::warn!(error = %e, "artwork is not an image to show");
+            }
         };
-        if let Some(tile) = tile.upgrade() {
-            paint(&tile, &texture);
+        match tile.upgrade() {
+            Some(tile) => {
+                paint(&tile, &texture);
+                perf::count(|c| c.art_painted += 1);
+            }
+            None => perf::count(|c| c.art_dropped += 1),
         }
     });
 }

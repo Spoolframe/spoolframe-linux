@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use gtk::glib;
 use gtk::prelude::*;
 use tracing::Span;
+use tracing::field::Empty;
 
 pub(crate) use crate::telemetry::PERF as TARGET;
 
@@ -45,7 +46,9 @@ fn next(counter: &AtomicU64) -> u64 {
 /// A new user intent's id.
 pub(crate) fn interaction_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    next(&NEXT)
+    let id = next(&NEXT);
+    LAST_ID.with(|last| last.set(id));
+    id
 }
 
 /// What started an interaction.
@@ -133,113 +136,460 @@ pub(crate) fn delivered(done: Instant) {
     );
 }
 
+/// Running totals of the main thread's grid and artwork work, never
+/// reset: a probe reads what changed since it began ([`Counts::since`]),
+/// so two probes at once do not take each other's counts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Counts {
+    /// A grid factory's calls, and the time its binds took.
+    pub setup: u64,
+    pub bind: u64,
+    pub unbind: u64,
+    pub bind_us: u64,
+    /// Poster cards built, and placeholders built for items not loaded.
+    pub cards: u64,
+    pub placeholders: u64,
+    /// Artwork asked for by a tile, and how each ended: bytes from the
+    /// device's cache (`art_cached`) or the server; decoded (with the time
+    /// it took on the main thread, and how many took over a frame);
+    /// painted, or dropped because its tile had gone, or failed.
+    pub art_requested: u64,
+    pub art_cached: u64,
+    pub art_decoded: u64,
+    pub art_decode_us: u64,
+    pub art_slow_decodes: u64,
+    pub art_painted: u64,
+    pub art_dropped: u64,
+    pub art_failed: u64,
+    /// Time artwork bytes took to come back from the device cache or the
+    /// server, off the main thread.
+    pub art_fetch_us: u64,
+    /// A control's handler run while the app set its own controls.
+    pub reentries: u64,
+}
+
+impl Counts {
+    /// What was counted since `start`.
+    pub(crate) fn since(self, start: Counts) -> Counts {
+        Counts {
+            setup: self.setup - start.setup,
+            bind: self.bind - start.bind,
+            unbind: self.unbind - start.unbind,
+            bind_us: self.bind_us - start.bind_us,
+            cards: self.cards - start.cards,
+            placeholders: self.placeholders - start.placeholders,
+            art_requested: self.art_requested - start.art_requested,
+            art_cached: self.art_cached - start.art_cached,
+            art_decoded: self.art_decoded - start.art_decoded,
+            art_decode_us: self.art_decode_us - start.art_decode_us,
+            art_slow_decodes: self.art_slow_decodes - start.art_slow_decodes,
+            art_painted: self.art_painted - start.art_painted,
+            art_dropped: self.art_dropped - start.art_dropped,
+            art_failed: self.art_failed - start.art_failed,
+            art_fetch_us: self.art_fetch_us - start.art_fetch_us,
+            reentries: self.reentries - start.reentries,
+        }
+    }
+
+    /// Artwork asked for and not yet ended.
+    fn art_pending(self) -> u64 {
+        self.art_requested
+            .saturating_sub(self.art_painted + self.art_dropped + self.art_failed)
+    }
+
+    /// Whether any grid or artwork work was done.
+    fn busy(self) -> bool {
+        self.setup + self.bind + self.unbind + self.art_decoded + self.art_painted > 0
+    }
+}
+
 thread_local! {
-    /// The grids' factory calls since the last frame reported.
-    static FACTORY: Cell<Factory> = const { Cell::new(Factory { setup: 0, bind: 0, unbind: 0 }) };
+    static COUNTS: Cell<Counts> = Cell::new(Counts::default());
 }
 
-/// Counts of a grid factory's calls: summed, never one event each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Factory {
-    pub setup: u32,
-    pub bind: u32,
-    pub unbind: u32,
-}
-
-/// Counts one factory call; `count` picks which.
-pub(crate) fn factory(count: impl FnOnce(&mut Factory)) {
-    FACTORY.with(|f| {
-        let mut now = f.get();
+/// Counts work; `count` says which. Cheap enough to run with performance
+/// spans off.
+pub(crate) fn count(count: impl FnOnce(&mut Counts)) {
+    COUNTS.with(|c| {
+        let mut now = c.get();
         count(&mut now);
-        f.set(now);
+        c.set(now);
     });
 }
 
-/// The factory calls since the last call, counting again from zero.
-fn factory_taken() -> Factory {
-    FACTORY.with(|f| {
-        f.replace(Factory {
-            setup: 0,
-            bind: 0,
-            unbind: 0,
-        })
-    })
+/// The running totals now, for a span to report what one step did.
+pub(crate) fn counts() -> Counts {
+    COUNTS.with(Cell::get)
 }
 
-/// How long the probe below waits for a frame before giving up.
+/// A decode longer than a 60 Hz frame.
+pub(crate) const SLOW_DECODE: Duration = Duration::from_micros(16_667);
+
+/// How long the probe below waits for a first frame before giving up.
 const FRAME_WAIT: Duration = Duration::from_secs(1);
 
+/// How long, from the interaction's start, it waits for the work behind
+/// that frame to settle.
+const SETTLE_WAIT: Duration = Duration::from_secs(3);
+
 thread_local! {
-    /// When the latest interaction began, for [`first_frame`].
-    static BEGAN: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// When the latest interaction began, its id and the counts then, for
+    /// [`first_frame`].
+    static BEGAN: Cell<Option<(Instant, u64, Counts)>> = const { Cell::new(None) };
+    /// The id [`interaction_id`] gave last on this thread.
+    static LAST_ID: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Marks now as the latest interaction's start.
+/// Marks now as the start of the interaction given an id last.
 pub(crate) fn begin() {
-    BEGAN.with(|b| b.set(Some(Instant::now())));
+    let id = LAST_ID.with(Cell::get);
+    BEGAN.with(|b| b.set(Some((Instant::now(), id, counts()))));
 }
 
-/// Reports, in the span current now, the first frame `widget` draws after
-/// now: its delay from the latest [`begin`] and the grid factory's calls
-/// meanwhile, or that it was no longer `current` by then; or that no
-/// frame came within [`FRAME_WAIT`] (a widget not mapped draws none). A
-/// frame drawn is a stand-in for one shown: the compositor's own delay
+/// Probes the first frame `widget` draws after now, in a `frame.wait` span
+/// under the span current now (so it, and the interaction above it, last
+/// until that frame):
+///
+/// - `frame.presented`: its delay from the latest [`begin`], the work
+///   counted since then (the new grid's binds while it was put in
+///   included), and how long the frame's update, layout and paint took; or `frame.superseded` when it was no longer
+///   `current` by then; or `frame.missed` when no frame came within
+///   [`FRAME_WAIT`] (a widget not mapped draws none).
+/// - `frame.settle`, a root of its own linked to the wait: from that frame
+///   to the last one that bound cards or painted artwork, once a frame
+///   does neither and no artwork is pending, or at [`SETTLE_WAIT`]. Its
+///   own root, as the interaction would otherwise last as long.
+///
+/// A frame drawn is a stand-in for one shown: the compositor's own delay
 /// is not in it. Does nothing while performance spans are off.
 pub(crate) fn first_frame(widget: &impl IsA<gtk::Widget>, current: impl Fn() -> bool + 'static) {
     if !on() {
         return;
     }
-    let span = Span::current();
-    let since = BEGAN.with(Cell::get).unwrap_or_else(Instant::now);
+    let (since, id, start) = BEGAN
+        .with(Cell::get)
+        .unwrap_or_else(|| (Instant::now(), 0, counts()));
     let Some(clock) = widget.frame_clock() else {
-        tracing::trace!(target: TARGET, parent: &span, "frame.unavailable");
+        tracing::trace!(target: TARGET, "frame.unavailable");
         return;
     };
-    // Taken now, so the count is this result's.
-    factory_taken();
-    // Whichever comes first, the frame or the wait's end, disconnects.
-    let handler: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::default();
-    let timeout: Rc<RefCell<Option<glib::SourceId>>> = Rc::default();
-    let id = {
-        let (handler, timeout, span) = (handler.clone(), timeout.clone(), span.clone());
-        clock.connect_after_paint(move |clock| {
-            if let Some(id) = handler.borrow_mut().take() {
-                clock.disconnect(id);
-            }
-            if let Some(source) = timeout.borrow_mut().take() {
-                source.remove();
-            }
-            let calls = factory_taken();
-            let since_us = micros(since.elapsed());
-            if current() {
-                tracing::trace!(
-                    target: TARGET,
-                    parent: &span,
-                    since_us,
-                    setup = calls.setup,
-                    bind = calls.bind,
-                    unbind = calls.unbind,
-                    "frame.presented"
-                );
-            } else {
-                tracing::trace!(target: TARGET, parent: &span, since_us, "frame.superseded");
-            }
-        })
+    let wait = tracing::trace_span!(target: TARGET, "frame.wait");
+    let probe = Rc::new(Probe {
+        since,
+        id,
+        start,
+        last: Cell::new(counts()),
+        phases: RefCell::new(Vec::new()),
+        phase_handlers: RefCell::new(Vec::new()),
+        wait: RefCell::new(Some(wait)),
+        settle: RefCell::new(None),
+        busy_us: Cell::new(0),
+        handler: RefCell::new(None),
+        timeout: RefCell::new(None),
+        current: Box::new(current),
+    });
+    let handler = {
+        let probe = probe.clone();
+        clock.connect_after_paint(move |clock| probe.painted(clock))
     };
-    handler.replace(Some(id));
+    probe.handler.replace(Some(handler));
+    probe.time_phases(&clock);
     // Neither can have run yet: this thread has not returned to the main
     // loop, so the ids are in place before either looks.
-    let source = {
-        let timeout = timeout.clone();
-        glib::timeout_add_local_once(FRAME_WAIT, move || {
-            timeout.borrow_mut().take();
-            if let Some(id) = handler.borrow_mut().take() {
-                clock.disconnect(id);
-                tracing::trace!(target: TARGET, parent: &span, "frame.missed");
-            }
-        })
+    let timeout = {
+        let (probe, clock) = (probe.clone(), clock.clone());
+        glib::timeout_add_local_once(FRAME_WAIT, move || probe.no_frame(&clock))
     };
-    timeout.replace(Some(source));
+    probe.timeout.replace(Some(timeout));
+}
+
+/// One [`first_frame`] probe's state.
+struct Probe {
+    since: Instant,
+    id: u64,
+    /// The counts when it began, and at the last frame.
+    start: Counts,
+    last: Cell<Counts>,
+    /// When the first frame's phases ended: before-paint, update, layout
+    /// and paint, each stamped by a handler run after GTK's own.
+    phases: RefCell<Vec<(Phase, Instant)>>,
+    phase_handlers: RefCell<Vec<glib::SignalHandlerId>>,
+    /// Held until the first frame; then the settle span, until it ends.
+    wait: RefCell<Option<Span>>,
+    settle: RefCell<Option<Span>>,
+    /// The last frame with work in it, from the interaction's start.
+    busy_us: Cell<u64>,
+    handler: RefCell<Option<glib::SignalHandlerId>>,
+    timeout: RefCell<Option<glib::SourceId>>,
+    current: Box<dyn Fn() -> bool>,
+}
+
+/// A frame clock phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Begun,
+    Updated,
+    LaidOut,
+    Painted,
+}
+
+/// How long each phase of a frame took, in microseconds: update, layout
+/// and paint, from the stamps [`Probe::time_phases`] took.
+fn phase_times(stamps: &[(Phase, Instant)]) -> (u64, u64, u64) {
+    let at = |phase| {
+        stamps
+            .iter()
+            .rev()
+            .find(|(p, _)| *p == phase)
+            .map(|(_, t)| *t)
+    };
+    let between = |from, to| match (at(from), at(to)) {
+        (Some(a), Some(b)) => micros(b.saturating_duration_since(a)),
+        _ => 0,
+    };
+    (
+        between(Phase::Begun, Phase::Updated),
+        between(Phase::Updated, Phase::LaidOut),
+        between(Phase::LaidOut, Phase::Painted),
+    )
+}
+
+impl Probe {
+    /// Stamps the end of each phase of the frames until the first is
+    /// reported.
+    fn time_phases(self: &Rc<Self>, clock: &gtk::gdk::FrameClock) {
+        let stamp = |phase: Phase| {
+            let probe = Rc::downgrade(self);
+            move |_: &gtk::gdk::FrameClock| {
+                if let Some(probe) = probe.upgrade() {
+                    let mut phases = probe.phases.borrow_mut();
+                    if phase == Phase::Begun {
+                        phases.clear();
+                    }
+                    phases.push((phase, Instant::now()));
+                }
+            }
+        };
+        let handlers = vec![
+            clock.connect_before_paint(stamp(Phase::Begun)),
+            clock.connect_update(stamp(Phase::Updated)),
+            clock.connect_layout(stamp(Phase::LaidOut)),
+            clock.connect_paint(stamp(Phase::Painted)),
+        ];
+        self.phase_handlers.replace(handlers);
+    }
+
+    fn untime_phases(&self, clock: &gtk::gdk::FrameClock) {
+        for id in self.phase_handlers.borrow_mut().drain(..) {
+            clock.disconnect(id);
+        }
+    }
+
+    fn painted(self: &Rc<Self>, clock: &gtk::gdk::FrameClock) {
+        let now = counts();
+        let frame = now.since(self.last.replace(now));
+        let since_us = micros(self.since.elapsed());
+        if frame.busy() {
+            self.busy_us.set(since_us);
+        }
+        if let Some(wait) = self.wait.borrow_mut().take() {
+            self.first(&wait, clock, now.since(self.start), since_us);
+            return;
+        }
+        let total = now.since(self.start);
+        if !frame.busy() && total.art_pending() == 0 {
+            self.settled(clock, false);
+        }
+    }
+
+    /// The first frame: reported in the wait span, which ends here, and
+    /// the settle span begun, linked to it.
+    fn first(
+        self: &Rc<Self>,
+        wait: &Span,
+        clock: &gtk::gdk::FrameClock,
+        work: Counts,
+        since_us: u64,
+    ) {
+        if let Some(source) = self.timeout.borrow_mut().take() {
+            source.remove();
+        }
+        self.untime_phases(clock);
+        let (update_us, layout_us, paint_us) = phase_times(&self.phases.borrow());
+        if !(self.current)() {
+            tracing::trace!(target: TARGET, parent: wait, since_us, "frame.superseded");
+            self.stop(clock);
+            return;
+        }
+        tracing::trace!(
+            target: TARGET,
+            parent: wait,
+            since_us,
+            setup = work.setup,
+            bind = work.bind,
+            unbind = work.unbind,
+            bind_us = work.bind_us,
+            cards = work.cards,
+            art_requested = work.art_requested,
+            art_decoded = work.art_decoded,
+            art_decode_us = work.art_decode_us,
+            update_us,
+            layout_us,
+            paint_us,
+            "frame.presented"
+        );
+        let settle = tracing::trace_span!(
+            target: TARGET,
+            parent: None,
+            "frame.settle",
+            interaction_id = self.id,
+            presented_us = since_us,
+            settled_us = Empty,
+            timed_out = Empty,
+            setup = Empty,
+            bind = Empty,
+            unbind = Empty,
+            bind_us = Empty,
+            cards = Empty,
+            placeholders = Empty,
+            art_requested = Empty,
+            art_cached = Empty,
+            art_decoded = Empty,
+            art_decode_us = Empty,
+            art_slow_decodes = Empty,
+            art_painted = Empty,
+            art_dropped = Empty,
+            art_failed = Empty,
+            art_fetch_us = Empty,
+        );
+        settle.follows_from(wait);
+        self.settle.replace(Some(settle));
+        let rest = SETTLE_WAIT.saturating_sub(self.since.elapsed());
+        let (probe, clock) = (self.clone(), clock.clone());
+        let source = glib::timeout_add_local_once(rest, move || {
+            probe.timeout.borrow_mut().take();
+            probe.settled(&clock, true);
+        });
+        self.timeout.replace(Some(source));
+    }
+
+    /// The work behind the frame is done, or was waited for long enough.
+    fn settled(&self, clock: &gtk::gdk::FrameClock, timed_out: bool) {
+        if let Some(settle) = self.settle.borrow_mut().take() {
+            let work = counts().since(self.start);
+            settle.record("settled_us", self.busy_us.get());
+            settle.record("timed_out", timed_out);
+            for (name, value) in [
+                ("setup", work.setup),
+                ("bind", work.bind),
+                ("unbind", work.unbind),
+                ("bind_us", work.bind_us),
+                ("cards", work.cards),
+                ("placeholders", work.placeholders),
+                ("art_requested", work.art_requested),
+                ("art_cached", work.art_cached),
+                ("art_decoded", work.art_decoded),
+                ("art_decode_us", work.art_decode_us),
+                ("art_slow_decodes", work.art_slow_decodes),
+                ("art_painted", work.art_painted),
+                ("art_dropped", work.art_dropped),
+                ("art_failed", work.art_failed),
+                ("art_fetch_us", work.art_fetch_us),
+            ] {
+                settle.record(name, value);
+            }
+        }
+        if let Some(source) = self.timeout.borrow_mut().take() {
+            source.remove();
+        }
+        self.stop(clock);
+    }
+
+    /// No frame within [`FRAME_WAIT`].
+    fn no_frame(&self, clock: &gtk::gdk::FrameClock) {
+        self.timeout.borrow_mut().take();
+        self.untime_phases(clock);
+        if let Some(wait) = self.wait.borrow_mut().take() {
+            tracing::trace!(target: TARGET, parent: &wait, "frame.missed");
+        }
+        self.stop(clock);
+    }
+
+    fn stop(&self, clock: &gtk::gdk::FrameClock) {
+        if let Some(id) = self.handler.borrow_mut().take() {
+            clock.disconnect(id);
+        }
+    }
+}
+
+/// Controlled experiments, from `SPOOLFRAME_LINUX_EXPERIMENT` (a comma
+/// list, read once): each turns one suspected cost off, so a run with it
+/// can be compared with one without. Never on unless asked for; the list
+/// is on every `library.interaction` as `experiment`.
+///
+/// - `no_art`: library grid cards draw no artwork.
+/// - `no_bind_paging`: a grid binding a placeholder fetches no page.
+/// - `max_columns=N`: the grid's most columns (GTK keeps 30 rows of them
+///   built), instead of 16.
+/// - `cap_model=N`: a library grid lists at most N items.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Experiments {
+    pub no_art: bool,
+    pub no_bind_paging: bool,
+    pub max_columns: Option<u32>,
+    pub cap_model: Option<u32>,
+    /// As it was given, for the spans: `none` without any.
+    pub label: String,
+}
+
+impl Experiments {
+    /// `list`'s experiments; an unknown one is logged and left out.
+    pub(crate) fn parse(list: &str) -> Self {
+        let mut on = Experiments::default();
+        let mut known = Vec::new();
+        for part in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let (key, value) = part.split_once('=').unwrap_or((part, ""));
+            let number = value.parse::<u32>().ok().filter(|n| *n > 0);
+            let taken = match (key, number) {
+                ("no_art", _) => {
+                    on.no_art = true;
+                    true
+                }
+                ("no_bind_paging", _) => {
+                    on.no_bind_paging = true;
+                    true
+                }
+                ("max_columns", Some(n)) => {
+                    on.max_columns = Some(n);
+                    true
+                }
+                ("cap_model", Some(n)) => {
+                    on.cap_model = Some(n);
+                    true
+                }
+                _ => false,
+            };
+            if taken {
+                known.push(part);
+            } else {
+                tracing::warn!(experiment = part, "unknown experiment left out");
+            }
+        }
+        on.label = if known.is_empty() {
+            "none".to_owned()
+        } else {
+            known.join(",")
+        };
+        on
+    }
+}
+
+/// The experiments this run, from the environment.
+pub(crate) fn experiments() -> &'static Experiments {
+    static ON: std::sync::OnceLock<Experiments> = std::sync::OnceLock::new();
+    ON.get_or_init(|| {
+        Experiments::parse(&std::env::var("SPOOLFRAME_LINUX_EXPERIMENT").unwrap_or_default())
+    })
 }
 
 /// A beat of the main loop, to see how late it runs: a little more often
@@ -329,6 +679,60 @@ mod tests {
             (l.beats, l.max_us, l.over_frame, l.over_50ms, l.over_100ms),
             (4, 120_000, 3, 2, 1)
         );
+    }
+
+    fn counted(art_requested: u64, art_painted: u64, bind: u64) -> Counts {
+        Counts {
+            art_requested,
+            art_painted,
+            bind,
+            ..Counts::default()
+        }
+    }
+
+    /// Two probes at once each see what happened since they began, the
+    /// one taking its count leaving the other's whole.
+    #[test]
+    fn a_probe_counts_from_its_own_start() {
+        let (first, second, now) = (counted(0, 0, 0), counted(2, 0, 5), counted(3, 1, 9));
+        assert_eq!((now.since(first).bind, now.since(second).bind), (9, 4));
+    }
+
+    #[test]
+    fn experiments_are_read_from_a_list_and_named_as_given() {
+        let on = Experiments::parse("no_art, max_columns=6,bogus,cap_model=0");
+        assert_eq!(
+            (on.no_art, on.max_columns, on.cap_model, on.label.as_str()),
+            (true, Some(6), None, "no_art,max_columns=6")
+        );
+    }
+
+    #[test]
+    fn no_experiment_is_named_none() {
+        assert_eq!(Experiments::parse("").label, "none");
+    }
+
+    #[test]
+    fn a_frame_s_phases_are_timed_between_their_ends() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let stamps = [
+            (Phase::Begun, t),
+            (Phase::Updated, t + ms(1)),
+            (Phase::LaidOut, t + ms(4)),
+            (Phase::Painted, t + ms(6)),
+        ];
+        assert_eq!(phase_times(&stamps), (1_000, 3_000, 2_000));
+    }
+
+    #[test]
+    fn artwork_asked_for_and_not_painted_is_pending() {
+        assert_eq!(counted(5, 2, 0).art_pending(), 3);
+    }
+
+    #[test]
+    fn a_frame_with_nothing_bound_or_painted_is_quiet() {
+        assert!(!counted(4, 0, 0).busy());
     }
 
     /// With performance spans off the main loop is not woken for them.

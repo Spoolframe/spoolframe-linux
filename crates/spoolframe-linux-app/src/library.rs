@@ -68,9 +68,12 @@ struct Pages {
 impl Pages {
     /// Fetches the page holding `position`, unless it was asked for.
     fn want(self: &Rc<Self>, position: u32) {
+        if perf::experiments().no_bind_paging {
+            return;
+        }
         let page = position / PAGE;
         if self.asked.borrow_mut().insert(page) {
-            self.fetch(page);
+            self.fetch(page, Asker::Bind(position));
         }
     }
 
@@ -87,9 +90,17 @@ impl Pages {
         level = "trace",
         name = "library.page",
         skip_all,
-        fields(page, sorted = self.request.is_some(), returned = Empty, total = Empty, outcome = Empty)
+        fields(
+            page,
+            sorted = self.request.is_some(),
+            by = by.as_str(),
+            position = by.position(),
+            returned = Empty,
+            total = Empty,
+            outcome = Empty,
+        )
     )]
-    fn fetch(self: &Rc<Self>, page: u32) {
+    fn fetch(self: &Rc<Self>, page: u32, by: Asker) {
         let session = self.session.clone();
         let id = self.library.id.clone();
         let request = self.request.clone();
@@ -148,18 +159,28 @@ impl Pages {
         level = "trace",
         name = "pages.resize",
         skip_all,
-        fields(total, before = self.store.n_items())
+        fields(total, before = self.store.n_items(), alloc_us = Empty, splice_us = Empty)
     )]
     fn resize(&self, total: u32) {
+        let total = perf::experiments()
+            .cap_model
+            .map_or(total, |cap| total.min(cap));
         let now = self.store.n_items();
+        let span = tracing::Span::current();
         if total > now {
+            let started = std::time::Instant::now();
             let more: Vec<glib::BoxedAnyObject> = (now..total)
                 .map(|_| glib::BoxedAnyObject::new(None as Cell))
                 .collect();
+            span.record("alloc_us", perf::micros(started.elapsed()));
+            let started = std::time::Instant::now();
             self.store.splice(now, 0, &more);
+            span.record("splice_us", perf::micros(started.elapsed()));
         } else if total < now {
+            let started = std::time::Instant::now();
             self.store
                 .splice(total, now - total, &[] as &[glib::BoxedAnyObject]);
+            span.record("splice_us", perf::micros(started.elapsed()));
         }
     }
 
@@ -167,7 +188,7 @@ impl Pages {
     fn refresh(self: &Rc<Self>) {
         let pages: Vec<u32> = self.asked.borrow().iter().copied().collect();
         for page in pages {
-            self.fetch(page);
+            self.fetch(page, Asker::Refresh);
         }
     }
 
@@ -178,16 +199,51 @@ impl Pages {
         level = "trace",
         name = "pages.fill",
         skip_all,
-        fields(offset, items = items.len())
+        fields(offset, items = items.len(), convert_us = Empty, splice_us = Empty)
     )]
     fn fill(&self, offset: u32, items: Vec<Item>) {
+        let span = tracing::Span::current();
+        let started = std::time::Instant::now();
         let room = self.store.n_items().saturating_sub(offset) as usize;
         let cells: Vec<glib::BoxedAnyObject> = items
             .into_iter()
             .take(room)
             .map(|item| glib::BoxedAnyObject::new(Some(item) as Cell))
             .collect();
+        span.record("convert_us", perf::micros(started.elapsed()));
+        // Bound cards are made again here: the model says these items
+        // changed.
+        let started = std::time::Instant::now();
         self.store.splice(offset, cells.len() as u32, &cells);
+        span.record("splice_us", perf::micros(started.elapsed()));
+    }
+}
+
+/// What asked for a page, for its span.
+#[derive(Debug, Clone, Copy)]
+enum Asker {
+    /// The grid bound a placeholder at this position.
+    Bind(u32),
+    /// The library opened again: its pages fetched before, again.
+    Refresh,
+    /// The SDK saw the page change.
+    Changed,
+}
+
+impl Asker {
+    fn as_str(self) -> &'static str {
+        match self {
+            Asker::Bind(_) => "bind",
+            Asker::Refresh => "refresh",
+            Asker::Changed => "changed",
+        }
+    }
+
+    fn position(self) -> Option<u32> {
+        match self {
+            Asker::Bind(position) => Some(position),
+            Asker::Refresh | Asker::Changed => None,
+        }
     }
 }
 
@@ -395,7 +451,7 @@ impl Cache {
         let refetch = pages.asked.borrow().contains(&page);
         tracing::Span::current().record("refetched", refetch);
         if refetch {
-            pages.fetch(page);
+            pages.fetch(page, Asker::Changed);
         }
     }
 
@@ -786,6 +842,7 @@ impl View {
             interaction_id = perf::interaction_id(),
             cause = cause.as_str(),
             origin = perf::origin(),
+            experiment = perf::experiments().label.as_str(),
             shown_scope = ?self.choice.borrow().scope(),
             scope = Empty,
             sort = Empty,
@@ -795,6 +852,9 @@ impl View {
         )
     )]
     fn change(self: &Rc<Self>, cause: Cause, edit: impl FnOnce(&mut Choice)) {
+        if perf::origin() == "programmatic" {
+            perf::count(|c| c.reentries += 1);
+        }
         let mut choice = self.choice.borrow().clone();
         edit(&mut choice);
         let span = tracing::Span::current();
@@ -1049,16 +1109,36 @@ impl View {
     }
 
     /// Puts `widget` in the scroller, and has the first frame drawn with it
-    /// reported (in the span current now: the interaction's).
-    #[tracing::instrument(
-        target = "spoolframe_perf",
-        level = "trace",
-        name = "library.put",
-        skip_all
-    )]
+    /// reported (in a `frame.wait` under the caller's span: the probe
+    /// outlives `library.put`, which times the swap alone, the old child's
+    /// teardown with it).
     fn put(&self, widget: gtk::Widget) {
         let scroller = &self.shared.base.slots.scroller;
-        scroller.set_child(Some(&widget));
+        // Apart: the old child's teardown, then the new one's attaching,
+        // where a new grid builds and binds its cards as it is mapped.
+        let span = tracing::trace_span!(
+            target: "spoolframe_perf",
+            "library.put",
+            teardown_us = Empty,
+            attach_us = Empty,
+            attach_binds = Empty,
+            attach_bind_us = Empty,
+            attach_cards = Empty,
+            attach_art = Empty,
+        );
+        span.in_scope(|| {
+            let started = std::time::Instant::now();
+            scroller.set_child(gtk::Widget::NONE);
+            span.record("teardown_us", perf::micros(started.elapsed()));
+            let (started, before) = (std::time::Instant::now(), perf::counts());
+            scroller.set_child(Some(&widget));
+            let did = perf::counts().since(before);
+            span.record("attach_us", perf::micros(started.elapsed()));
+            span.record("attach_binds", did.bind);
+            span.record("attach_bind_us", did.bind_us);
+            span.record("attach_cards", did.cards);
+            span.record("attach_art", did.art_requested);
+        });
         let generation = self.generation.get();
         let shown = widget.downgrade();
         let scroller_weak = scroller.downgrade();
@@ -1111,10 +1191,13 @@ impl View {
         target = "spoolframe_perf",
         level = "trace",
         name = "library.sync",
-        skip_all
+        skip_all,
+        fields(chips = Empty, reentries = Empty)
     )]
     fn sync(self: &Rc<Self>) {
+        let before = perf::counts();
         perf::syncing(|| self.set_controls());
+        tracing::Span::current().record("reentries", perf::counts().since(before).reentries);
     }
 
     fn set_controls(self: &Rc<Self>) {
@@ -1179,6 +1262,7 @@ impl View {
             .as_ref()
             .map_or(&[][..], |v| v.sources.as_slice());
         let chips = browse::chips(filter, sources);
+        let chips_made = chips.len();
         // A scope alone has no chip: the header bar shows it.
         let shown = !chips.is_empty() && self.shared.values.is_some();
         for chip in chips {
@@ -1188,6 +1272,7 @@ impl View {
             .chips
             .append(&clear_all(&view, &["flat", "filter-clear"]));
         widgets.chips.set_visible(shown);
+        tracing::Span::current().record("chips", chips_made);
 
         let scope = choice.scope();
         for (s, toggle) in &widgets.scopes {
@@ -1271,6 +1356,13 @@ impl Widgets {
     /// The Sort menu and the Filters pane for what the library offers,
     /// each button hidden when it offers nothing; with no values, neither
     /// shows.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "library.widgets",
+        skip_all,
+        fields(sections = Empty, checks = Empty)
+    )]
     fn new(view: &Weak<View>, shared: &Shared) -> Self {
         let default = ItemFilterValues::default();
         let values = shared.values.as_ref().unwrap_or(&default);
@@ -1305,6 +1397,8 @@ impl Widgets {
         for section in &sections {
             column.append(&parts.section(view, section));
         }
+        tracing::Span::current().record("sections", sections.len());
+        tracing::Span::current().record("checks", parts.checks.len());
         let pane = gtk::ScrolledWindow::builder()
             .child(&column)
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -1841,11 +1935,18 @@ fn heading(text: &str) -> gtk::Label {
 
 /// A grid over `pages`; their items fill in as they arrive, a paired
 /// server's badged with `servers`.
+#[tracing::instrument(
+    target = "spoolframe_perf",
+    level = "trace",
+    name = "library.grid",
+    skip_all,
+    fields(items = pages.store.n_items(), servers)
+)]
 fn grid(pages: &Rc<Pages>, cards: Rc<Cards>, servers: bool) -> gtk::GridView {
     let store = pages.store.clone();
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(|_, item| {
-        perf::factory(|f| f.setup += 1);
+        perf::count(|c| c.setup += 1);
         let item = item.downcast_ref::<gtk::ListItem>().expect("a list item");
         item.set_child(Some(&adw::Bin::new()));
         // The card inside is a button; the list item itself is not.
@@ -1854,7 +1955,7 @@ fn grid(pages: &Rc<Pages>, cards: Rc<Cards>, servers: bool) -> gtk::GridView {
     {
         let pages = pages.clone();
         factory.connect_bind(move |_, item| {
-            perf::factory(|f| f.bind += 1);
+            let started = std::time::Instant::now();
             let item = item.downcast_ref::<gtk::ListItem>().expect("a list item");
             let Some(bin) = item.child().and_downcast::<adw::Bin>() else {
                 return;
@@ -1870,10 +1971,14 @@ fn grid(pages: &Rc<Pages>, cards: Rc<Cards>, servers: bool) -> gtk::GridView {
                 }
             };
             bin.set_child(Some(&card));
+            perf::count(|c| {
+                c.bind += 1;
+                c.bind_us += perf::micros(started.elapsed());
+            });
         });
     }
     factory.connect_unbind(|_, item| {
-        perf::factory(|f| f.unbind += 1);
+        perf::count(|c| c.unbind += 1);
         let item = item.downcast_ref::<gtk::ListItem>().expect("a list item");
         if let Some(bin) = item.child().and_downcast::<adw::Bin>() {
             bin.set_child(gtk::Widget::NONE);
@@ -1883,7 +1988,7 @@ fn grid(pages: &Rc<Pages>, cards: Rc<Cards>, servers: bool) -> gtk::GridView {
     gtk::GridView::builder()
         .model(&gtk::NoSelection::new(Some(store)))
         .factory(&factory)
-        .max_columns(16)
+        .max_columns(perf::experiments().max_columns.unwrap_or(16))
         .min_columns(1)
         .css_classes(["library-grid"])
         .build()
@@ -2033,6 +2138,12 @@ mod tests {
 
     /// The library of `kind` opened again from `cache`.
     fn open_in(cache: &Rc<Cache>, kind: LibraryKind) -> (Rc<View>, gtk::ScrolledWindow) {
+        let scroller = gtk::ScrolledWindow::new();
+        (open_with(cache, kind, &scroller), scroller)
+    }
+
+    /// [`open_in`], into a scroller the test made: one in a window draws.
+    fn open_with(cache: &Rc<Cache>, kind: LibraryKind, scroller: &gtk::ScrolledWindow) -> Rc<View> {
         let library = library_of(cache, kind);
         let cards = Rc::new(Cards {
             open: Rc::new(|_| {}),
@@ -2046,7 +2157,6 @@ mod tests {
             servers: Default::default(),
             shows: Default::default(),
         });
-        let scroller = gtk::ScrolledWindow::new();
         let slots = Slots {
             scroller: scroller.clone(),
             controls: adw::Bin::new(),
@@ -2066,8 +2176,7 @@ mod tests {
             std::time::Duration::from_secs(5),
             || done.get()
         ));
-        let view = cache.shown.borrow().clone().unwrap();
-        (view, scroller)
+        cache.shown.borrow().clone().unwrap()
     }
 
     /// The direction row now worded `label`.
@@ -2561,6 +2670,65 @@ mod tests {
         assert!(
             !pages.is_empty() && pages.iter().all(|p| p.parent.is_none()),
             "{pages:#?}"
+        );
+    }
+
+    /// A page fetched again behind a reopened library says so, and names
+    /// no grid position: no scroll asked for it.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_page_fetched_again_says_a_refresh_asked_for_it() {
+        let ((), trace) = perf::capture::capture(|| {
+            let cache = cache(SavedChoices::default());
+            open_in(&cache, LibraryKind::Movies);
+            open_in(&cache, LibraryKind::Movies);
+        });
+        let pages = trace.spans("library.page");
+        assert!(
+            pages
+                .iter()
+                .any(|p| p.field("by") == Some("refresh") && p.field("position").is_none()),
+            "{pages:#?}"
+        );
+    }
+
+    /// The wait for the first frame is under the work that showed the
+    /// result, so it holds the interaction open, and not under
+    /// `library.put`, which times the swap alone.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn the_first_frame_is_waited_for_under_the_interaction() {
+        let ((), trace) = perf::capture::capture(|| {
+            let cache = meta_cache();
+            let scroller = gtk::ScrolledWindow::new();
+            let window = gtk::Window::builder().child(&scroller).build();
+            window.present();
+            let home = open_with(&cache, LibraryKind::Movies, &scroller);
+            scope_toggle(&home, MetaScope::All).set_active(true);
+            let all = remade(&cache, &home);
+            assert!(crate::ui_test::spin_until(
+                std::time::Duration::from_secs(5),
+                || count_text(&all) == "8 films from all your servers"
+            ));
+            // The frame the result is drawn in.
+            crate::ui_test::spin_until(std::time::Duration::from_millis(500), || false);
+            window.destroy();
+        });
+        // The opening itself, outside the app, has no interaction: the
+        // scope change's wait is the one looked at.
+        let waits: Vec<Vec<String>> = trace
+            .spans("frame.wait")
+            .iter()
+            .map(|w| trace.ancestry(w))
+            .filter(|up| up.iter().any(|s| s == "library.rescope"))
+            .collect();
+        assert!(
+            !waits.is_empty()
+                && waits.iter().all(|up| {
+                    up.last().map(String::as_str) == Some("library.interaction")
+                        && !up.iter().any(|s| s == "library.put")
+                }),
+            "{waits:#?}"
         );
     }
 

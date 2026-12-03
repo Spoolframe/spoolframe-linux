@@ -51,6 +51,7 @@ mod playlist_edit;
 mod playlists;
 mod preferences;
 mod profile_page;
+mod profiling;
 mod qr;
 mod quality;
 mod queue;
@@ -165,6 +166,9 @@ fn main() -> Result<()> {
             1
         });
     }
+    // Profiling (a developer's, by SPOOLFRAME_LINUX_PYROSCOPE): after
+    // confining, which wants the one thread, and before GTK's own start.
+    let profiler = profiling::start();
 
     // clap has parsed the arguments; GTK gets only an invite link, which
     // it hands to the running app if there is one (P6-01), and none of
@@ -238,6 +242,9 @@ fn main() -> Result<()> {
         runtime.block_on(cache.close());
     }
     drop(runtime);
+    if let Some(profiler) = profiler {
+        profiler.stop();
+    }
     Ok(())
 }
 

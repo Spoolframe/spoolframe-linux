@@ -457,15 +457,6 @@ fn timed<F: Future>(call: F) -> impl Future<Output = F::Output> {
     }
 }
 
-/// Records a page's size in the span current now: the SDK operation's.
-fn record_page(page: &Result<LibraryPage, BackendError>) {
-    if let Ok(page) = page {
-        let span = tracing::Span::current();
-        span.record("returned", page.items.len());
-        span.record("total", page.total);
-    }
-}
-
 /// A call's outcome, for a span: its error's kind, never its text.
 fn outcome<T>(result: &Result<T, BackendError>) -> &'static str {
     match result {
@@ -474,14 +465,6 @@ fn outcome<T>(result: &Result<T, BackendError>) -> &'static str {
         Err(BackendError::InvalidInput(_)) => "invalid_input",
         Err(_) => "error",
     }
-}
-
-/// A span for SDK operation `name` (`sdk.items` and the like), under the
-/// app's `spoolframe_perf` target.
-macro_rules! sdk_span {
-    ($name:literal $(, $($field:tt)*)?) => {
-        tracing::trace_span!(target: "spoolframe_perf", $name $(, $($field)*)?)
-    };
 }
 
 /// [`on_runtime`] for a call that stops when its future is dropped: a
@@ -1312,21 +1295,32 @@ pub struct SdkSession {
 impl SdkSession {
     /// Runs a call on the session; if the session turns out to be gone,
     /// forgets it, so "Who's watching" no longer offers it.
-    #[tracing::instrument(
-        target = "spoolframe_perf",
-        level = "trace",
-        name = "sdk.call",
-        skip_all,
-        fields(outcome = tracing::field::Empty)
-    )]
-    async fn call<T, F, Fut>(&self, call: F) -> Result<T, BackendError>
+    ///
+    /// Its span, `sdk.call` with the operation's name in `op`, is made only
+    /// inside another: a call that is part of an interaction is named in
+    /// its trace, while the many no span covers (a grid's artwork) do not
+    /// each start a trace of their own. Hand-made for that condition, which
+    /// `#[instrument]` cannot express.
+    async fn call<T, F, Fut>(&self, op: &'static str, call: F) -> Result<T, BackendError>
     where
         T: Send + 'static,
         F: FnOnce(sdk::Session) -> Fut,
         Fut: Future<Output = Result<T, sdk::SdkError>> + Send + 'static,
     {
-        let result = on_runtime(&self.handle, call(self.session.clone())).await;
-        tracing::Span::current().record("outcome", outcome(&result));
+        let span = if tracing::Span::current().is_none() {
+            tracing::Span::none()
+        } else {
+            tracing::trace_span!(
+                target: "spoolframe_perf",
+                "sdk.call",
+                op,
+                outcome = tracing::field::Empty,
+            )
+        };
+        let result = on_runtime(&self.handle, call(self.session.clone()))
+            .instrument(span.clone())
+            .await;
+        span.record("outcome", outcome(&result));
         if matches!(result, Err(BackendError::SignInRequired)) {
             self.sessions
                 .lock()
@@ -1340,18 +1334,17 @@ impl SdkSession {
 impl Session for SdkSession {
     fn activate(&self) -> BoxFuture<'_, Result<(), BackendError>> {
         let client = self.client.clone();
-        Box::pin(self.call(move |s| async move { client.activate_profile(&s).await.map(|_| ()) }))
+        Box::pin(self.call("activate", move |s| async move {
+            client.activate_profile(&s).await.map(|_| ())
+        }))
     }
 
     fn home(&self) -> BoxFuture<'_, Result<HomeScreen, BackendError>> {
-        Box::pin(self.call(|s| async move { s.home().await }))
+        Box::pin(self.call("home", |s| async move { s.home().await }))
     }
 
     fn libraries(&self) -> BoxFuture<'_, Result<Vec<Library>, BackendError>> {
-        Box::pin(
-            self.call(|s| async move { s.libraries().await })
-                .instrument(sdk_span!("sdk.libraries")),
-        )
+        Box::pin(self.call("libraries", |s| async move { s.libraries().await }))
     }
 
     fn items<'a>(
@@ -1361,26 +1354,10 @@ impl Session for SdkSession {
         limit: u32,
     ) -> BoxFuture<'a, Result<LibraryPage, BackendError>> {
         let library = library.clone();
-        let span = sdk_span!(
-            "sdk.items",
-            offset,
-            limit,
-            returned = tracing::field::Empty,
-            total = tracing::field::Empty
-        );
-        Box::pin(
-            async move {
-                let page = self
-                    .call(move |s| async move {
-                        let page = s.items(&library, offset, limit).await?;
-                        Ok(library_page(page))
-                    })
-                    .await;
-                record_page(&page);
-                page
-            }
-            .instrument(span),
-        )
+        Box::pin(self.call("items", move |s| async move {
+            let page = s.items(&library, offset, limit).await?;
+            Ok(library_page(page))
+        }))
     }
 
     fn items_sorted<'a>(
@@ -1392,30 +1369,12 @@ impl Session for SdkSession {
         filter: Option<&'a ItemFilter>,
     ) -> BoxFuture<'a, Result<LibraryPage, BackendError>> {
         let (library, filter) = (library.clone(), filter.cloned());
-        let span = sdk_span!(
-            "sdk.items_sorted",
-            offset,
-            limit,
-            sort = ?sort.map(|s| s.key),
-            filtered = filter.is_some(),
-            returned = tracing::field::Empty,
-            total = tracing::field::Empty,
-        );
-        Box::pin(
-            async move {
-                let page = self
-                    .call(move |s| async move {
-                        let page = s
-                            .items_sorted(&library, offset, limit, sort, filter)
-                            .await?;
-                        Ok(library_page(page))
-                    })
-                    .await;
-                record_page(&page);
-                page
-            }
-            .instrument(span),
-        )
+        Box::pin(self.call("items_sorted", move |s| async move {
+            let page = s
+                .items_sorted(&library, offset, limit, sort, filter)
+                .await?;
+            Ok(library_page(page))
+        }))
     }
 
     fn item_filter_values<'a>(
@@ -1424,10 +1383,9 @@ impl Session for SdkSession {
         scope: Option<MetaScope>,
     ) -> BoxFuture<'a, Result<ItemFilterValues, BackendError>> {
         let library = library.clone();
-        Box::pin(
-            self.call(move |s| async move { s.item_filter_values_in(&library, scope).await })
-                .instrument(sdk_span!("sdk.item_filter_values", scope = ?scope)),
-        )
+        Box::pin(self.call("item_filter_values", move |s| async move {
+            s.item_filter_values_in(&library, scope).await
+        }))
     }
 
     fn item<'a>(
@@ -1435,7 +1393,7 @@ impl Session for SdkSession {
         id: &'a MediaId,
     ) -> BoxFuture<'a, Result<(Item, Vec<Item>), BackendError>> {
         let id = id.clone();
-        Box::pin(self.call(move |s| async move {
+        Box::pin(self.call("item", move |s| async move {
             let detail = s.item(&id).await?;
             Ok((detail.item, detail.children))
         }))
@@ -1446,7 +1404,7 @@ impl Session for SdkSession {
         id: &'a MediaId,
     ) -> BoxFuture<'a, Result<ItemDetail, BackendError>> {
         let id = id.clone();
-        Box::pin(self.call(move |s| async move {
+        Box::pin(self.call("item_detail", move |s| async move {
             let detail = s.item(&id).await?;
             Ok(ItemDetail {
                 item: detail.item,
@@ -1465,7 +1423,7 @@ impl Session for SdkSession {
         request: &'a SearchRequest,
     ) -> BoxFuture<'a, Result<SearchResults, BackendError>> {
         let request = request.clone();
-        Box::pin(self.call(move |s| async move { s.search(request).await }))
+        Box::pin(self.call("search", move |s| async move { s.search(request).await }))
     }
 
     fn person_items<'a>(
@@ -1475,7 +1433,7 @@ impl Session for SdkSession {
         limit: u32,
     ) -> BoxFuture<'a, Result<(Vec<Item>, u32), BackendError>> {
         let person = person.clone();
-        Box::pin(self.call(move |s| async move {
+        Box::pin(self.call("person_items", move |s| async move {
             s.person_items(&person, offset, limit)
                 .await
                 .map(|page| (page.items, page.total))
@@ -1484,7 +1442,7 @@ impl Session for SdkSession {
 
     fn tracks<'a>(&'a self, id: &'a MediaId) -> BoxFuture<'a, Result<MediaTracks, BackendError>> {
         let id = id.clone();
-        Box::pin(self.call(move |s| async move { s.tracks(&id).await }))
+        Box::pin(self.call("tracks", move |s| async move { s.tracks(&id).await }))
     }
 
     fn playback_plan<'a>(
@@ -1493,7 +1451,7 @@ impl Session for SdkSession {
         selection: Option<Selection>,
     ) -> BoxFuture<'a, Result<(PlaybackPlan, Option<ChosenTracks>), BackendError>> {
         let id = id.clone();
-        Box::pin(self.call(move |s| async move {
+        Box::pin(self.call("playback_plan", move |s| async move {
             let plan = s.playback_plan(&id, selection).await?;
             Ok((plan.plan, plan.chosen))
         }))
@@ -1505,7 +1463,10 @@ impl Session for SdkSession {
         size: ArtworkSize,
     ) -> BoxFuture<'a, Result<Vec<u8>, BackendError>> {
         let id = id.clone();
-        Box::pin(self.call(move |s| async move { s.artwork(&id, size).await }))
+        Box::pin(self.call(
+            "artwork",
+            move |s| async move { s.artwork(&id, size).await },
+        ))
     }
 
     fn backdrop<'a>(
@@ -1514,7 +1475,10 @@ impl Session for SdkSession {
         size: ArtworkSize,
     ) -> BoxFuture<'a, Result<crate::backend::Backdrop, BackendError>> {
         let id = id.clone();
-        Box::pin(self.call(move |s| async move { s.backdrop(&id, size).await }))
+        Box::pin(self.call(
+            "backdrop",
+            move |s| async move { s.backdrop(&id, size).await },
+        ))
     }
 
     fn smart_crop(&self) -> bool {
@@ -1530,7 +1494,7 @@ impl Session for SdkSession {
     ) -> BoxFuture<'a, Result<Option<Item>, BackendError>> {
         Box::pin(async move {
             let id = episode.id.clone();
-            self.call(move |s| async move {
+            self.call("next_episode", move |s| async move {
                 s.feature::<sdk::gate::October2026>()?
                     .next_episode(&id, sdk::NextMode::InOrder, true)
                     .await
@@ -1553,12 +1517,17 @@ impl Session for SdkSession {
 
     fn mark_watched<'a>(&'a self, id: &'a MediaId) -> BoxFuture<'a, Result<(), BackendError>> {
         let id = id.clone();
-        Box::pin(self.call(move |s| async move { s.mark_watched(&id).await }))
+        Box::pin(self.call(
+            "mark_watched",
+            move |s| async move { s.mark_watched(&id).await },
+        ))
     }
 
     fn mark_unwatched<'a>(&'a self, id: &'a MediaId) -> BoxFuture<'a, Result<(), BackendError>> {
         let id = id.clone();
-        Box::pin(self.call(move |s| async move { s.mark_unwatched(&id).await }))
+        Box::pin(self.call("mark_unwatched", move |s| async move {
+            s.mark_unwatched(&id).await
+        }))
     }
 
     fn hide_from_continue<'a>(
@@ -1566,7 +1535,9 @@ impl Session for SdkSession {
         id: &'a MediaId,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let id = id.clone();
-        Box::pin(self.call(move |s| async move { s.hide_from_continue(&id).await }))
+        Box::pin(self.call("hide_from_continue", move |s| async move {
+            s.hide_from_continue(&id).await
+        }))
     }
 
     fn unhide_from_continue<'a>(
@@ -1574,10 +1545,14 @@ impl Session for SdkSession {
         id: &'a MediaId,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let id = id.clone();
-        Box::pin(self.call(move |s| async move { s.unhide_from_continue(&id).await }))
+        Box::pin(self.call("unhide_from_continue", move |s| async move {
+            s.unhide_from_continue(&id).await
+        }))
     }
     fn track_preferences(&self) -> BoxFuture<'_, Result<TrackPreferencesInfo, BackendError>> {
-        Box::pin(self.call(|s| async move { s.track_preferences().await }))
+        Box::pin(self.call("track_preferences", |s| async move {
+            s.track_preferences().await
+        }))
     }
 
     fn set_track_preferences<'a>(
@@ -1585,7 +1560,9 @@ impl Session for SdkSession {
         preferences: &'a TrackPreferences,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let preferences = preferences.clone();
-        Box::pin(self.call(move |s| async move { s.set_track_preferences(&preferences).await }))
+        Box::pin(self.call("set_track_preferences", move |s| async move {
+            s.set_track_preferences(&preferences).await
+        }))
     }
 
     fn set_track_override<'a>(
@@ -1594,7 +1571,9 @@ impl Session for SdkSession {
         selection: Selection,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let id = id.clone();
-        Box::pin(self.call(move |s| async move { s.set_track_override(&id, selection).await }))
+        Box::pin(self.call("set_track_override", move |s| async move {
+            s.set_track_override(&id, selection).await
+        }))
     }
 
     fn clear_track_override<'a>(
@@ -1602,16 +1581,21 @@ impl Session for SdkSession {
         id: &'a MediaId,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let id = id.clone();
-        Box::pin(self.call(move |s| async move { s.clear_track_override(&id).await }))
+        Box::pin(self.call("clear_track_override", move |s| async move {
+            s.clear_track_override(&id).await
+        }))
     }
 
     fn unlock<'a>(&'a self, pin: &'a str) -> BoxFuture<'a, Result<(), BackendError>> {
         let pin = pin.to_owned();
-        Box::pin(self.call(move |s| async move { s.unlock(&pin).await }))
+        Box::pin(self.call("unlock", move |s| async move { s.unlock(&pin).await }))
     }
 
     fn pin(&self) -> BoxFuture<'_, Result<Option<PinState>, BackendError>> {
-        Box::pin(self.call(|s| async move { s.whoami().await.map(|user| user.pin) }))
+        Box::pin(self.call(
+            "pin",
+            |s| async move { s.whoami().await.map(|user| user.pin) },
+        ))
     }
 
     fn set_pin<'a>(
@@ -1620,15 +1604,21 @@ impl Session for SdkSession {
         proof: Option<PinProof>,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let pin = pin.to_owned();
-        Box::pin(self.call(move |s| async move { s.set_pin(&pin, proof).await }))
+        Box::pin(self.call(
+            "set_pin",
+            move |s| async move { s.set_pin(&pin, proof).await },
+        ))
     }
 
     fn clear_pin(&self, proof: PinProof) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(self.call(move |s| async move { s.clear_pin(proof).await }))
+        Box::pin(self.call(
+            "clear_pin",
+            move |s| async move { s.clear_pin(proof).await },
+        ))
     }
 
     fn plex_link(&self) -> BoxFuture<'_, Result<Option<PlexLink>, BackendError>> {
-        Box::pin(self.call(|s| async move { s.plex_link().await }))
+        Box::pin(self.call("plex_link", |s| async move { s.plex_link().await }))
     }
 
     fn confirm_password<'a>(
@@ -1636,18 +1626,24 @@ impl Session for SdkSession {
         password: &'a str,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let password = password.to_owned();
-        Box::pin(self.call(move |s| async move { s.confirm_password(&password).await }))
+        Box::pin(self.call("confirm_password", move |s| async move {
+            s.confirm_password(&password).await
+        }))
     }
 
     fn begin_confirm_passkey(&self) -> BoxFuture<'_, Result<PasskeyRequest, BackendError>> {
-        Box::pin(self.call(|s| async move { s.begin_confirm_passkey().await }))
+        Box::pin(self.call("begin_confirm_passkey", |s| async move {
+            s.begin_confirm_passkey().await
+        }))
     }
 
     fn finish_confirm_passkey(
         &self,
         signed: FinishPasskeySignIn,
     ) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(self.call(move |s| async move { s.finish_confirm_passkey(signed).await }))
+        Box::pin(self.call("finish_confirm_passkey", move |s| async move {
+            s.finish_confirm_passkey(signed).await
+        }))
     }
 
     fn is_admin(&self) -> bool {
@@ -1668,21 +1664,26 @@ impl Session for SdkSession {
         new: &'a str,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let (current, new) = (current.to_owned(), new.to_owned());
-        Box::pin(self.call(move |s| async move { s.change_password(&current, &new).await }))
+        Box::pin(self.call("change_password", move |s| async move {
+            s.change_password(&current, &new).await
+        }))
     }
 
     fn create_invite(&self, spec: InviteSpec) -> BoxFuture<'_, Result<MintedInvite, BackendError>> {
         let spec = sdk_invite_spec(spec);
         Box::pin(async move {
-            self.call(|s| async move { s.create_invite(spec).await })
-                .await
-                .map(minted_invite)
+            self.call(
+                "create_invite",
+                |s| async move { s.create_invite(spec).await },
+            )
+            .await
+            .map(minted_invite)
         })
     }
 
     fn invites(&self) -> BoxFuture<'_, Result<Vec<InviteSummary>, BackendError>> {
         Box::pin(async move {
-            self.call(|s| async move { s.invites().await })
+            self.call("invites", |s| async move { s.invites().await })
                 .await
                 .map(|invites| invites.into_iter().map(invite_summary).collect())
         })
@@ -1690,7 +1691,9 @@ impl Session for SdkSession {
 
     fn revoke_invite<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), BackendError>> {
         let id = id.to_owned();
-        Box::pin(self.call(move |s| async move { s.revoke_invite(&id).await }))
+        Box::pin(self.call("revoke_invite", move |s| async move {
+            s.revoke_invite(&id).await
+        }))
     }
 
     fn guest_identity(&self) -> Option<spoolframe_protocol::portable::PortableUserId> {
@@ -1699,7 +1702,7 @@ impl Session for SdkSession {
 
     fn tie_info(&self) -> BoxFuture<'_, Result<Vec<crate::backend::Tie>, BackendError>> {
         Box::pin(async move {
-            self.call(|s| async move { s.tie_info().await })
+            self.call("tie_info", |s| async move { s.tie_info().await })
                 .await
                 .map(|ties| ties.into_iter().map(tie).collect())
         })
@@ -1709,20 +1712,20 @@ impl Session for SdkSession {
         &self,
         identity: spoolframe_protocol::portable::PortableUserId,
     ) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(self.call(move |s| async move { s.tie(identity).await }))
+        Box::pin(self.call("tie", move |s| async move { s.tie(identity).await }))
     }
 
     fn untie(
         &self,
         identity: spoolframe_protocol::portable::PortableUserId,
     ) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(self.call(move |s| async move { s.untie(identity).await }))
+        Box::pin(self.call("untie", move |s| async move { s.untie(identity).await }))
     }
 
     fn leave_server(&self) -> BoxFuture<'_, Result<(), BackendError>> {
         // The SDK drops this profile itself once the server has let go,
         // and forgets the server with its last profile here.
-        Box::pin(self.call(|s| async move { s.leave_server().await }))
+        Box::pin(self.call("leave_server", |s| async move { s.leave_server().await }))
     }
 
     fn can_leave(&self) -> bool {
@@ -1730,7 +1733,7 @@ impl Session for SdkSession {
     }
 
     fn can_leave_now(&self) -> BoxFuture<'_, Result<bool, BackendError>> {
-        Box::pin(self.call(|s| async move { s.can_leave_now().await }))
+        Box::pin(self.call("can_leave_now", |s| async move { s.can_leave_now().await }))
     }
 
     fn like<'a>(
@@ -1738,7 +1741,7 @@ impl Session for SdkSession {
         items: &'a [MediaId],
     ) -> BoxFuture<'a, Result<PlaylistSummary, BackendError>> {
         let items = items.to_vec();
-        Box::pin(self.call(move |s| async move { s.like(&items).await }))
+        Box::pin(self.call("like", move |s| async move { s.like(&items).await }))
     }
 
     fn unlike<'a>(
@@ -1746,7 +1749,7 @@ impl Session for SdkSession {
         items: &'a [MediaId],
     ) -> BoxFuture<'a, Result<PlaylistSummary, BackendError>> {
         let items = items.to_vec();
-        Box::pin(self.call(move |s| async move { s.unlike(&items).await }))
+        Box::pin(self.call("unlike", move |s| async move { s.unlike(&items).await }))
     }
 
     fn search_subtitles<'a>(
@@ -1755,9 +1758,9 @@ impl Session for SdkSession {
         language: Option<&'a str>,
     ) -> BoxFuture<'a, Result<SubtitleSearch, BackendError>> {
         let (id, language) = (id.clone(), language.map(str::to_owned));
-        Box::pin(
-            self.call(move |s| async move { s.search_subtitles(&id, language.as_deref()).await }),
-        )
+        Box::pin(self.call("search_subtitles", move |s| async move {
+            s.search_subtitles(&id, language.as_deref()).await
+        }))
     }
 
     fn download_subtitle<'a>(
@@ -1766,7 +1769,9 @@ impl Session for SdkSession {
         result: &'a str,
     ) -> BoxFuture<'a, Result<SubtitleDownloaded, BackendError>> {
         let (id, result) = (id.clone(), result.to_owned());
-        Box::pin(self.call(move |s| async move { s.download_subtitle(&id, &result).await }))
+        Box::pin(self.call("download_subtitle", move |s| async move {
+            s.download_subtitle(&id, &result).await
+        }))
     }
 
     fn sync_subtitle<'a>(
@@ -1775,7 +1780,9 @@ impl Session for SdkSession {
         track: u32,
     ) -> BoxFuture<'a, Result<SubtitleTiming, BackendError>> {
         let id = id.clone();
-        Box::pin(self.call(move |s| async move { s.sync_subtitle(&id, track).await }))
+        Box::pin(self.call("sync_subtitle", move |s| async move {
+            s.sync_subtitle(&id, track).await
+        }))
     }
 
     fn use_original_subtitle_timing<'a>(
@@ -1785,7 +1792,9 @@ impl Session for SdkSession {
     ) -> BoxFuture<'a, Result<SubtitleTiming, BackendError>> {
         let id = id.clone();
         Box::pin(
-            self.call(move |s| async move { s.use_original_subtitle_timing(&id, track).await }),
+            self.call("use_original_subtitle_timing", move |s| async move {
+                s.use_original_subtitle_timing(&id, track).await
+            }),
         )
     }
 
@@ -1796,9 +1805,9 @@ impl Session for SdkSession {
         offset_ms: i64,
     ) -> BoxFuture<'a, Result<SubtitleTiming, BackendError>> {
         let id = id.clone();
-        Box::pin(
-            self.call(move |s| async move { s.set_subtitle_offset(&id, track, offset_ms).await }),
-        )
+        Box::pin(self.call("set_subtitle_offset", move |s| async move {
+            s.set_subtitle_offset(&id, track, offset_ms).await
+        }))
     }
 
     fn remove_subtitle_download<'a>(
@@ -1807,9 +1816,9 @@ impl Session for SdkSession {
         download: &'a str,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let (id, download) = (id.clone(), download.to_owned());
-        Box::pin(
-            self.call(move |s| async move { s.remove_subtitle_download(&id, &download).await }),
-        )
+        Box::pin(self.call("remove_subtitle_download", move |s| async move {
+            s.remove_subtitle_download(&id, &download).await
+        }))
     }
 
     fn share_candidates<'a>(
@@ -1820,9 +1829,9 @@ impl Session for SdkSession {
         limit: u32,
     ) -> BoxFuture<'a, Result<ShareCandidatePage, BackendError>> {
         let (id, query) = (id.to_owned(), query.to_owned());
-        Box::pin(
-            self.call(move |s| async move { s.share_candidates(&id, &query, offset, limit).await }),
-        )
+        Box::pin(self.call("share_candidates", move |s| async move {
+            s.share_candidates(&id, &query, offset, limit).await
+        }))
     }
 
     fn recently_played(
@@ -1831,7 +1840,7 @@ impl Session for SdkSession {
         offset: u32,
         limit: u32,
     ) -> BoxFuture<'_, Result<(Vec<Item>, u32), BackendError>> {
-        Box::pin(self.call(move |s| async move {
+        Box::pin(self.call("recently_played", move |s| async move {
             let page = s.recently_played(kinds, offset, limit).await?;
             Ok((page.items, page.total))
         }))
@@ -1841,7 +1850,7 @@ impl Session for SdkSession {
         &self,
         limit: u32,
     ) -> BoxFuture<'_, Result<Vec<crate::backend::RecentCard>, BackendError>> {
-        Box::pin(self.call(move |s| async move {
+        Box::pin(self.call("recently_played_row", move |s| async move {
             s.feature::<sdk::gate::RecentlyPlayedRow>()?
                 .recently_played_row(limit)
                 .await
@@ -1851,7 +1860,7 @@ impl Session for SdkSession {
     fn recently_played_preferences(
         &self,
     ) -> BoxFuture<'_, Result<crate::backend::RecentlyPlayedPreferences, BackendError>> {
-        Box::pin(self.call(|s| async move {
+        Box::pin(self.call("recently_played_preferences", |s| async move {
             s.feature::<sdk::gate::RecentlyPlayedRow>()?
                 .recently_played_preferences()
                 .await
@@ -1863,7 +1872,7 @@ impl Session for SdkSession {
         show: &'a MediaId,
     ) -> BoxFuture<'a, Result<crate::backend::ShowEpisodes, BackendError>> {
         let show = show.clone();
-        Box::pin(self.call(move |s| async move {
+        Box::pin(self.call("show_episodes", move |s| async move {
             s.feature::<sdk::gate::MetaLibraries>()?
                 .show_episodes(&show)
                 .await
@@ -1876,7 +1885,7 @@ impl Session for SdkSession {
         order: crate::backend::EpisodeOrder,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let show = show.clone();
-        Box::pin(self.call(move |s| async move {
+        Box::pin(self.call("set_episode_order", move |s| async move {
             s.feature::<sdk::gate::MetaLibraries>()?
                 .set_episode_order(&show, order)
                 .await
@@ -1887,15 +1896,17 @@ impl Session for SdkSession {
         &self,
         preferences: crate::backend::RecentlyPlayedPreferences,
     ) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(self.call(move |s| async move {
-            s.feature::<sdk::gate::RecentlyPlayedRow>()?
-                .set_recently_played_preferences(preferences)
-                .await
-        }))
+        Box::pin(
+            self.call("set_recently_played_preferences", move |s| async move {
+                s.feature::<sdk::gate::RecentlyPlayedRow>()?
+                    .set_recently_played_preferences(preferences)
+                    .await
+            }),
+        )
     }
 
     fn playlists(&self) -> BoxFuture<'_, Result<PlaylistList, BackendError>> {
-        Box::pin(self.call(|s| async move { s.playlists().await }))
+        Box::pin(self.call("playlists", |s| async move { s.playlists().await }))
     }
 
     fn playlist<'a>(
@@ -1905,7 +1916,9 @@ impl Session for SdkSession {
         limit: u32,
     ) -> BoxFuture<'a, Result<PlaylistPage, BackendError>> {
         let id = id.to_owned();
-        Box::pin(self.call(move |s| async move { s.playlist(&id, offset, limit).await }))
+        Box::pin(self.call("playlist", move |s| async move {
+            s.playlist(&id, offset, limit).await
+        }))
     }
 
     fn create_playlist<'a>(
@@ -1915,9 +1928,9 @@ impl Session for SdkSession {
         visibility: Visibility,
     ) -> BoxFuture<'a, Result<PlaylistSummary, BackendError>> {
         let name = name.to_owned();
-        Box::pin(
-            self.call(move |s| async move { s.create_playlist(&name, kinds, visibility).await }),
-        )
+        Box::pin(self.call("create_playlist", move |s| async move {
+            s.create_playlist(&name, kinds, visibility).await
+        }))
     }
 
     fn update_playlist<'a>(
@@ -1926,7 +1939,9 @@ impl Session for SdkSession {
         update: PlaylistUpdate,
     ) -> BoxFuture<'a, Result<PlaylistSummary, BackendError>> {
         let id = id.to_owned();
-        Box::pin(self.call(move |s| async move { s.update_playlist(&id, update).await }))
+        Box::pin(self.call("update_playlist", move |s| async move {
+            s.update_playlist(&id, update).await
+        }))
     }
 
     fn edit_playlist<'a>(
@@ -1938,7 +1953,7 @@ impl Session for SdkSession {
         let id = id.to_owned();
         // The revision only, for now: the entries an add made (`added`)
         // are not used yet.
-        Box::pin(self.call(move |s| async move {
+        Box::pin(self.call("edit_playlist", move |s| async move {
             s.edit_playlist(&id, revision, edits)
                 .await
                 .map(|edited| edited.revision)
@@ -1947,7 +1962,9 @@ impl Session for SdkSession {
 
     fn delete_playlist<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), BackendError>> {
         let id = id.to_owned();
-        Box::pin(self.call(move |s| async move { s.delete_playlist(&id).await }))
+        Box::pin(self.call("delete_playlist", move |s| async move {
+            s.delete_playlist(&id).await
+        }))
     }
 
     fn set_playlist_art<'a>(
@@ -1956,7 +1973,9 @@ impl Session for SdkSession {
         bytes: Vec<u8>,
     ) -> BoxFuture<'a, Result<ArtworkId, BackendError>> {
         let id = id.to_owned();
-        Box::pin(self.call(move |s| async move { s.set_playlist_art(&id, bytes).await }))
+        Box::pin(self.call("set_playlist_art", move |s| async move {
+            s.set_playlist_art(&id, bytes).await
+        }))
     }
 
     fn remove_playlist_art<'a>(
@@ -1964,7 +1983,9 @@ impl Session for SdkSession {
         id: &'a str,
     ) -> BoxFuture<'a, Result<PlaylistSummary, BackendError>> {
         let id = id.to_owned();
-        Box::pin(self.call(move |s| async move { s.remove_playlist_art(&id).await }))
+        Box::pin(self.call("remove_playlist_art", move |s| async move {
+            s.remove_playlist_art(&id).await
+        }))
     }
 
     fn pin_playlist<'a>(
@@ -1973,16 +1994,22 @@ impl Session for SdkSession {
         position: u32,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let id = id.to_owned();
-        Box::pin(self.call(move |s| async move { s.pin_playlist(&id, position).await }))
+        Box::pin(self.call("pin_playlist", move |s| async move {
+            s.pin_playlist(&id, position).await
+        }))
     }
 
     fn unpin_playlist<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), BackendError>> {
         let id = id.to_owned();
-        Box::pin(self.call(move |s| async move { s.unpin_playlist(&id).await }))
+        Box::pin(self.call("unpin_playlist", move |s| async move {
+            s.unpin_playlist(&id).await
+        }))
     }
 
     fn dismiss_pin_notes(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(self.call(|s| async move { s.dismiss_pin_notes().await }))
+        Box::pin(self.call("dismiss_pin_notes", |s| async move {
+            s.dismiss_pin_notes().await
+        }))
     }
 
     fn play_playlist<'a>(
@@ -1992,7 +2019,9 @@ impl Session for SdkSession {
         settings: PlaySettings,
     ) -> BoxFuture<'a, Result<Option<PlaylistNext>, BackendError>> {
         let id = id.to_owned();
-        Box::pin(self.call(move |s| async move { s.play_playlist(&id, from, settings).await }))
+        Box::pin(self.call("play_playlist", move |s| async move {
+            s.play_playlist(&id, from, settings).await
+        }))
     }
 
     fn next_in_playlist<'a>(
@@ -2001,7 +2030,9 @@ impl Session for SdkSession {
         after: EntryId,
     ) -> BoxFuture<'a, Result<Option<PlaylistNext>, BackendError>> {
         let id = id.to_owned();
-        Box::pin(self.call(move |s| async move { s.next_in_playlist(&id, after).await }))
+        Box::pin(self.call("next_in_playlist", move |s| async move {
+            s.next_in_playlist(&id, after).await
+        }))
     }
 
     fn upcoming_in_playlist<'a>(
@@ -2010,7 +2041,9 @@ impl Session for SdkSession {
         limit: u32,
     ) -> BoxFuture<'a, Result<Vec<PlaylistEntry>, BackendError>> {
         let id = id.to_owned();
-        Box::pin(self.call(move |s| async move { s.upcoming_in_playlist(&id, limit).await }))
+        Box::pin(self.call("upcoming_in_playlist", move |s| async move {
+            s.upcoming_in_playlist(&id, limit).await
+        }))
     }
 
     fn set_playlist_settings<'a>(
@@ -2019,7 +2052,9 @@ impl Session for SdkSession {
         settings: PlaySettings,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let id = id.to_owned();
-        Box::pin(self.call(move |s| async move { s.set_playlist_settings(&id, settings).await }))
+        Box::pin(self.call("set_playlist_settings", move |s| async move {
+            s.set_playlist_settings(&id, settings).await
+        }))
     }
 
     fn download_options<'a>(
@@ -2027,7 +2062,9 @@ impl Session for SdkSession {
         id: &'a MediaId,
     ) -> BoxFuture<'a, Result<DownloadOptionsInfo, BackendError>> {
         let id = id.clone();
-        Box::pin(self.call(move |s| async move { s.download_options(&id).await }))
+        Box::pin(self.call("download_options", move |s| async move {
+            s.download_options(&id).await
+        }))
     }
 
     fn start_download<'a>(
@@ -2037,7 +2074,9 @@ impl Session for SdkSession {
         tracks: DownloadTracks,
     ) -> BoxFuture<'a, Result<LocalDownload, BackendError>> {
         let (id, downloads) = (id.clone(), self.client.downloads());
-        Box::pin(self.call(move |s| async move { downloads.start(&s, &id, source, tracks).await }))
+        Box::pin(self.call("start_download", move |s| async move {
+            downloads.start(&s, &id, source, tracks).await
+        }))
     }
 
     fn federation(&self) -> bool {
@@ -2052,7 +2091,7 @@ impl Session for SdkSession {
         // The SDK refuses hits without federation, sending nothing: then
         // this server's own items, each its own hit.
         let federated = self.federation();
-        Box::pin(self.call(move |s| async move {
+        Box::pin(self.call("search_hits", move |s| async move {
             if federated {
                 return s.search_hits(request).await;
             }
@@ -2072,7 +2111,9 @@ impl Session for SdkSession {
         from: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let (title, from) = (title.clone(), from.map(str::to_owned));
-        Box::pin(self.call(move |s| async move { s.set_play_from(&title, from.as_deref()).await }))
+        Box::pin(self.call("set_play_from", move |s| async move {
+            s.set_play_from(&title, from.as_deref()).await
+        }))
     }
 
     fn player_session(&self) -> Option<sdk::PlayerSession> {
@@ -2089,22 +2130,30 @@ impl Session for SdkSession {
 
     fn sync_download_watch(&self) -> BoxFuture<'_, Result<Vec<SyncedWatch>, BackendError>> {
         let downloads = self.client.downloads();
-        Box::pin(self.call(move |s| async move { downloads.sync_watch(&s).await }))
+        Box::pin(self.call("sync_download_watch", move |s| async move {
+            downloads.sync_watch(&s).await
+        }))
     }
 
     fn begin_passkey_registration(&self) -> BoxFuture<'_, Result<PasskeyCreation, BackendError>> {
-        Box::pin(self.call(|s| async move { s.begin_passkey_registration().await }))
+        Box::pin(self.call("begin_passkey_registration", |s| async move {
+            s.begin_passkey_registration().await
+        }))
     }
 
     fn finish_passkey_registration(
         &self,
         made: FinishPasskeyRegistration,
     ) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(self.call(move |s| async move { s.finish_passkey_registration(made).await }))
+        Box::pin(
+            self.call("finish_passkey_registration", move |s| async move {
+                s.finish_passkey_registration(made).await
+            }),
+        )
     }
 
     fn passkeys(&self) -> BoxFuture<'_, Result<Vec<PasskeyInfo>, BackendError>> {
-        Box::pin(self.call(|s| async move { s.passkeys().await }))
+        Box::pin(self.call("passkeys", |s| async move { s.passkeys().await }))
     }
 
     fn rename_passkey<'a>(
@@ -2113,16 +2162,20 @@ impl Session for SdkSession {
         name: &'a str,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let (id, name) = (id.to_owned(), name.to_owned());
-        Box::pin(self.call(move |s| async move { s.rename_passkey(&id, &name).await }))
+        Box::pin(self.call("rename_passkey", move |s| async move {
+            s.rename_passkey(&id, &name).await
+        }))
     }
 
     fn remove_passkey<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), BackendError>> {
         let id = id.to_owned();
-        Box::pin(self.call(move |s| async move { s.remove_passkey(&id).await }))
+        Box::pin(self.call("remove_passkey", move |s| async move {
+            s.remove_passkey(&id).await
+        }))
     }
 
     fn devices(&self) -> BoxFuture<'_, Result<Vec<DeviceInfo>, BackendError>> {
-        Box::pin(self.call(|s| async move { s.devices().await }))
+        Box::pin(self.call("devices", |s| async move { s.devices().await }))
     }
 
     fn set_pin_required<'a>(
@@ -2131,18 +2184,18 @@ impl Session for SdkSession {
         required: bool,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let device = device.map(str::to_owned);
-        Box::pin(
-            self.call(
-                move |s| async move { s.set_pin_required(device.as_deref(), required).await },
-            ),
-        )
+        Box::pin(self.call("set_pin_required", move |s| async move {
+            s.set_pin_required(device.as_deref(), required).await
+        }))
     }
     fn lookup_device_sign_in<'a>(
         &'a self,
         code: &'a str,
     ) -> BoxFuture<'a, Result<DeviceSignInRequest, BackendError>> {
         let code = code.to_owned();
-        Box::pin(self.call(move |s| async move { s.lookup_device_sign_in(&code).await }))
+        Box::pin(self.call("lookup_device_sign_in", move |s| async move {
+            s.lookup_device_sign_in(&code).await
+        }))
     }
 
     fn approve_device_sign_in<'a>(
@@ -2151,7 +2204,9 @@ impl Session for SdkSession {
         remember: bool,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let code = code.to_owned();
-        Box::pin(self.call(move |s| async move { s.approve_device_sign_in(&code, remember).await }))
+        Box::pin(self.call("approve_device_sign_in", move |s| async move {
+            s.approve_device_sign_in(&code, remember).await
+        }))
     }
 
     fn set_device_trust<'a>(
@@ -2161,7 +2216,7 @@ impl Session for SdkSession {
         auto_login: bool,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let device = device.map(str::to_owned);
-        Box::pin(self.call(move |s| async move {
+        Box::pin(self.call("set_device_trust", move |s| async move {
             s.set_device_trust(device.as_deref(), trusted, auto_login)
                 .await
         }))
@@ -2169,16 +2224,20 @@ impl Session for SdkSession {
 
     fn forget_device<'a>(&'a self, device: &'a str) -> BoxFuture<'a, Result<(), BackendError>> {
         let device = device.to_owned();
-        Box::pin(self.call(move |s| async move { s.forget_device(&device).await }))
+        Box::pin(self.call("forget_device", move |s| async move {
+            s.forget_device(&device).await
+        }))
     }
 
     fn sign_out(&self) -> BoxFuture<'_, Result<(), BackendError>> {
-        Box::pin(self.call(|s| async move { s.sign_out().await }))
+        Box::pin(self.call("sign_out", |s| async move { s.sign_out().await }))
     }
 
     fn deny_device_sign_in<'a>(&'a self, code: &'a str) -> BoxFuture<'a, Result<(), BackendError>> {
         let code = code.to_owned();
-        Box::pin(self.call(move |s| async move { s.deny_device_sign_in(&code).await }))
+        Box::pin(self.call("deny_device_sign_in", move |s| async move {
+            s.deny_device_sign_in(&code).await
+        }))
     }
 }
 

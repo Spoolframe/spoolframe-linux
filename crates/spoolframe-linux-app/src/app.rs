@@ -1968,6 +1968,7 @@ impl Component for App {
                     "library.interaction",
                     interaction_id = crate::perf::interaction_id(),
                     cause = crate::perf::Cause::Open.as_str(),
+                    experiment = crate::perf::experiments().label.as_str(),
                     outcome = tracing::field::Empty,
                 );
                 crate::perf::begin();

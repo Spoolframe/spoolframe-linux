@@ -420,20 +420,22 @@ pub fn initials(name: &str) -> String {
 /// meta library's grid in Federated or All mixes servers, any other is
 /// one server's, and its page says which.
 pub fn grid_card(item: &Item, cards: &Cards, servers: bool) -> gtk::Widget {
-    poster(item, cards, false, servers)
+    crate::perf::count(|c| c.cards += 1);
+    let art = !crate::perf::experiments().no_art;
+    poster(item, cards, false, servers, art)
 }
 
 /// A poster card: the title on the tile, a badge when watched, and the
 /// title and year below.
 pub fn poster_card(item: &Item, cards: &Cards) -> gtk::Widget {
-    poster(item, cards, true, true)
+    poster(item, cards, true, true, true)
 }
 
 /// A poster card: the title on the tile, a badge when watched, and the
 /// title below, with the year when `detail`; with `servers`, a paired
 /// server's item badged. 2:3 for films and shows, square for albums and
 /// artists.
-fn poster(item: &Item, cards: &Cards, detail: bool, servers: bool) -> gtk::Widget {
+fn poster(item: &Item, cards: &Cards, detail: bool, servers: bool, art: bool) -> gtk::Widget {
     let facts = Facts::of(item);
     let music = matches!(item, Item::Album(_) | Item::Artist(_) | Item::Track(_));
     let (shape, size) = if music {
@@ -442,12 +444,14 @@ fn poster(item: &Item, cards: &Cards, detail: bool, servers: bool) -> gtk::Widge
         ("portrait", PORTRAIT)
     };
     let tile = tile(item.id(), &facts.title, shape, size);
-    cards.art(
-        &tile,
-        facts.artwork,
-        &[ArtworkKind::Poster],
-        ArtworkSize::Small,
-    );
+    if art {
+        cards.art(
+            &tile,
+            facts.artwork,
+            &[ArtworkKind::Poster],
+            ArtworkSize::Small,
+        );
+    }
     if facts.playback.is_some_and(|p| p.watched) {
         let badge = gtk::Image::builder()
             .icon_name(crate::icons::CHECK)
@@ -504,6 +508,7 @@ pub fn caption_label(text: &str, classes: &[&str]) -> gtk::Label {
 
 /// A poster-sized blank for an item whose page has not loaded yet.
 pub fn placeholder_card() -> gtk::Widget {
+    crate::perf::count(|c| c.placeholders += 1);
     let tile = gtk::Box::builder()
         .width_request(PORTRAIT.0)
         .height_request(PORTRAIT.1)
