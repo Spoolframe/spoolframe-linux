@@ -161,7 +161,62 @@ impl Art {
 
     /// Draws the artwork `id` names over `tile`, once it loads: a
     /// playlist's cover (PX-53), which is not one of an item's kinds.
+    /// Paints the first of `kinds` the item has over `tile` now, if it was
+    /// decoded before and is kept; true when it was.
+    pub fn kept(
+        &self,
+        tile: &gtk::Overlay,
+        artwork: &[Artwork],
+        kinds: &[ArtworkKind],
+        size: ArtworkSize,
+    ) -> bool {
+        let Some(id) = first_of(artwork, kinds) else {
+            return true;
+        };
+        match textures().get(&texture_key(&self.server, &id, size)) {
+            Some(texture) => {
+                perf::count(|c| {
+                    c.art_requested += 1;
+                    c.art_texture_hit += 1;
+                });
+                painted(tile, texture.value());
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn show_id(self: &Rc<Self>, tile: &gtk::Overlay, id: &ArtworkId, size: ArtworkSize) {
+        self.show_id_while(tile, id, size, None);
+    }
+
+    /// [`Self::show`] onto a tile that is used again for another item (a
+    /// library grid's card): drawn only while `wanted` holds. Whoever
+    /// fills the tile again clears it, so artwork that comes late for the
+    /// item before is neither decoded nor drawn.
+    pub fn show_while(
+        self: &Rc<Self>,
+        tile: &gtk::Overlay,
+        artwork: &[Artwork],
+        kinds: &[ArtworkKind],
+        size: ArtworkSize,
+        wanted: Wanted,
+    ) {
+        let Some(id) = first_of(artwork, kinds) else {
+            return;
+        };
+        self.show_id_while(tile, &id, size, Some(wanted));
+    }
+
+    /// [`Self::show_id`], drawn only while `wanted` holds; without it,
+    /// while the tile lives.
+    fn show_id_while(
+        self: &Rc<Self>,
+        tile: &gtk::Overlay,
+        id: &ArtworkId,
+        size: ArtworkSize,
+        wanted: Option<Wanted>,
+    ) {
         let key = texture_key(&self.server, id, size);
         perf::count(|c| c.art_requested += 1);
         // Decoded before, and kept: painted now, the same texture, so the
@@ -177,7 +232,7 @@ impl Art {
             self.cache.clone(),
             id.clone(),
         );
-        load(tile, key, move |network| async move {
+        load(tile, key, wanted, move |network| async move {
             fetch(session, server, cache, id, size, network).await
         });
     }
@@ -316,6 +371,11 @@ fn texture_key(server: &ServerKey, id: &ArtworkId, size: ArtworkSize) -> String 
     format!("{}/{}/{}", server.0, size.as_str(), id)
 }
 
+/// Whether a tile still wants the artwork asked for it: true until the
+/// tile goes or shows another item. Read off the main thread, before a
+/// decode, and on it, before the paint.
+pub type Wanted = Arc<AtomicBool>;
+
 /// What became of a tile's artwork off the main thread.
 #[derive(Debug)]
 enum Prepared {
@@ -412,20 +472,23 @@ async fn prepare(
 /// Runs `bytes` on Relm4's tokio runtime, where the SDK's networking lives,
 /// decodes them there too ([`prepare`]), and paints the image over `tile`
 /// on the main loop. `bytes` is told where to mark that it went to the
-/// server; each step is counted ([`perf::Counts`]).
-fn load<B, F>(tile: &gtk::Overlay, key: String, bytes: B)
+/// server; each step is counted ([`perf::Counts`]). Painted only while
+/// `wanted` holds; without one, while the tile lives. A tile used again
+/// passes its own: a handler on its `destroy` for each load would pile up.
+fn load<B, F>(tile: &gtk::Overlay, key: String, wanted: Option<Wanted>, bytes: B)
 where
     B: FnOnce(Option<Arc<AtomicBool>>) -> F,
     F: std::future::Future<Output = Result<Vec<u8>, BackendError>> + Send + 'static,
 {
     let network = Arc::new(AtomicBool::new(false));
-    let wanted = Arc::new(AtomicBool::new(true));
-    {
-        let wanted = wanted.clone();
-        tile.connect_destroy(move |_| wanted.store(false, Ordering::Relaxed));
-    }
+    let wanted = wanted.unwrap_or_else(|| {
+        let wanted = Arc::new(AtomicBool::new(true));
+        let gone = wanted.clone();
+        tile.connect_destroy(move |_| gone.store(false, Ordering::Relaxed));
+        wanted
+    });
     let bytes = bytes(Some(network.clone()));
-    let work = relm4::spawn(prepare(key, bytes, wanted));
+    let work = relm4::spawn(prepare(key, bytes, wanted.clone()));
     let tile = tile.downgrade();
     glib::spawn_future_local(async move {
         let prepared = work.await;
@@ -474,7 +537,8 @@ where
                 return tracing::warn!(error = %e, "artwork fetch panicked");
             }
         };
-        match tile.upgrade() {
+        // A tile filled again since shows another item: not this one's.
+        match tile.upgrade().filter(|_| wanted.load(Ordering::Relaxed)) {
             Some(tile) => painted(&tile, &texture),
             None => perf::count(|c| c.art_dropped += 1),
         }
@@ -494,19 +558,31 @@ fn painted(tile: &gtk::Overlay, texture: &gdk::Texture) {
 /// Replaces the tile's placeholder with the image, at the placeholder's
 /// size, and hides the placeholder's title. Overlays on the tile (progress,
 /// watched badge) stay on top. What draws the image, for its faces.
+/// A tile that has its picture already (painted before, or a reused card's
+/// kept for it) has the image put in that one: a new widget each time
+/// is styled and later disposed of, which a grid's cards did by the
+/// hundred.
 fn paint(tile: &gtk::Overlay, texture: &gdk::Texture) -> Unsized {
-    let (width, height) = tile
-        .child()
-        .map_or((-1, -1), |c| (c.width_request(), c.height_request()));
     let paintable = Unsized::new(texture);
-    let picture = gtk::Picture::builder()
-        .paintable(&paintable)
-        .content_fit(gtk::ContentFit::Fill)
-        .width_request(width)
-        .height_request(height)
-        .css_classes(["tile-image"])
-        .build();
-    tile.set_child(Some(&picture));
+    if let Some(picture) = tile_image(tile) {
+        picture.set_paintable(Some(&paintable));
+        picture.set_visible(true);
+    } else {
+        let (width, height) = tile
+            .child()
+            .map_or((-1, -1), |c| (c.width_request(), c.height_request()));
+        let picture = gtk::Picture::builder()
+            .paintable(&paintable)
+            .content_fit(gtk::ContentFit::Fill)
+            .width_request(width)
+            .height_request(height)
+            .css_classes(["tile-image"])
+            .build();
+        tile.set_child(Some(&picture));
+    }
+    // The tile's own colour no longer shows: not at the rounded corners
+    // round the picture either.
+    tile.add_css_class(PAINTED);
     let mut child = tile.first_child();
     while let Some(widget) = child {
         if widget.has_css_class("tile-title") {
@@ -515,6 +591,23 @@ fn paint(tile: &gtk::Overlay, texture: &gdk::Texture) -> Unsized {
         child = widget.next_sibling();
     }
     paintable
+}
+
+/// A tile's class once its image is drawn ([`paint`]).
+pub const PAINTED: &str = "tile-painted";
+
+/// The picture among `tile`'s children that draws its image, if it has one.
+fn tile_image(tile: &gtk::Overlay) -> Option<gtk::Picture> {
+    let mut child = tile.first_child();
+    while let Some(widget) = child {
+        if widget.has_css_class("tile-image")
+            && let Ok(picture) = widget.clone().downcast::<gtk::Picture>()
+        {
+            return Some(picture);
+        }
+        child = widget.next_sibling();
+    }
+    None
 }
 
 glib::wrapper! {

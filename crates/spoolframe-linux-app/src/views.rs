@@ -4,6 +4,8 @@
 use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gtk::prelude::*;
 use spoolframe_linux_core::backend::ArtworkSize;
@@ -13,7 +15,7 @@ use spoolframe_types::{
     Show, Track,
 };
 
-use crate::artwork::Art;
+use crate::artwork::{Art, Wanted};
 use crate::show_order;
 
 const LANDSCAPE: (i32, i32) = (300, 169);
@@ -54,8 +56,14 @@ pub struct Cards {
     pub shows: Rc<crate::show_order::ShowKinds>,
 }
 
+/// A card's artwork, asked for later: when the card nears the screen.
+pub type LaterArt = Box<dyn FnOnce()>;
+
 /// Opens "Add to playlist" for an item.
 pub type AddToPlaylist = Rc<dyn Fn(Item)>;
+
+/// Puts an item in the play queue, where it says ([`Cards::enqueue`]).
+type ToQueue = Rc<dyn Fn(Item, Enqueue)>;
 
 /// "Add to playlist…" for `item`, where the cards offer it; a
 /// season's says which season.
@@ -93,6 +101,35 @@ impl Cards {
         if let Some(art) = &self.art {
             art.show(tile, artwork, kinds, size);
         }
+    }
+
+    /// [`Self::art`] put off: drawn now if it was decoded before and is
+    /// kept, else handed back to be asked for when its card nears the
+    /// screen ([`LaterArt`]). `None` when there is nothing left to do.
+    /// Asked for and drawn only while `wanted` holds: the tile is a reused
+    /// card's ([`GridCard`]), which clears it when it shows another item.
+    pub fn art_later(
+        &self,
+        tile: &gtk::Overlay,
+        artwork: &[Artwork],
+        kinds: &[ArtworkKind],
+        size: ArtworkSize,
+        wanted: &Wanted,
+    ) -> Option<LaterArt> {
+        let art = self.art.clone()?;
+        if art.kept(tile, artwork, kinds, size) {
+            return None;
+        }
+        let (tile, artwork, kinds) = (tile.downgrade(), artwork.to_vec(), kinds.to_vec());
+        let wanted = wanted.clone();
+        Some(Box::new(move || {
+            if !wanted.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Some(tile) = tile.upgrade() {
+                art.show_while(&tile, &artwork, &kinds, size, wanted);
+            }
+        }))
     }
 
     /// [`Self::art`] for a wide hero, cropped to keep its faces (PX-64).
@@ -415,55 +452,39 @@ pub fn initials(name: &str) -> String {
         .collect()
 }
 
-/// A library grid's card: as a poster card, with only the title below, as
-/// LinuxHomeVideo has it. A paired server's badge only with `servers`: a
-/// meta library's grid in Federated or All mixes servers, any other is
-/// one server's, and its page says which.
-pub fn grid_card(item: &Item, cards: &Cards, servers: bool) -> gtk::Widget {
-    crate::perf::count(|c| c.cards += 1);
-    let art = !crate::perf::experiments().no_art;
-    poster(item, cards, false, servers, art)
+/// A library grid's card for `item`, made for it alone: a [`GridCard`]
+/// filled once. The card, and its artwork to ask for once it nears the
+/// screen.
+#[cfg(test)]
+pub fn grid_card(item: &Item, cards: &Cards, servers: bool) -> (gtk::Widget, Option<LaterArt>) {
+    let card = GridCard::new();
+    let later = card.fill(Some(item), cards, servers);
+    (card.widget().clone(), later)
 }
 
 /// A poster card: the title on the tile, a badge when watched, and the
 /// title and year below.
 pub fn poster_card(item: &Item, cards: &Cards) -> gtk::Widget {
-    poster(item, cards, true, true, true)
+    poster(item, cards, true, true)
 }
 
 /// A poster card: the title on the tile, a badge when watched, and the
 /// title below, with the year when `detail`; with `servers`, a paired
 /// server's item badged. 2:3 for films and shows, square for albums and
 /// artists.
-fn poster(item: &Item, cards: &Cards, detail: bool, servers: bool, art: bool) -> gtk::Widget {
+fn poster(item: &Item, cards: &Cards, detail: bool, servers: bool) -> gtk::Widget {
     let facts = Facts::of(item);
-    let music = matches!(item, Item::Album(_) | Item::Artist(_) | Item::Track(_));
-    let (shape, size) = if music {
-        ("album", ALBUM)
-    } else {
-        ("portrait", PORTRAIT)
-    };
+    let music = is_music(item);
+    let (shape, size) = shape_of(item);
     let tile = tile(item.id(), &facts.title, shape, size);
-    if art {
-        cards.art(
-            &tile,
-            facts.artwork,
-            &[ArtworkKind::Poster],
-            ArtworkSize::Small,
-        );
-    }
+    cards.art(
+        &tile,
+        facts.artwork,
+        &[ArtworkKind::Poster],
+        ArtworkSize::Small,
+    );
     if facts.playback.is_some_and(|p| p.watched) {
-        let badge = gtk::Image::builder()
-            .icon_name(crate::icons::CHECK)
-            .pixel_size(12)
-            .halign(gtk::Align::End)
-            .valign(gtk::Align::Start)
-            .margin_top(8)
-            .margin_end(8)
-            .css_classes(["watched-badge"])
-            .tooltip_text("Watched")
-            .build();
-        tile.add_overlay(&badge);
+        tile.add_overlay(&watched_badge());
     }
     // A paired server's badge wherever its item shows among others (States
     // 3).
@@ -488,16 +509,316 @@ fn poster(item: &Item, cards: &Cards, detail: bool, servers: bool, art: bool) ->
     if enqueue.is_some() || add.is_some() {
         let item = item.clone();
         lazy_context_menu(&card, move || {
-            let mut groups = Vec::new();
-            if let Some(enqueue) = &enqueue {
-                let (item, enqueue) = (item.clone(), enqueue.clone());
-                groups.push(enqueue_entries(move |at| enqueue(item.clone(), at)));
-            }
-            groups.extend(add_entry(&item, add.as_ref()).map(|e| vec![e]));
-            menu_popover(groups)
+            menu_popover(poster_menu(&item, enqueue.as_ref(), add.as_ref()))
         });
     }
     card
+}
+
+/// Albums, artists and tracks: square cards, and offered to the queue.
+fn is_music(item: &Item) -> bool {
+    matches!(item, Item::Album(_) | Item::Artist(_) | Item::Track(_))
+}
+
+/// A poster card's shape class and tile size: 2:3 for films and shows,
+/// square for albums and artists.
+fn shape_of(item: &Item) -> (&'static str, (i32, i32)) {
+    if is_music(item) {
+        ("album", ALBUM)
+    } else {
+        ("portrait", PORTRAIT)
+    }
+}
+
+/// The check in a watched item's tile corner.
+fn watched_badge() -> gtk::Image {
+    gtk::Image::builder()
+        .icon_name(crate::icons::CHECK)
+        .pixel_size(12)
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::Start)
+        .margin_top(8)
+        .margin_end(8)
+        .css_classes(["watched-badge"])
+        .tooltip_text("Watched")
+        .build()
+}
+
+/// A poster card's menu: to the queue (an album, an artist or a track,
+/// given `enqueue`) and to a playlist. Empty when it offers neither.
+fn poster_menu(
+    item: &Item,
+    enqueue: Option<&ToQueue>,
+    add: Option<&AddToPlaylist>,
+) -> Vec<Vec<MenuEntry>> {
+    let mut groups = Vec::new();
+    if let Some(enqueue) = enqueue {
+        let (item, enqueue) = (item.clone(), enqueue.clone());
+        groups.push(enqueue_entries(move |at| enqueue(item.clone(), at)));
+    }
+    groups.extend(add_entry(item, add).map(|e| vec![e]));
+    groups
+}
+
+/// A placeholder tile's hue, picked from the item's ID, so an item keeps
+/// its colour from one screen to the next.
+fn hue_of(id: &MediaId) -> &'static str {
+    let mut hasher = DefaultHasher::new();
+    id.hash(&mut hasher);
+    TILE_HUES[(hasher.finish() % TILE_HUES.len() as u64) as usize]
+}
+
+/// A library grid's card, as a poster card with only the title below, as
+/// LinuxHomeVideo has it: made once for a place in the grid, and filled
+/// with each item GTK binds there ([`Self::fill`]). Made again for each
+/// item, a grid's cards were most of its main-thread time, in styling the
+/// new widgets and disposing of the old.
+pub struct GridCard {
+    /// What the grid holds: the blank or the card, one shown.
+    root: gtk::Box,
+    /// The blank shown for an item whose page has not loaded.
+    blank: gtk::Widget,
+    /// The card: a button over the tile and caption.
+    button: gtk::Button,
+    tile: gtk::Overlay,
+    /// The tile's coloured placeholder, under the picture.
+    background: gtk::Box,
+    /// The artwork, drawn in by [`crate::artwork`]; hidden until then.
+    picture: gtk::Picture,
+    title: gtk::Label,
+    caption: gtk::Label,
+    watched: gtk::Image,
+    /// A paired server's badge, and the server it names.
+    server: RefCell<Option<(spoolframe_linux_core::backend::LibraryServer, gtk::Box)>>,
+    /// The shape and hue classes the tile has now.
+    look: std::cell::Cell<(&'static str, &'static str)>,
+    filled: Rc<Filled>,
+}
+
+/// What a [`GridCard`]'s click and menu act on: the item it shows now.
+#[derive(Default)]
+struct Filled {
+    item: RefCell<Option<Item>>,
+    open: RefCell<Option<Open>>,
+    enqueue: RefCell<Option<ToQueue>>,
+    add: RefCell<Option<AddToPlaylist>>,
+    /// The menu, made when first opened for the item shown.
+    menu: RefCell<Option<gtk::Popover>>,
+    /// Whether the artwork asked for is still the item's: cleared as the
+    /// card is filled again, so a late one is not drawn on the next item.
+    wanted: RefCell<Wanted>,
+}
+
+impl Filled {
+    /// The item shown no more: its menu and its artwork's wait go.
+    fn forget(&self) {
+        self.item.replace(None);
+        self.wanted.borrow().store(false, Ordering::Relaxed);
+        if let Some(menu) = self.menu.take() {
+            menu.popdown();
+            menu.unparent();
+        }
+    }
+
+    /// The menu for the item shown, made now if it was not; none when it
+    /// offers nothing.
+    fn menu(&self, widget: &gtk::Widget) -> Option<gtk::Popover> {
+        if let Some(menu) = self.menu.borrow().as_ref() {
+            return Some(menu.clone());
+        }
+        let item = self.item.borrow().clone()?;
+        let enqueue = self.enqueue.borrow().clone().filter(|_| is_music(&item));
+        let groups = poster_menu(&item, enqueue.as_ref(), self.add.borrow().as_ref());
+        if groups.is_empty() {
+            return None;
+        }
+        let menu = menu_popover(groups);
+        menu.set_parent(widget);
+        mark_menu_open(widget, &menu);
+        self.menu.replace(Some(menu.clone()));
+        Some(menu)
+    }
+}
+
+impl Default for GridCard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GridCard {
+    /// A card showing the blank, until filled.
+    pub fn new() -> Self {
+        let (shape, size) = ("portrait", PORTRAIT);
+        let hue = TILE_HUES[0];
+        let tile = tile_parts(shape, hue, size);
+        let picture = gtk::Picture::builder()
+            .content_fit(gtk::ContentFit::Fill)
+            .width_request(size.0)
+            .height_request(size.1)
+            .css_classes(["tile-image"])
+            .visible(false)
+            .build();
+        // Under the title and the badges, as the picture that replaced the
+        // placeholder was.
+        tile.overlay.add_overlay(&picture);
+        tile.overlay.add_overlay(&tile.title);
+        let watched = watched_badge();
+        watched.set_visible(false);
+        tile.overlay.add_overlay(&watched);
+        let caption = caption_label("", &["card-caption"]);
+        let caption_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        caption_box.append(&caption);
+        // Held by the button's handlers too: the card works on without its
+        // `GridCard`. The menu it holds keeps no hold on the button.
+        let filled = Rc::new(Filled::default());
+        let button = card_button(&tile.overlay, &caption_box, size.0);
+        {
+            let filled = filled.clone();
+            button.connect_clicked(move |_| {
+                // Taken out first: opening may fill this card again.
+                let item = filled.item.borrow().clone();
+                let open = filled.open.borrow().clone();
+                if let (Some(item), Some(open)) = (item, open) {
+                    open(item);
+                }
+            });
+        }
+        {
+            let filled = filled.clone();
+            menu_gestures(button.upcast_ref(), move |widget| filled.menu(widget));
+        }
+        // The menu is the card's child, and goes when the card does.
+        {
+            let filled = filled.clone();
+            button.connect_destroy(move |_| filled.forget());
+        }
+        button.set_visible(false);
+        let blank = blank_card();
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&blank);
+        root.append(&button);
+        Self {
+            root,
+            blank,
+            button,
+            tile: tile.overlay,
+            background: tile.background,
+            picture,
+            title: tile.title,
+            caption,
+            watched,
+            server: RefCell::default(),
+            look: std::cell::Cell::new((shape, hue)),
+            filled,
+        }
+    }
+
+    /// What the grid holds.
+    pub fn widget(&self) -> &gtk::Widget {
+        self.root.upcast_ref()
+    }
+
+    /// The card itself, while it shows an item: what nears the screen.
+    pub fn card(&self) -> &gtk::Widget {
+        self.button.upcast_ref()
+    }
+
+    /// Shows `item`, or the blank for an item not loaded (`None`), in
+    /// place of what the card showed. A paired server's badge only with
+    /// `servers`: a meta library's grid in Federated or All mixes servers,
+    /// any other is one server's, and its page says which.
+    /// GTK builds a grid's cards some 30 rows deep, most of them off the
+    /// screen: the artwork is handed back, to ask for once the card nears
+    /// it, unless it was decoded before.
+    pub fn fill(&self, item: Option<&Item>, cards: &Cards, servers: bool) -> Option<LaterArt> {
+        self.clear();
+        let Some(item) = item else {
+            crate::perf::count(|c| c.placeholders += 1);
+            self.button.set_visible(false);
+            self.blank.set_visible(true);
+            return None;
+        };
+        crate::perf::count(|c| c.cards += 1);
+        let facts = Facts::of(item);
+        let (shape, size) = shape_of(item);
+        self.set_look(shape, hue_of(item.id()), size);
+        self.title.set_label(&facts.title);
+        self.caption.set_label(&facts.title);
+        self.watched
+            .set_visible(facts.playback.is_some_and(|p| p.watched));
+        let server = servers.then(|| cards.servers.of(item.id())).flatten();
+        self.set_server(server);
+        self.filled.item.replace(Some(item.clone()));
+        self.filled.open.replace(Some(cards.open.clone()));
+        self.filled.enqueue.replace(cards.enqueue.clone());
+        self.filled.add.replace(cards.add_to_playlist.clone());
+        self.blank.set_visible(false);
+        self.button.set_visible(true);
+        if crate::perf::experiments().no_art {
+            return None;
+        }
+        cards.art_later(
+            &self.tile,
+            facts.artwork,
+            &[ArtworkKind::Poster],
+            ArtworkSize::Small,
+            &self.filled.wanted.borrow(),
+        )
+    }
+
+    /// The item shown no more (GTK unbound it): its click, its menu and
+    /// its artwork go, and artwork still on its way is not drawn.
+    pub fn clear(&self) {
+        self.filled.forget();
+        self.filled.wanted.replace(Arc::new(AtomicBool::new(true)));
+        self.picture.set_paintable(gtk::gdk::Paintable::NONE);
+        self.picture.set_visible(false);
+        self.tile.remove_css_class(crate::artwork::PAINTED);
+        self.title.set_visible(true);
+    }
+
+    /// The tile's shape, hue and size, changed only where they differ:
+    /// each class changed restyles the tile.
+    fn set_look(&self, shape: &'static str, hue: &'static str, (width, height): (i32, i32)) {
+        let (was_shape, was_hue) = self.look.replace((shape, hue));
+        if was_shape != shape {
+            for widget in [
+                self.tile.upcast_ref::<gtk::Widget>(),
+                self.background.upcast_ref(),
+            ] {
+                widget.remove_css_class(was_shape);
+                widget.add_css_class(shape);
+            }
+            for widget in [
+                self.background.upcast_ref::<gtk::Widget>(),
+                self.picture.upcast_ref(),
+            ] {
+                widget.set_size_request(width, height);
+            }
+            self.button.set_width_request(width);
+        }
+        if was_hue != hue {
+            self.background.remove_css_class(was_hue);
+            self.background.add_css_class(hue);
+        }
+    }
+
+    /// The badge for `server`'s item, or none.
+    fn set_server(&self, server: Option<spoolframe_linux_core::backend::LibraryServer>) {
+        let mut shown = self.server.borrow_mut();
+        if shown.as_ref().map(|(s, _)| s) == server.as_ref() {
+            return;
+        }
+        if let Some((_, badge)) = shown.take() {
+            self.tile.remove_overlay(&badge);
+        }
+        if let Some(server) = server {
+            let badge = crate::federation_view::badge(&server, true);
+            self.tile.add_overlay(&badge);
+            *shown = Some((server, badge));
+        }
+    }
 }
 
 /// A line under a tile, cut short to the tile's width: a label asks for
@@ -537,6 +858,12 @@ pub fn loading_rows(titles: &[&str]) -> Vec<gtk::Box> {
 /// A poster-sized blank for an item whose page has not loaded yet.
 pub fn placeholder_card() -> gtk::Widget {
     crate::perf::count(|c| c.placeholders += 1);
+    blank_card()
+}
+
+/// [`placeholder_card`], not counted: a [`GridCard`] makes its one blank
+/// once and counts each time it shows it.
+fn blank_card() -> gtk::Widget {
     let tile = gtk::Box::builder()
         .width_request(PORTRAIT.0)
         .height_request(PORTRAIT.1)
@@ -557,10 +884,18 @@ pub(crate) fn card(
     width: i32,
     open: &Open,
 ) -> gtk::Widget {
+    let button = card_button(tile, caption, width);
+    let (item, open) = (item.clone(), open.clone());
+    button.connect_clicked(move |_| open(item.clone()));
+    button.upcast()
+}
+
+/// A card's button, over a tile and a caption, that does nothing yet.
+fn card_button(tile: &gtk::Overlay, caption: &gtk::Box, width: i32) -> gtk::Button {
     let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
     body.append(tile);
     body.append(caption);
-    let button = gtk::Button::builder()
+    gtk::Button::builder()
         .child(&body)
         .width_request(width)
         .halign(gtk::Align::Start)
@@ -568,10 +903,7 @@ pub(crate) fn card(
         // Every card lifts on hover: Continue watching, posters in rows
         // and in library grids alike.
         .css_classes(["card-button", "flat", "lift"])
-        .build();
-    let (item, open) = (item.clone(), open.clone());
-    button.connect_clicked(move |_| open(item.clone()));
-    button.upcast()
+        .build()
 }
 
 /// A Continue watching card's menu: mark watched, or reset the progress;
@@ -851,18 +1183,7 @@ pub fn lazy_context_menu(widget: &gtk::Widget, build: impl Fn() -> gtk::Popover 
 /// `popover` as `widget`'s menu: its child, marking it while open.
 fn attach_menu(widget: &gtk::Widget, popover: &gtk::Popover) {
     popover.set_parent(widget);
-    {
-        let widget = widget.downgrade();
-        popover.connect_visible_notify(move |popover| {
-            if let Some(widget) = widget.upgrade() {
-                if popover.is_visible() {
-                    widget.add_css_class("menu-open");
-                } else {
-                    widget.remove_css_class("menu-open");
-                }
-            }
-        });
-    }
+    mark_menu_open(widget, popover);
     // The popover is the widget's child, and goes when the widget does.
     {
         let popover = popover.clone();
@@ -870,50 +1191,79 @@ fn attach_menu(widget: &gtk::Widget, popover: &gtk::Popover) {
     }
 }
 
+/// Marks `widget` while its menu `popover` shows: a card stays lifted.
+fn mark_menu_open(widget: &gtk::Widget, popover: &gtk::Popover) {
+    let widget = widget.downgrade();
+    popover.connect_visible_notify(move |popover| {
+        if let Some(widget) = widget.upgrade() {
+            if popover.is_visible() {
+                widget.add_css_class("menu-open");
+            } else {
+                widget.remove_css_class("menu-open");
+            }
+        }
+    });
+}
+
 /// Opens the popover `menu` gives for `widget` where it is right-clicked
-/// or long-pressed.
+/// or long-pressed. A right-click with no menu to open is left to others.
 fn menu_gestures(
     widget: &gtk::Widget,
     menu: impl Fn(&gtk::Widget) -> Option<gtk::Popover> + 'static,
 ) {
     let open_at = {
         let (widget, menu) = (widget.downgrade(), Rc::new(menu));
-        move |x: f64, y: f64| {
+        move |x: f64, y: f64| -> bool {
             let Some(popover) = widget.upgrade().and_then(|widget| menu(&widget)) else {
-                return;
+                return false;
             };
             popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
             popover.popup();
+            true
         }
     };
     let right_click = gtk::GestureClick::builder().button(3).build();
     {
         let open_at = open_at.clone();
         right_click.connect_pressed(move |gesture, _, x, y| {
-            gesture.set_state(gtk::EventSequenceState::Claimed);
-            open_at(x, y);
+            if open_at(x, y) {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            }
         });
     }
     widget.add_controller(right_click);
     let long_press = gtk::GestureLongPress::builder().touch_only(true).build();
-    long_press.connect_pressed(move |_, x, y| open_at(x, y));
+    long_press.connect_pressed(move |_, x, y| {
+        open_at(x, y);
+    });
     widget.add_controller(long_press);
 }
 
 /// A placeholder tile in a hue picked from the item's ID, so an item keeps
 /// its colour from one screen to the next.
-pub fn tile(id: &MediaId, title: &str, shape: &str, (width, height): (i32, i32)) -> gtk::Overlay {
-    let mut hasher = DefaultHasher::new();
-    id.hash(&mut hasher);
-    let hue = TILE_HUES[(hasher.finish() % TILE_HUES.len() as u64) as usize];
+pub fn tile(id: &MediaId, title: &str, shape: &str, size: (i32, i32)) -> gtk::Overlay {
+    let parts = tile_parts(shape, hue_of(id), size);
+    parts.title.set_label(title);
+    parts.overlay.add_overlay(&parts.title);
+    parts.overlay
+}
 
+/// A [`tile`]'s widgets, its title not yet laid over it.
+struct TileParts {
+    overlay: gtk::Overlay,
+    background: gtk::Box,
+    title: gtk::Label,
+}
+
+/// A tile's placeholder in `hue` under an untitled title label: what
+/// [`tile`] makes, and a [`GridCard`] makes once and fills again.
+fn tile_parts(shape: &str, hue: &str, (width, height): (i32, i32)) -> TileParts {
     let background = gtk::Box::builder()
         .width_request(width)
         .height_request(height)
         .css_classes(["tile", shape, hue])
         .build();
     let label = gtk::Label::builder()
-        .label(title)
         .wrap(true)
         .xalign(0.0)
         .halign(gtk::Align::Start)
@@ -930,8 +1280,11 @@ pub fn tile(id: &MediaId, title: &str, shape: &str, (width, height): (i32, i32))
         .css_classes([shape])
         .overflow(gtk::Overflow::Hidden)
         .build();
-    overlay.add_overlay(&label);
-    overlay
+    TileParts {
+        overlay,
+        background,
+        title: label,
+    }
 }
 
 /// What a card shows of an item.
@@ -1200,7 +1553,7 @@ mod tests {
             shows: Default::default(),
         };
         let film = spoolframe_linux_core::mock::movie("12", "Fargo");
-        assert!(!has_popover(&grid_card(&film, &cards, false)));
+        assert!(!has_popover(&grid_card(&film, &cards, false).0));
     }
 
     /// A meta library's grid past Home mixes servers: a paired server's
@@ -1239,8 +1592,11 @@ mod tests {
         };
         film.id = MediaId::federated("bob", &id(MediaKind::Movie, "12")).unwrap();
         let item = Item::Movie(film);
-        assert!(has_class(&grid_card(&item, &cards, true), "server-badge"));
-        assert!(!has_class(&grid_card(&item, &cards, false), "server-badge"));
+        assert!(has_class(&grid_card(&item, &cards, true).0, "server-badge"));
+        assert!(!has_class(
+            &grid_card(&item, &cards, false).0,
+            "server-badge"
+        ));
     }
 
     #[test]

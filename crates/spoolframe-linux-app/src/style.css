@@ -208,6 +208,10 @@ windowcontrols > button:hover > image {
 .tile-pink { background-color: var(--accent-pink); }
 .tile-purple { background-color: var(--accent-purple); }
 
+/* A tile with its image drawn (artwork.rs, PAINTED): its colour does not
+   show at the corners round the picture. Two classes: it wins over a hue's. */
+.tile.tile-painted { background-color: transparent; }
+
 /* A progress strip along a tile's bottom edge. */
 .tile-progress trough {
   min-height: 4px;

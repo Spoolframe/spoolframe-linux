@@ -521,6 +521,7 @@ impl Cache {
             plain,
             choices: self.choices.clone(),
             holder: self.shown.clone(),
+            grid: Rc::default(),
         };
         present(base, values, choice, first_time).await
     }
@@ -538,7 +539,13 @@ struct Base {
     plain: Rc<Pages>,
     choices: Choices,
     holder: Holder,
+    /// The one grid its pages show, kept across scopes, sorts and filters
+    /// ([`View::grid_for`]); made the first time.
+    grid: KeptGrid,
 }
+
+/// A library's kept grid and what it shows, once made.
+type KeptGrid = Rc<RefCell<Option<(gtk::GridView, Rc<Shown>)>>>;
 
 /// What [`values_in`] hands back: the values, and when they were ready.
 type Values = tokio::task::JoinHandle<(Result<ItemFilterValues, BackendError>, std::time::Instant)>;
@@ -1035,15 +1042,26 @@ impl View {
     fn plain(&self) {
         self.count(None);
         self.offline(&self.shared.base.plain.offline.borrow());
-        self.put(
-            grid(
-                &self.shared.base.plain,
-                self.shared.base.cards.clone(),
-                false,
-                self.shared.base.slots.scroller.width(),
-            )
-            .upcast(),
-        );
+        self.put(self.grid_for(&self.shared.base.plain, false).upcast());
+    }
+
+    /// The library's grid showing `pages`, their paired servers' items
+    /// badged with `servers`: the one made for this library before, its
+    /// cards bound again in place, or a new one.
+    fn grid_for(&self, pages: &Rc<Pages>, servers: bool) -> gtk::GridView {
+        let base = &self.shared.base;
+        if let Some((grid, shown)) = base.grid.borrow().as_ref() {
+            shown.show(pages, servers);
+            // A new list starts at its top.
+            if let Some(adjustment) = grid.vadjustment() {
+                adjustment.set_value(0.0);
+            }
+            return grid.clone();
+        }
+        let (grid, shown) = kept_grid(base.cards.clone(), base.slots.scroller.width());
+        shown.show(pages, servers);
+        base.grid.replace(Some((grid.clone(), shown)));
+        grid
     }
 
     /// While a change is on its way, the grid showing is dimmed and takes
@@ -1137,8 +1155,7 @@ impl View {
                 // Past Home the grid mixes servers: each paired one's
                 // items are badged.
                 let servers = self.choice.borrow().scope() != MetaScope::Home;
-                let width = self.shared.base.slots.scroller.width();
-                self.put(grid(&pages, self.shared.base.cards.clone(), servers, width).upcast());
+                self.put(self.grid_for(&pages, servers).upcast());
                 None
             }
             First::Nothing(offline) => {
@@ -1187,6 +1204,10 @@ impl View {
             attach_art = Empty,
         );
         span.in_scope(|| {
+            if scroller.child().as_ref() == Some(&widget) {
+                // The kept grid, its cards bound again already.
+                return;
+            }
             let started = std::time::Instant::now();
             // Kept until the main loop is idle: its last reference going
             // disposes a grid's few hundred cards, which the new grid's
@@ -2069,70 +2090,406 @@ fn fit_to_width(grid: &gtk::GridView) {
 /// A grid over `pages`; their items fill in as they arrive, a paired
 /// server's badged with `servers`. `width` is the scroller's, to build no
 /// more cards than its columns need ([`fit_columns`]).
+#[cfg(test)]
+fn grid(pages: &Rc<Pages>, cards: Rc<Cards>, servers: bool, width: i32) -> gtk::GridView {
+    let (grid, shown) = kept_grid(cards, width);
+    shown.show(pages, servers);
+    grid
+}
+
+/// A grid to be kept, and what its cards are bound from ([`Shown::show`]).
 #[tracing::instrument(
     target = "spoolframe_perf",
     level = "trace",
     name = "library.grid",
     skip_all,
-    fields(items = pages.store.n_items(), servers, columns = Empty)
+    fields(columns = Empty)
 )]
-fn grid(pages: &Rc<Pages>, cards: Rc<Cards>, servers: bool, width: i32) -> gtk::GridView {
-    let store = pages.store.clone();
-    let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, item| {
-        perf::count(|c| c.setup += 1);
-        let item = item.downcast_ref::<gtk::ListItem>().expect("a list item");
-        item.set_child(Some(&adw::Bin::new()));
-        // The card inside is a button; the list item itself is not.
-        item.set_activatable(false);
+fn kept_grid(cards: Rc<Cards>, width: i32) -> (gtk::GridView, Rc<Shown>) {
+    let shown = Rc::new(Shown {
+        pages: RefCell::default(),
+        servers: std::cell::Cell::new(false),
+        cards,
+        nearing: Nearing::new(),
+        shells: RefCell::default(),
+        bound: RefCell::default(),
+        mirror: RefCell::default(),
+        slots: gio::ListStore::new::<glib::BoxedAnyObject>(),
     });
+    let factory = gtk::SignalListItemFactory::new();
     {
-        let pages = pages.clone();
-        factory.connect_bind(move |_, item| {
-            let started = std::time::Instant::now();
+        let shown = Rc::downgrade(&shown);
+        factory.connect_setup(move |_, item| {
+            perf::count(|c| c.setup += 1);
             let item = item.downcast_ref::<gtk::ListItem>().expect("a list item");
-            let Some(bin) = item.child().and_downcast::<adw::Bin>() else {
-                return;
-            };
-            let Some(cell) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
-                return;
-            };
-            let card = match &*cell.borrow::<Cell>() {
-                Some(media) => views::grid_card(media, &cards, servers),
-                None => {
-                    pages.want(item.position());
-                    views::placeholder_card()
-                }
-            };
-            bin.set_child(Some(&card));
-            perf::count(|c| {
-                c.bind += 1;
-                c.bind_us += perf::micros(started.elapsed());
-            });
+            let card = views::GridCard::new();
+            item.set_child(Some(card.widget()));
+            // The card inside is a button; the list item itself is not.
+            item.set_activatable(false);
+            if let Some(shown) = shown.upgrade() {
+                shown.shells.borrow_mut().insert(item.clone(), card);
+            }
         });
     }
-    factory.connect_unbind(|_, item| {
-        perf::count(|c| c.unbind += 1);
-        let item = item.downcast_ref::<gtk::ListItem>().expect("a list item");
-        if let Some(bin) = item.child().and_downcast::<adw::Bin>() {
-            bin.set_child(gtk::Widget::NONE);
-        }
-    });
-
+    {
+        let shown = Rc::downgrade(&shown);
+        factory.connect_teardown(move |_, item| {
+            let item = item.downcast_ref::<gtk::ListItem>().expect("a list item");
+            if let Some(shown) = shown.upgrade() {
+                shown.shells.borrow_mut().remove(item);
+            }
+        });
+    }
+    {
+        let shown = shown.clone();
+        factory.connect_bind(move |_, item| {
+            shown.bind(item.downcast_ref::<gtk::ListItem>().expect("a list item"));
+        });
+    }
+    {
+        let shown = shown.clone();
+        factory.connect_unbind(move |_, item| {
+            shown.unbind(item.downcast_ref::<gtk::ListItem>().expect("a list item"));
+        });
+    }
     let columns = perf::experiments()
         .max_columns
         .or(fit_columns(width))
         .unwrap_or(MAX_COLUMNS);
     tracing::Span::current().record("columns", columns);
     let grid = gtk::GridView::builder()
-        .model(&gtk::NoSelection::new(Some(store)))
+        .model(&gtk::NoSelection::new(Some(shown.slots.clone())))
         .factory(&factory)
         .max_columns(columns)
         .min_columns(1)
         .css_classes(["library-grid"])
         .build();
     fit_to_width(&grid);
-    grid
+    shown.nearing.watch(&grid);
+    (grid, shown)
+}
+
+/// What a kept grid shows: one slot per position, each holding the shown
+/// pages' cell there (a `BoxedAnyObject` of [`Cell`]). GTK makes a card
+/// again whenever its item object changes, a few hundred for a new list;
+/// the slots stay, and a change binds again in place only the cards bound.
+struct Shown {
+    pages: RefCell<Option<Rc<Pages>>>,
+    servers: std::cell::Cell<bool>,
+    cards: Rc<Cards>,
+    nearing: Rc<Nearing>,
+    /// Each list item's card, made once in `setup` and filled on each
+    /// bind: made again on each, cards were most of a grid's main-thread
+    /// time, in styling them and disposing of them.
+    shells: RefCell<HashMap<gtk::ListItem, views::GridCard>>,
+    /// The list items bound, by position.
+    bound: RefCell<HashMap<u32, glib::WeakRef<gtk::ListItem>>>,
+    /// The shown pages' store, and the handler that follows it.
+    mirror: RefCell<Option<(gio::ListStore, glib::SignalHandlerId)>>,
+    slots: gio::ListStore,
+}
+
+impl Shown {
+    /// Shows `pages` from now on, and follows their pages filling in.
+    fn show(self: &Rc<Self>, pages: &Rc<Pages>, servers: bool) {
+        if let Some((store, id)) = self.mirror.borrow_mut().take() {
+            store.disconnect(id);
+        }
+        self.pages.replace(Some(pages.clone()));
+        self.servers.set(servers);
+        self.follow(&pages.store);
+        let shown = Rc::downgrade(self);
+        let id = pages
+            .store
+            .connect_items_changed(move |store, position, removed, added| {
+                let Some(shown) = shown.upgrade() else {
+                    return;
+                };
+                if removed == added {
+                    // A page filled in.
+                    shown.point(store, position..position + added);
+                    shown.bind_again(position..position + added);
+                } else {
+                    shown.follow(store);
+                }
+            });
+        self.mirror.replace(Some((pages.store.clone(), id)));
+    }
+
+    /// The slots as long as `store`, each holding its cell; the cards
+    /// bound, bound again.
+    fn follow(&self, store: &gio::ListStore) {
+        let (now, total) = (self.slots.n_items(), store.n_items());
+        let common = now.min(total);
+        self.point(store, 0..common);
+        if total > now {
+            let more: Vec<glib::BoxedAnyObject> = (now..total)
+                .filter_map(|position| store.item(position))
+                .map(glib::BoxedAnyObject::new)
+                .collect();
+            self.slots.splice(now, 0, &more);
+        } else if total < now {
+            self.slots
+                .splice(total, now - total, &[] as &[glib::BoxedAnyObject]);
+        }
+        self.bind_again(0..common);
+    }
+
+    /// The slots in `positions` hold `store`'s cells there.
+    fn point(&self, store: &gio::ListStore, positions: std::ops::Range<u32>) {
+        for position in positions {
+            if let (Some(slot), Some(cell)) = (
+                self.slots
+                    .item(position)
+                    .and_downcast::<glib::BoxedAnyObject>(),
+                store.item(position),
+            ) {
+                *slot.borrow_mut::<glib::Object>() = cell;
+            }
+        }
+    }
+
+    /// Binds again the cards bound in `positions`.
+    fn bind_again(&self, positions: std::ops::Range<u32>) {
+        let items: Vec<gtk::ListItem> = self
+            .bound
+            .borrow()
+            .iter()
+            .filter(|(position, _)| positions.contains(*position))
+            .filter_map(|(_, item)| item.upgrade())
+            .collect();
+        for item in items {
+            self.bind(&item);
+        }
+    }
+
+    fn bind(&self, item: &gtk::ListItem) {
+        let started = std::time::Instant::now();
+        let Some(cell) = item
+            .item()
+            .and_downcast::<glib::BoxedAnyObject>()
+            .and_then(|slot| {
+                slot.borrow::<glib::Object>()
+                    .clone()
+                    .downcast::<glib::BoxedAnyObject>()
+                    .ok()
+            })
+        else {
+            return;
+        };
+        let media = cell.borrow::<Cell>();
+        if media.is_none()
+            && let Some(pages) = self.pages.borrow().as_ref()
+        {
+            pages.want(item.position());
+        }
+        let shells = self.shells.borrow();
+        let Some(card) = shells.get(item) else {
+            return;
+        };
+        // The card GTK made for this place, filled again: no new widgets.
+        if let Some(later) = card.fill(media.as_ref(), &self.cards, self.servers.get()) {
+            self.nearing.add(card.card(), later);
+        }
+        drop((shells, media));
+        self.bound
+            .borrow_mut()
+            .insert(item.position(), item.downgrade());
+        perf::count(|c| {
+            c.bind += 1;
+            c.bind_us += perf::micros(started.elapsed());
+        });
+    }
+
+    fn unbind(&self, item: &gtk::ListItem) {
+        perf::count(|c| c.unbind += 1);
+        let mut bound = self.bound.borrow_mut();
+        if bound
+            .get(&item.position())
+            .and_then(|i| i.upgrade())
+            .as_ref()
+            == Some(item)
+        {
+            bound.remove(&item.position());
+        }
+        drop(bound);
+        if let Some(card) = self.shells.borrow().get(item) {
+            card.clear();
+        }
+    }
+}
+
+/// Cards' artwork put off until the card nears the screen: GTK builds a
+/// grid's cards some 30 rows deep, a few of them on it. Asked for once a
+/// card is within a screen of the visible part, looked at after each
+/// layout that bound cards and as the grid scrolls; a card gone first
+/// asks for nothing.
+struct Nearing {
+    /// Each card's artwork to ask for, once each: a card filled again
+    /// waits for its new item's alone. Keyed by the card's address too, to
+    /// find it without upgrading every weak reference.
+    waiting: RefCell<Vec<(usize, glib::WeakRef<gtk::Widget>, views::LaterArt)>>,
+    /// Whether a look is already queued.
+    queued: std::cell::Cell<bool>,
+    /// Looks again in a row for cards not placed yet ([`UNPLACED_LOOKS`]).
+    unplaced_looks: std::cell::Cell<u8>,
+    grid: glib::WeakRef<gtk::GridView>,
+}
+
+/// Frames looked at in a row while bound cards are not placed: GTK keeps
+/// some built and never placed while off the screen, which would otherwise
+/// be looked at on every frame.
+const UNPLACED_LOOKS: u8 = 4;
+
+impl Nearing {
+    fn new() -> Rc<Self> {
+        Rc::new(Self {
+            waiting: RefCell::default(),
+            queued: std::cell::Cell::new(false),
+            unplaced_looks: std::cell::Cell::new(0),
+            grid: glib::WeakRef::new(),
+        })
+    }
+
+    fn add(self: &Rc<Self>, card: &gtk::Widget, later: views::LaterArt) {
+        let key = card.as_ptr() as usize;
+        {
+            let mut waiting = self.waiting.borrow_mut();
+            match waiting.iter_mut().find(|(k, _, _)| *k == key) {
+                // The card's item before asks for nothing now: replaced.
+                Some(entry) => *entry = (key, card.downgrade(), later),
+                None => waiting.push((key, card.downgrade(), later)),
+            }
+        }
+        self.unplaced_looks.set(0);
+        self.queue();
+    }
+
+    /// Looks once the next frame is painted: its layout has placed the
+    /// cards bound before or during it. Before the grid is shown it has no
+    /// frame clock: it looks when shown ([`Self::watch`]).
+    fn queue(self: &Rc<Self>) {
+        let Some(clock) = self
+            .grid
+            .upgrade()
+            .filter(|grid| grid.is_mapped())
+            .and_then(|grid| grid.frame_clock())
+        else {
+            return;
+        };
+        if self.queued.replace(true) {
+            return;
+        }
+        let handler: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::default();
+        let nearing = Rc::downgrade(self);
+        let id = {
+            let handler = handler.clone();
+            clock.connect_after_paint(move |clock| {
+                if let Some(id) = handler.borrow_mut().take() {
+                    clock.disconnect(id);
+                }
+                if let Some(nearing) = nearing.upgrade() {
+                    nearing.queued.set(false);
+                    nearing.ask_near();
+                }
+            })
+        };
+        handler.replace(Some(id));
+        clock.request_phase(gtk::gdk::FrameClockPhase::AFTER_PAINT);
+    }
+
+    /// Asks for the artwork of each waiting card within a screen of the
+    /// visible part; drops those of cards gone. A card not placed yet
+    /// waits for the next look.
+    fn ask_near(self: &Rc<Self>) {
+        let Some(grid) = self.grid.upgrade() else {
+            return;
+        };
+        let Some(scroller) = grid
+            .ancestor(gtk::ScrolledWindow::static_type())
+            .and_downcast::<gtk::ScrolledWindow>()
+        else {
+            return;
+        };
+        let screen = scroller.height() as f32;
+        let waiting = std::mem::take(&mut *self.waiting.borrow_mut());
+        let mut still = Vec::with_capacity(waiting.len());
+        let mut due = Vec::new();
+        let mut unplaced = false;
+        for (key, card, later) in waiting {
+            let Some(widget) = card.upgrade() else {
+                continue;
+            };
+            if widget.height() == 0 {
+                unplaced = true;
+                still.push((key, card, later));
+                continue;
+            }
+            let near = widget
+                .compute_bounds(&scroller)
+                .is_some_and(|b| b.y() + b.height() > -screen && b.y() < 2.0 * screen);
+            if near {
+                due.push(later);
+            } else {
+                still.push((key, card, later));
+            }
+        }
+        self.waiting.borrow_mut().extend(still);
+        // Placed by a layout to come; asked for then. Not again when only
+        // far cards wait: the next scroll or bind looks again.
+        if unplaced && self.unplaced_looks.get() < UNPLACED_LOOKS {
+            self.unplaced_looks.set(self.unplaced_looks.get() + 1);
+            self.queue();
+        }
+        // Asked for outside the borrow: a texture kept paints at once.
+        for later in due {
+            later();
+        }
+    }
+
+    /// Looks again as `grid` scrolls, in its scroller.
+    fn watch(self: &Rc<Self>, grid: &gtk::GridView) {
+        self.grid.set(Some(grid));
+        type Watch = Rc<RefCell<Option<(gtk::Adjustment, glib::SignalHandlerId)>>>;
+        let watch: Watch = Rc::default();
+        let unwatch = |watch: &Watch| {
+            if let Some((adjustment, id)) = watch.borrow_mut().take() {
+                adjustment.disconnect(id);
+            }
+        };
+        {
+            let watch = watch.clone();
+            let nearing = Rc::downgrade(self);
+            grid.connect_vadjustment_notify(move |grid| {
+                unwatch(&watch);
+                let Some(adjustment) = grid.vadjustment() else {
+                    return;
+                };
+                let nearing = nearing.clone();
+                let id = adjustment.connect_value_changed(move |_| {
+                    if let Some(nearing) = nearing.upgrade() {
+                        nearing.queue();
+                    }
+                });
+                watch.replace(Some((adjustment, id)));
+            });
+        }
+        // Cards are bound before the grid is shown.
+        {
+            let nearing = Rc::downgrade(self);
+            grid.connect_map(move |_| {
+                if let Some(nearing) = nearing.upgrade() {
+                    nearing.queue();
+                }
+            });
+        }
+        // The grid holds the cards' wait: dropped with it.
+        let nearing = self.clone();
+        grid.connect_destroy(move |_| {
+            unwatch(&watch);
+            nearing.waiting.borrow_mut().clear();
+        });
+    }
 }
 
 #[cfg(test)]
@@ -2880,6 +3237,279 @@ mod tests {
         assert!(
             built > 0 && built <= columns * 34,
             "{built} cards for {columns} columns at {width}px"
+        );
+    }
+
+    /// GTK builds cards rows past the screen; their posters are asked for
+    /// only near it, and the rest as the grid scrolls to them.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn posters_are_asked_for_near_the_screen_only() {
+        use spoolframe_linux_core::backend::ServerKey;
+        use spoolframe_types::{Artwork, ArtworkId, ArtworkKind};
+        gtk::init().unwrap();
+        adw::init().unwrap();
+        let pages = Rc::new(pages());
+        pages.resize(600);
+        let films = (0..600)
+            .map(|n| {
+                let mut film = movie(&n.to_string(), &format!("Film {n}"));
+                if let Item::Movie(m) = &mut film {
+                    m.artwork = vec![Artwork {
+                        id: ArtworkId::new(
+                            spoolframe_types::Namespace::Preview,
+                            format!("poster{n}"),
+                        )
+                        .unwrap(),
+                        kind: ArtworkKind::Poster,
+                    }];
+                }
+                film
+            })
+            .collect();
+        pages.fill(0, films);
+        let mut cards = Rc::into_inner(no_cards()).unwrap();
+        cards.art = Some(crate::artwork::Art::new(
+            pages.session.clone(),
+            ServerKey("test".into()),
+            None,
+        ));
+        let scroller = gtk::ScrolledWindow::new();
+        let window = gtk::Window::builder()
+            .default_width(1280)
+            .default_height(800)
+            .child(&scroller)
+            .build();
+        window.present();
+        crate::ui_test::spin_until(std::time::Duration::from_secs(2), || scroller.width() > 0);
+        let before = perf::counts();
+        let grid = grid(&pages, Rc::new(cards), false, scroller.width());
+        scroller.set_child(Some(&grid));
+        // Laid out (slowly, on a headless display), then looked at.
+        crate::ui_test::spin_until(std::time::Duration::from_secs(10), || grid.height() > 0);
+        crate::ui_test::spin_until(std::time::Duration::from_millis(500), || false);
+        let first = perf::counts().since(before);
+        let adjustment = scroller.vadjustment();
+        adjustment.set_value(adjustment.upper());
+        let scrolled = || perf::counts().since(before).art_requested;
+        crate::ui_test::spin_until(std::time::Duration::from_secs(10), || {
+            scrolled() > first.art_requested
+        });
+        let scrolled = scrolled();
+        window.destroy();
+        assert!(
+            first.art_requested > 0
+                && first.art_requested * 2 < first.cards
+                && scrolled > first.art_requested,
+            "{} asked of {} cards, {scrolled} after scrolling",
+            first.art_requested,
+            first.cards
+        );
+    }
+
+    /// Another list in the kept grid binds its cards again in place: GTK
+    /// makes no new ones, and the slots hold the new list's items.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_kept_grid_shows_another_list_without_new_cards() {
+        gtk::init().unwrap();
+        adw::init().unwrap();
+        let make = |tag: &str| {
+            let pages = Rc::new(pages());
+            pages.resize(300);
+            let films = (0..300)
+                .map(|n| movie(&format!("{tag}{n}"), &format!("Film {n}")))
+                .collect();
+            pages.fill(0, films);
+            pages
+        };
+        let (first, second) = (make("a"), make("b"));
+        let scroller = gtk::ScrolledWindow::new();
+        let window = gtk::Window::builder()
+            .default_width(1280)
+            .default_height(800)
+            .child(&scroller)
+            .build();
+        window.present();
+        crate::ui_test::spin_until(std::time::Duration::from_secs(2), || scroller.width() > 0);
+        let (grid, shown) = kept_grid(no_cards(), scroller.width());
+        shown.show(&first, false);
+        scroller.set_child(Some(&grid));
+        crate::ui_test::spin_until(std::time::Duration::from_secs(10), || grid.height() > 0);
+        let before = perf::counts();
+        shown.show(&second, false);
+        crate::ui_test::spin_until(std::time::Duration::from_millis(500), || false);
+        let did = perf::counts().since(before);
+        let slot = shown
+            .slots
+            .item(0)
+            .and_downcast::<glib::BoxedAnyObject>()
+            .unwrap();
+        let holds_second = *slot.borrow::<glib::Object>() == second.store.item(0).unwrap();
+        window.destroy();
+        assert_eq!((did.setup, did.bind > 0, holds_second), (0, true, true));
+    }
+
+    /// The first widget at or under `widget` with `class`, depth first.
+    fn with_class(widget: &gtk::Widget, class: &str) -> Option<gtk::Widget> {
+        if widget.has_css_class(class) {
+            return Some(widget.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            if let Some(found) = with_class(&c, class) {
+                return Some(found);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+
+    /// `count` films keyed `tag`, titled `title` and their number, each
+    /// with a poster of its own when `posters`.
+    fn films_tagged(tag: &str, title: &str, count: u32, posters: bool) -> Rc<Pages> {
+        use spoolframe_types::{Artwork, ArtworkId, ArtworkKind};
+        let pages = Rc::new(pages());
+        pages.resize(count);
+        let films = (0..count)
+            .map(|n| {
+                let mut film = movie(&format!("{tag}{n}"), &format!("{title} {n}"));
+                if let (true, Item::Movie(m)) = (posters, &mut film) {
+                    m.artwork = vec![Artwork {
+                        id: ArtworkId::new(
+                            spoolframe_types::Namespace::Preview,
+                            format!("{tag}-poster{n}"),
+                        )
+                        .unwrap(),
+                        kind: ArtworkKind::Poster,
+                    }];
+                }
+                film
+            })
+            .collect();
+        pages.fill(0, films);
+        pages
+    }
+
+    /// A window of the grid's usual size around a scroller, shown.
+    fn grid_window() -> (gtk::Window, gtk::ScrolledWindow) {
+        gtk::init().unwrap();
+        adw::init().unwrap();
+        let scroller = gtk::ScrolledWindow::new();
+        let window = gtk::Window::builder()
+            .default_width(1280)
+            .default_height(800)
+            .child(&scroller)
+            .build();
+        window.present();
+        crate::ui_test::spin_until(std::time::Duration::from_secs(2), || scroller.width() > 0);
+        (window, scroller)
+    }
+
+    /// The card a kept grid shows at `position`.
+    fn card_at(shown: &Shown, position: u32) -> gtk::Widget {
+        let item = shown.bound.borrow()[&position].upgrade().unwrap();
+        with_class(&item.child().unwrap(), "card-button").unwrap()
+    }
+
+    /// Another item bound in a card's place fills the card already there:
+    /// the same widget, with the new item's caption.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_card_bound_again_is_filled_in_place() {
+        let (window, scroller) = grid_window();
+        let (grid, shown) = kept_grid(no_cards(), scroller.width());
+        shown.show(&films_tagged("a", "Film", 300, false), false);
+        scroller.set_child(Some(&grid));
+        crate::ui_test::spin_until(std::time::Duration::from_secs(10), || grid.height() > 0);
+        let before = card_at(&shown, 0);
+        shown.show(&films_tagged("b", "Other", 300, false), false);
+        crate::ui_test::spin_until(std::time::Duration::from_millis(300), || false);
+        let after = card_at(&shown, 0);
+        let caption = with_class(&after, "card-caption")
+            .and_downcast::<gtk::Label>()
+            .unwrap()
+            .label();
+        window.destroy();
+        assert_eq!((before == after, caption.as_str()), (true, "Other 0"));
+    }
+
+    /// Whether any card under `widget` shows a painted picture.
+    fn painted(widget: &gtk::Widget) -> bool {
+        if let Some(picture) = widget.downcast_ref::<gtk::Picture>()
+            && picture.is_visible()
+            && picture.paintable().is_some()
+        {
+            return true;
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            if painted(&c) {
+                return true;
+            }
+            child = c.next_sibling();
+        }
+        false
+    }
+
+    /// Cards whose posters are images served by a mock server.
+    fn cards_with_art(server: &str) -> Rc<Cards> {
+        use spoolframe_linux_core::backend::ServerKey;
+        let mut cards = Rc::into_inner(no_cards()).unwrap();
+        let session = spoolframe_linux_core::mock::playback::MockPlayback::new(None, []);
+        cards.art = Some(crate::artwork::Art::new(
+            Arc::new(session),
+            ServerKey(server.into()),
+            None,
+        ));
+        Rc::new(cards)
+    }
+
+    /// A card filled again draws its new item's poster, in the picture it
+    /// kept.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_card_filled_again_draws_its_new_poster() {
+        let (window, scroller) = grid_window();
+        let (grid, shown) = kept_grid(cards_with_art("again"), scroller.width());
+        shown.show(&films_tagged("one", "Film", 300, false), false);
+        scroller.set_child(Some(&grid));
+        crate::ui_test::spin_until(std::time::Duration::from_secs(10), || grid.height() > 0);
+        let before = perf::counts();
+        shown.show(&films_tagged("two", "Other", 300, true), false);
+        let drawn = crate::ui_test::spin_until(std::time::Duration::from_secs(10), || {
+            perf::counts().since(before).art_painted > 0
+        });
+        let card = card_at(&shown, 0);
+        let shows = painted(&card);
+        window.destroy();
+        assert_eq!((drawn, shows), (true, true));
+    }
+
+    /// Posters still loading for a list the grid no longer shows are not
+    /// drawn on the cards now showing another, which has none.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_poster_loaded_after_its_card_moved_on_is_not_drawn() {
+        let (window, scroller) = grid_window();
+        let first = films_tagged("stale", "Film", 300, true);
+        let (grid, shown) = kept_grid(cards_with_art("stale"), scroller.width());
+        shown.show(&first, false);
+        scroller.set_child(Some(&grid));
+        let before = perf::counts();
+        // Moved on as soon as posters are asked for, before they come.
+        crate::ui_test::spin_until(std::time::Duration::from_secs(10), || {
+            perf::counts().since(before).art_requested > 0
+        });
+        shown.show(&films_tagged("plain", "Other", 300, false), false);
+        crate::ui_test::spin_until(std::time::Duration::from_secs(1), || false);
+        let did = perf::counts().since(before);
+        let drawn = painted(grid.upcast_ref());
+        window.destroy();
+        assert!(
+            did.art_requested > 0 && !drawn,
+            "{} asked, drawn: {drawn} {did:?}",
+            did.art_requested
         );
     }
 
