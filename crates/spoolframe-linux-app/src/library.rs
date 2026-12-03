@@ -20,7 +20,7 @@
 //! toast the first time in a session.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
@@ -41,8 +41,19 @@ use crate::perf::{self, Cause};
 use crate::saved_choices::SavedChoices;
 use crate::views::{self, Cards};
 
+// A span here that is a root of its own names `parent` (and
+// `follows_from`) before `target`: tracing-attributes 0.1.31 refuses
+// either after a `target` (its duplicate check reads the wrong argument).
+
 /// The scroller's class while a change is on its way ([`View::pending`]).
 const PENDING: &str = "library-pending";
+
+/// The root page shows something else in `scroller`: a change still on
+/// its way to a library page no longer dims it, nor keeps it from clicks.
+pub fn left(scroller: &gtk::ScrolledWindow) {
+    scroller.remove_css_class(PENDING);
+    scroller.set_can_target(true);
+}
 
 /// How many items a page asks for: the setting read at start-up
 /// ([`set_page_size`], Settings › Connection › Library), the default
@@ -98,8 +109,6 @@ impl Pages {
     /// to what asked (a scroll, a refresh behind an opened library): as a
     /// child it would hold that span open until the page came, and an
     /// interaction would seem to last as long as its background work.
-    /// `parent` and `follows_from` before `target`: tracing-attributes
-    /// 0.1.31 refuses either after a `target`.
     #[tracing::instrument(
         parent = None,
         follows_from = [tracing::Span::current().id()],
@@ -121,31 +130,27 @@ impl Pages {
         let session = self.session.clone();
         let id = self.library.id.clone();
         let request = self.request.clone();
-        let fetch = relm4::spawn(
-            perf::timed(async move {
-                browse::page(
-                    session.as_ref(),
-                    &id,
-                    request.as_ref(),
-                    page * page_size(),
-                    page_size(),
-                )
-                .await
-            })
-            .in_current_span(),
-        );
+        let fetch = perf::spawn_timed(async move {
+            browse::page(
+                session.as_ref(),
+                &id,
+                request.as_ref(),
+                page * page_size(),
+                page_size(),
+            )
+            .await
+        });
         let pages = Rc::downgrade(self);
         glib::spawn_future_local(
             async move {
-                let result = fetch.await;
+                let result = fetch.output().await;
                 let span = tracing::Span::current();
                 let Some(pages) = pages.upgrade() else {
                     span.record("outcome", "gone");
                     return;
                 };
                 match result {
-                    Ok((Ok(fetched), done)) => {
-                        perf::delivered(done);
+                    Ok(Ok(fetched)) => {
                         span.record("returned", fetched.items.len());
                         span.record("total", fetched.total);
                         span.record("outcome", "ok");
@@ -153,14 +158,14 @@ impl Pages {
                         pages.fill(page * page_size(), fetched.items);
                         pages.offline.replace(fetched.unavailable_sources);
                     }
-                    Ok((Err(BackendError::InvalidInput(why)), _)) if pages.refused.is_some() => {
+                    Ok(Err(BackendError::InvalidInput(why))) if pages.refused.is_some() => {
                         span.record("outcome", "refused");
                         tracing::info!(why, page, "sorted library page refused");
                         if let Some(refused) = &pages.refused {
                             refused();
                         }
                     }
-                    Ok((Err(e), _)) => {
+                    Ok(Err(e)) => {
                         span.record("outcome", "error");
                         tracing::warn!(error = %e, page, "library page not loaded");
                         // Asked again when its items come into view again.
@@ -300,7 +305,10 @@ type Holder = Rc<RefCell<Option<Rc<View>>>>;
 /// comes back to one and what it offers is the same: its menus, pane
 /// and toggles are not made again. Only the library open's: opening
 /// another forgets them, and with them the pages' hold on each other.
-type Scoped = Rc<RefCell<Vec<(MetaScope, Rc<View>)>>>;
+type Scoped = Rc<ScopedViews>;
+
+/// The pages made in each scope ([`Scoped`]).
+type ScopedViews = RefCell<Vec<(MetaScope, Rc<View>)>>;
 
 impl Cache {
     /// The cache of `session`'s libraries, opening them as `choices` has
@@ -324,9 +332,6 @@ impl Cache {
 
     /// Fetches `library`'s first page in the background, if it has not
     /// been fetched yet.
-    // `parent` before `target`: tracing-attributes 0.1.31 refuses a
-    // `parent` that comes after a `target` (its duplicate check reads the
-    // wrong argument).
     #[tracing::instrument(
         parent = None,
         target = "spoolframe_perf",
@@ -372,14 +377,10 @@ impl Cache {
         span.record("cache", "miss");
         let first = {
             let (session, id) = (self.session.clone(), library.id.clone());
-            let (first, done) = relm4::spawn(
-                perf::timed(async move { session.items(&id, 0, page_size()).await })
-                    .in_current_span(),
-            )
-            .await
-            .map_err(|e| BackendError::Other(format!("the call did not finish: {e}")))?;
-            perf::delivered(done);
-            first?
+            perf::spawn_timed(async move { session.items(&id, 0, page_size()).await })
+                .output()
+                .await
+                .map_err(unfinished)??
         };
         span.record("returned", first.items.len());
         span.record("total", first.total);
@@ -404,16 +405,10 @@ impl Cache {
         Ok(pages)
     }
 
-    /// The SDK's re-read of `library`'s plain page at `offset` came back
-    /// different: that page is fetched again, if it was fetched before,
-    /// and gets the new value the SDK keeps.
     /// The libraries changed (sharing, P9-12): the library page showing
     /// reads its sorts and filters again and, if its sources or values
     /// changed, is made again from them, quietly; a chosen source no
     /// longer listed is dropped. Its Filters pane stays as open as it was.
-    // `parent` before `target`: tracing-attributes 0.1.31 refuses a
-    // `parent` that comes after a `target` (its duplicate check reads the
-    // wrong argument).
     #[tracing::instrument(
         parent = None,
         target = "spoolframe_perf",
@@ -437,7 +432,7 @@ impl Cache {
         let ticket = base.intent.get();
         glib::spawn_future_local(
             async move {
-                let values = loaded(values.await);
+                let values = loaded(values.output().await);
                 if values.is_none() || values == shown {
                     span.record("outcome", "unchanged");
                     return;
@@ -453,11 +448,14 @@ impl Cache {
                     return;
                 }
                 match present(base, values, choice, false, Some(ticket), None).await {
-                    Ok(()) => {
+                    Ok(true) => {
                         span.record("outcome", "rebuilt");
                         if let Some(view) = holder.borrow().as_ref() {
                             view.widgets.filters.set_active(open);
                         }
+                    }
+                    Ok(false) => {
+                        span.record("outcome", "stale");
                     }
                     Err(e) => {
                         span.record("outcome", "error");
@@ -469,9 +467,9 @@ impl Cache {
         );
     }
 
-    // `parent` before `target`: tracing-attributes 0.1.31 refuses a
-    // `parent` that comes after a `target` (its duplicate check reads the
-    // wrong argument).
+    /// The SDK's re-read of `library`'s plain page at `offset` came back
+    /// different: that page is fetched again, if it was fetched before,
+    /// and gets the new value the SDK keeps.
     #[tracing::instrument(
         parent = None,
         target = "spoolframe_perf",
@@ -515,7 +513,9 @@ impl Cache {
         let values = values_in(&self.session, &library.id, choice.filter.scope);
         // So is the sorted first page: the values only say whether the
         // library still offers it, which it mostly does.
-        let early = ask_early(&self.session, &library.id, &choice, None);
+        // Stopped as a later change's fetches are: it is this opening's.
+        let inflight = Inflight::default();
+        let early = ask_early(&self.session, &library.id, &choice, Some(&inflight));
         let kept = self.libraries.borrow().get(&key).cloned();
         tracing::Span::current().record("kept", kept.is_some());
         let plain = match kept {
@@ -523,9 +523,16 @@ impl Cache {
                 pages.refresh();
                 pages
             }
-            None => self.pages(library.clone()).await?,
+            None => match self.pages(library.clone()).await {
+                Ok(pages) => pages,
+                Err(e) => {
+                    // No page is made to show the early one in.
+                    stop(&inflight);
+                    return Err(e);
+                }
+            },
         };
-        let values = loaded(values.await);
+        let values = loaded(values.output().await);
         let first_time = self.opened.borrow_mut().insert(key);
         let base = Base {
             session: self.session.clone(),
@@ -536,13 +543,20 @@ impl Cache {
             choices: self.choices.clone(),
             holder: self.shown.clone(),
             grid: Rc::default(),
-            scoped: self.scoped.clone(),
+            scoped: Rc::downgrade(&self.scoped),
             intent: Rc::default(),
             desired: Rc::default(),
-            inflight: Rc::default(),
+            inflight,
         };
-        present(base, values, choice, first_time, None, early).await
+        present(base, values, choice, first_time, None, early)
+            .await
+            .map(|_| ())
     }
+}
+
+/// What a call that did not finish (stopped, or panicked) is told as.
+fn unfinished(e: impl std::fmt::Display) -> BackendError {
+    BackendError::Other(format!("the call did not finish: {e}"))
 }
 
 /// What every page of one library is made from, whatever its scope.
@@ -560,9 +574,12 @@ struct Base {
     /// The one grid its pages show, kept across scopes, sorts and filters
     /// ([`View::grid_for`]); made the first time.
     grid: KeptGrid,
-    scoped: Scoped,
+    /// The cache's pages by scope, held weakly: they hold this, and a
+    /// cache replaced lets go of the last library's grids and stores.
+    scoped: Weak<ScopedViews>,
     /// The changes asked for this opening, counted: an answer to one
-    /// overtaken by a later is dropped ([`View::choose`]).
+    /// overtaken by a later is dropped ([`View::choose`]). The one ticket
+    /// every answer is checked against ([`View::current`]).
     intent: Rc<std::cell::Cell<u64>>,
     /// The choice on its way and not yet shown, if one is.
     desired: Rc<RefCell<Option<Choice>>>,
@@ -578,26 +595,29 @@ impl Base {
     /// Stops the fetches for earlier changes: a later change's answer is
     /// the one waited for, and the server need not finish theirs.
     fn stop_inflight(&self) {
-        let handles: Vec<_> = self.inflight.borrow_mut().drain(..).collect();
-        let mut stopped = 0;
-        for handle in handles.iter().filter(|h| !h.is_finished()) {
-            handle.abort();
-            stopped += 1;
-        }
-        if stopped > 0 {
-            tracing::trace!(target: perf::TARGET, stopped, "library.stopped");
-        }
+        stop(&self.inflight);
     }
 
-    /// Whether this library's page still shows: the user did not go to
-    /// another place meanwhile.
+    /// Whether this opening's page still shows: the user did not go to
+    /// another place meanwhile, nor open another library (or this one
+    /// again) in its place.
     fn showing(&self) -> bool {
         self.holder.borrow().as_ref().is_some_and(|view| {
-            view.shown
-                .borrow()
-                .as_ref()
-                .is_some_and(|shown| holds(&self.slots.scroller, shown))
+            Rc::ptr_eq(&view.shared.base.grid, &self.grid) && view.shows_in(&self.slots.scroller)
         })
+    }
+}
+
+/// Stops `inflight`'s fetches not yet finished.
+fn stop(inflight: &Inflight) {
+    let handles: Vec<_> = inflight.borrow_mut().drain(..).collect();
+    let mut stopped = 0;
+    for handle in handles.iter().filter(|h| !h.is_finished()) {
+        handle.abort();
+        stopped += 1;
+    }
+    if stopped > 0 {
+        tracing::trace!(target: perf::TARGET, stopped, "library.stopped");
     }
 }
 
@@ -605,7 +625,7 @@ impl Base {
 type KeptGrid = Rc<RefCell<Option<(gtk::GridView, Rc<Shown>)>>>;
 
 /// What [`values_in`] hands back: the values, and when they were ready.
-type Values = tokio::task::JoinHandle<(Result<ItemFilterValues, BackendError>, std::time::Instant)>;
+type Values = perf::Spawned<Result<ItemFilterValues, BackendError>>;
 
 /// The scope to ask `library`'s values in: a meta library's always named
 /// (Home when none is chosen), as the SDK keeps `None` and Home apart and
@@ -627,29 +647,22 @@ fn values_in(session: &Arc<dyn Session>, library: &LibraryId, scope: Option<Meta
         scope = ?scope,
         sources = Empty,
     );
-    relm4::spawn(
-        perf::timed(async move {
+    span.in_scope(|| {
+        perf::spawn_timed(async move {
             let values = session.item_filter_values(&id, scope).await;
             if let Ok(values) = &values {
                 tracing::Span::current().record("sources", values.sources.len());
             }
             values
         })
-        .instrument(span),
-    )
+    })
 }
 
 /// The values, or `None` (logged) when they did not load.
 fn loaded(
-    values: Result<
-        (Result<ItemFilterValues, BackendError>, std::time::Instant),
-        tokio::task::JoinError,
-    >,
+    values: Result<Result<ItemFilterValues, BackendError>, tokio::task::JoinError>,
 ) -> Option<ItemFilterValues> {
-    if let Ok((_, done)) = &values {
-        perf::delivered(*done);
-    }
-    match values.map(|(values, _)| values) {
+    match values {
         Ok(Ok(values)) => Some(values),
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "library's sorts and filters not loaded");
@@ -665,7 +678,8 @@ fn loaded(
 /// Builds the page of `base`'s library for `choice` with `values`, and
 /// keeps it as the one showing. A source the values no longer list is
 /// dropped first. With `first_time`, a saved choice that comes back is
-/// told.
+/// told. False when, asked for with a `ticket`, it was stale and nothing
+/// was put in.
 #[tracing::instrument(
     target = "spoolframe_perf",
     level = "trace",
@@ -680,7 +694,7 @@ async fn present(
     first_time: bool,
     ticket: Option<u64>,
     early: Early,
-) -> Result<(), BackendError> {
+) -> Result<bool, BackendError> {
     if let Some(values) = &values {
         let before = choice.clone();
         choice.keep_listed_sources(values);
@@ -710,7 +724,7 @@ async fn present(
         && (base.intent.get() != ticket || !base.showing())
     {
         tracing::Span::current().record("stale", true);
-        return Ok(());
+        return Ok(false);
     }
     let greet = browse::greets(&choice, &plan, first_time);
     let holder = base.holder.clone();
@@ -721,13 +735,20 @@ async fn present(
     view.install();
     view.start(choice, first, greet);
     holder.replace(Some(view));
-    Ok(())
+    Ok(true)
 }
 
 /// The page made before in `scope` for this library, when what it offers
-/// is still `values`; else a new one, kept for next time.
+/// is still `values`; else a new one, kept for next time. With the cache
+/// gone, only made.
 fn scoped_view(base: Base, values: Option<ItemFilterValues>, scope: MetaScope) -> Rc<View> {
-    let scoped = base.scoped.clone();
+    let Some(scoped) = base.scoped.upgrade() else {
+        return View::new(Shared {
+            noun: browse::noun(base.library.kind),
+            base,
+            values,
+        });
+    };
     let mut scoped = scoped.borrow_mut();
     // Only this opening's: a library opened again is made afresh, its
     // grid and pages with it.
@@ -778,9 +799,7 @@ async fn early_or_now(early: Early, base: &Base, request: &Request) -> First {
     match early {
         Some((asked, first)) if asked == *request => {
             tracing::Span::current().record("early", true);
-            first.await.unwrap_or_else(|e| {
-                First::Failed(BackendError::Other(format!("the call did not finish: {e}")))
-            })
+            first.await.unwrap_or_else(|e| First::Failed(unfinished(e)))
         }
         _ => {
             sorted_first(
@@ -824,22 +843,16 @@ async fn sorted_first(
     inflight: Option<&Inflight>,
 ) -> First {
     let (session, id, request) = (session.clone(), library.clone(), request.clone());
-    let task = relm4::spawn(
-        perf::timed(
-            async move { browse::first(session.as_ref(), &id, &request, page_size()).await },
-        )
-        .in_current_span(),
-    );
+    let task = perf::spawn_timed(async move {
+        browse::first(session.as_ref(), &id, &request, page_size()).await
+    });
     if let Some(inflight) = inflight {
         inflight.borrow_mut().push(task.abort_handle());
     }
-    let first = match task.await {
-        Ok((first, done)) => {
-            perf::delivered(done);
-            first
-        }
-        Err(e) => First::Failed(BackendError::Other(format!("the call did not finish: {e}"))),
-    };
+    let first = task
+        .output()
+        .await
+        .unwrap_or_else(|e| First::Failed(unfinished(e)));
     let span = tracing::Span::current();
     match &first {
         First::Items(page) => {
@@ -897,8 +910,10 @@ pub struct View {
     /// Its toggles and menus at the header bar's end, made once.
     header: std::cell::OnceCell<gtk::Box>,
     choice: RefCell<Choice>,
-    /// Counts the loads; an answer to an older one is dropped.
-    generation: Rc<std::cell::Cell<u64>>,
+    /// Set while the page sets its own controls to what it shows
+    /// ([`View::sync`]): the handlers that sets off are the app's, and do
+    /// nothing ([`acting`]).
+    syncing: std::cell::Cell<bool>,
     /// What it put in the scroller last. A load's answer replaces it only
     /// while it is still there: the user has not gone elsewhere.
     shown: RefCell<Option<gtk::Widget>>,
@@ -970,7 +985,7 @@ impl View {
                 header: std::cell::OnceCell::new(),
                 shared,
                 choice: RefCell::new(Choice::default()),
-                generation: Rc::new(std::cell::Cell::new(0)),
+                syncing: std::cell::Cell::new(false),
                 shown: RefCell::new(None),
                 widgets,
                 #[cfg(test)]
@@ -1028,6 +1043,12 @@ impl View {
         if let Some(binding) = self.pane.take() {
             binding.unbind();
         }
+        self.stop_spinner();
+    }
+
+    /// The spinner by the count stops, as nothing is on its way to this
+    /// page any more.
+    fn stop_spinner(&self) {
         self.widgets.loading.set_visible(false);
         self.widgets.loading.set_spinning(false);
     }
@@ -1040,7 +1061,7 @@ impl View {
         self.sync();
         match (browse::plan(&choice, self.shared.values.as_ref()), first) {
             (Plan::Sorted(request), Some(first)) => {
-                if let Some(e) = self.show(request, first, self.generation.get()) {
+                if let Some(e) = self.show(request, first, self.shared.base.intent.get()) {
                     self.toast(&e.to_string());
                 }
             }
@@ -1067,25 +1088,11 @@ impl View {
         self.toasted.borrow_mut().push(text);
     }
 
-    /// Changes the choice by `edit`, and shows it if it changed. The page
-    /// setting its own controls to what it shows ([`View::sync`]) calls
-    /// here too, changing nothing: that is counted (`reentries`), and is
-    /// no interaction of the user's.
-    fn change(self: &Rc<Self>, cause: Cause, edit: impl FnOnce(&mut Choice)) {
-        let mut choice = self.choice.borrow().clone();
-        edit(&mut choice);
-        if perf::origin() == "programmatic" {
-            perf::count(|c| c.reentries += 1);
-            if choice == *self.choice.borrow() {
-                return;
-            }
-        }
-        self.change_to(cause, choice);
-    }
-
-    /// Changes the choice to `choice`, and shows it if it changed. One
-    /// call is one interaction: its span is the root of the work it sets
-    /// off, and ends with the last of it.
+    /// Changes the choice by `edit`, and shows it if it changed. One call
+    /// is one interaction: its span is the root of the work it sets off,
+    /// and ends with the last of it. While a change is on its way, `edit`
+    /// changes that one: a sort picked while another scope comes is a
+    /// sort in that scope.
     #[tracing::instrument(
         parent = None,
         target = "spoolframe_perf",
@@ -1105,13 +1112,17 @@ impl View {
             outcome = Empty,
         )
     )]
-    fn change_to(self: &Rc<Self>, cause: Cause, choice: Choice) {
+    fn change(self: &Rc<Self>, cause: Cause, edit: impl FnOnce(&mut Choice)) {
+        let desired = self.shared.base.desired.borrow().clone();
+        let mut choice = desired
+            .clone()
+            .unwrap_or_else(|| self.choice.borrow().clone());
+        edit(&mut choice);
         let span = tracing::Span::current();
         span.record("scope", tracing::field::debug(choice.scope()));
         span.record("sort", tracing::field::debug(choice.sort.key));
         span.record("descending", choice.sort.descending);
         span.record("filter_parts", browse::parts_in_use(&choice.filter));
-        let desired = self.shared.base.desired.borrow().clone();
         if choice == *self.choice.borrow() {
             if desired.is_some_and(|desired| desired != choice) {
                 // Back to what shows while another is on its way: that
@@ -1171,11 +1182,9 @@ impl View {
         level = "trace",
         name = "library.rescope",
         skip_all,
-        fields(generation = self.generation.get() + 1, outcome = Empty)
+        fields(generation = ticket, outcome = Empty)
     )]
     fn rescope(self: &Rc<Self>, choice: Choice, ticket: u64) {
-        // An answer still on its way to this page is dropped.
-        self.generation.set(self.generation.get() + 1);
         let base = self.shared.base.clone();
         let open = self.widgets.filters.is_active();
         let values = values_in(&base.session, &base.library.id, choice.filter.scope);
@@ -1189,17 +1198,29 @@ impl View {
         );
         let toasts = base.slots.toasts.clone();
         let base_intent = base.intent.clone();
+        let asker = Rc::downgrade(self);
         let interaction = perf::hold();
         glib::spawn_future_local(
             async move {
                 let _interaction = interaction;
                 let holder = base.holder.clone();
-                let values = loaded(values.await);
+                let values = loaded(values.output().await);
                 match present(base, values, choice, false, Some(ticket), early).await {
-                    Ok(()) => {
+                    Ok(true) => {
                         tracing::Span::current().record("outcome", "ok");
                         if let Some(view) = holder.borrow().as_ref() {
                             view.widgets.filters.set_active(open);
+                        }
+                    }
+                    Ok(false) => {
+                        tracing::Span::current().record("outcome", "stale");
+                        // Left for another place: nothing comes to the
+                        // page that asked. Overtaken, the later change
+                        // ends its spinner.
+                        if base_intent.get() == ticket
+                            && let Some(view) = asker.upgrade()
+                        {
+                            view.stop_spinner();
                         }
                     }
                     Err(_) if base_intent.get() != ticket => {
@@ -1230,11 +1251,11 @@ impl View {
         level = "trace",
         name = "library.load",
         skip_all,
-        fields(generation = self.generation.get() + 1, plan = Empty, outcome = Empty)
+        fields(generation = self.shared.base.intent.get(), plan = Empty, outcome = Empty)
     )]
     fn load(self: &Rc<Self>) {
-        let generation = self.generation.get() + 1;
-        self.generation.set(generation);
+        // The change asked for last ([`View::choose`]) is this one.
+        let ticket = self.shared.base.intent.get();
         let choice = self.choice.borrow().clone();
         let plan = browse::plan(&choice, self.shared.values.as_ref());
         tracing::Span::current().record("plan", plan_kind(&plan));
@@ -1259,12 +1280,16 @@ impl View {
                             span.record("outcome", "gone");
                             return;
                         };
-                        if !view.current(generation) {
+                        if !view.current(ticket) {
                             span.record("outcome", "stale");
+                            // Left for another place: see `rescope`.
+                            if view.shared.base.intent.get() == ticket {
+                                view.stop_spinner();
+                            }
                             return;
                         }
                         span.record("outcome", "shown");
-                        if let Some(e) = view.show(request, first, generation) {
+                        if let Some(e) = view.show(request, first, ticket) {
                             view.give_up();
                             span.record("outcome", "error");
                             tracing::warn!(error = %e, "sorted library not loaded");
@@ -1284,7 +1309,7 @@ impl View {
         name = "library.plain",
         skip_all
     )]
-    fn plain(&self) {
+    fn plain(self: &Rc<Self>) {
         self.count(None);
         self.offline(&self.shared.base.plain.offline.borrow());
         self.put(self.grid_for(&self.shared.base.plain, false).upcast());
@@ -1296,15 +1321,19 @@ impl View {
     fn grid_for(&self, pages: &Rc<Pages>, servers: bool) -> gtk::GridView {
         let base = &self.shared.base;
         if let Some((grid, shown)) = base.grid.borrow().as_ref() {
-            shown.show(pages, servers);
-            // A new list starts at its top.
-            if let Some(adjustment) = grid.vadjustment() {
+            // A new list starts at its top. Scrolled first: the cards bound
+            // now are at the old offset, and bound again there they would
+            // fetch the new list's pages around it. They are bound again
+            // once the grid has moved ([`Shown::show`]).
+            let scrolled = grid.vadjustment().filter(|a| a.value() > 0.0);
+            if let Some(adjustment) = &scrolled {
                 adjustment.set_value(0.0);
             }
+            shown.show(pages, servers, scrolled.is_none());
             return grid.clone();
         }
         let (grid, shown) = kept_grid(base.cards.clone(), base.slots.scroller.width());
-        shown.show(pages, servers);
+        shown.show(pages, servers, true);
         base.grid.replace(Some((grid.clone(), shown)));
         grid
     }
@@ -1335,24 +1364,33 @@ impl View {
         banner.set_revealed(text.is_some());
     }
 
-    /// Whether load `generation` is the latest, and the page still shows.
-    fn current(&self, generation: u64) -> bool {
-        let latest = self.generation.get() == generation;
-        let showing = self
-            .shown
+    /// Whether what it put in last is still in `scroller`.
+    fn shows_in(&self, scroller: &gtk::ScrolledWindow) -> bool {
+        self.shown
             .borrow()
             .as_ref()
-            .is_some_and(|shown| holds(&self.shared.base.slots.scroller, shown));
-        if !(latest && showing) {
+            .is_some_and(|shown| holds(scroller, shown))
+    }
+
+    /// Whether change `ticket` is the latest, and the page still shows.
+    fn still(&self, ticket: u64) -> bool {
+        self.shared.base.intent.get() == ticket && self.shows_in(&self.shared.base.slots.scroller)
+    }
+
+    /// [`View::still`], and the trace told why not.
+    fn current(&self, ticket: u64) -> bool {
+        let still = self.still(ticket);
+        if !still {
+            let latest = self.shared.base.intent.get();
             tracing::trace!(
                 target: perf::TARGET,
-                generation,
-                latest = self.generation.get(),
-                reason = if latest { "not_showing" } else { "superseded" },
+                generation = ticket,
+                latest,
+                reason = if latest == ticket { "not_showing" } else { "superseded" },
                 "library.stale"
             );
         }
-        latest && showing
+        still
     }
 
     /// Shows `request`'s first page; a failure is handed back, and what
@@ -1362,14 +1400,9 @@ impl View {
         level = "trace",
         name = "library.show",
         skip_all,
-        fields(generation)
+        fields(generation = ticket)
     )]
-    fn show(
-        self: &Rc<Self>,
-        request: Request,
-        first: First,
-        generation: u64,
-    ) -> Option<BackendError> {
+    fn show(self: &Rc<Self>, request: Request, first: First, ticket: u64) -> Option<BackendError> {
         // A sort alone keeps every item: the library's own count.
         let filters = request.filter.is_some();
         match first {
@@ -1378,7 +1411,7 @@ impl View {
                     let view = Rc::downgrade(self);
                     Rc::new(move || {
                         if let Some(view) = view.upgrade()
-                            && view.current(generation)
+                            && view.current(ticket)
                         {
                             view.fall_back("a later page was refused");
                         }
@@ -1433,7 +1466,7 @@ impl View {
     /// reported (in a `frame.wait` under the caller's span: the probe
     /// outlives `library.put`, which times the swap alone, the old child's
     /// teardown with it).
-    fn put(&self, widget: gtk::Widget) {
+    fn put(self: &Rc<Self>, widget: gtk::Widget) {
         self.pending(false);
         // What shows is what was asked for now.
         self.displayed.replace(self.choice.borrow().clone());
@@ -1482,19 +1515,12 @@ impl View {
             span.record("attach_cards", did.cards);
             span.record("attach_art", did.art_requested);
         });
-        let generation = self.generation.get();
-        let shown = widget.downgrade();
-        let scroller_weak = scroller.downgrade();
-        let generations = Rc::downgrade(&self.generation);
+        let ticket = base.intent.get();
+        let view = Rc::downgrade(self);
         self.shown.replace(Some(widget));
         perf::first_frame(scroller, move || {
-            // Still this result: no newer load, and the widget still there.
-            let latest = generations.upgrade().is_some_and(|g| g.get() == generation);
-            let there = match (scroller_weak.upgrade(), shown.upgrade()) {
-                (Some(scroller), Some(shown)) => holds(&scroller, &shown),
-                _ => false,
-            };
-            latest && there
+            // Still this result: no newer change, and it still shows.
+            view.upgrade().is_some_and(|view| view.still(ticket))
         });
     }
 
@@ -1528,19 +1554,19 @@ impl View {
     }
 
     /// Shows the choice in the Sort menu and its button, the pane, the
-    /// badge and the chips. Ticks set here to what they already are change
-    /// nothing; a handler a tick sets off is the app's, not the user's.
+    /// badge and the chips. A handler a tick sets off here is the app's,
+    /// not the user's, and does nothing ([`acting`]).
     #[tracing::instrument(
         target = "spoolframe_perf",
         level = "trace",
         name = "library.sync",
         skip_all,
-        fields(chips = Empty, reentries = Empty)
+        fields(chips = Empty)
     )]
     fn sync(self: &Rc<Self>) {
-        let before = perf::counts();
+        let was = self.syncing.replace(true);
         perf::syncing(|| self.set_controls());
-        tracing::Span::current().record("reentries", perf::counts().since(before).reentries);
+        self.syncing.set(was);
     }
 
     fn set_controls(self: &Rc<Self>) {
@@ -1624,11 +1650,18 @@ impl View {
     }
 }
 
-/// A handler that runs `act` on the view while it lives.
+/// The view a control's handler acts on: while it lives, and not while
+/// it sets its own controls ([`View::sync`]), which is no change of the
+/// user's.
+fn acting(view: &Weak<View>) -> Option<Rc<View>> {
+    view.upgrade().filter(|view| !view.syncing.get())
+}
+
+/// A handler that runs `act` on the view ([`acting`]).
 fn on<W>(view: &Weak<View>, act: impl Fn(&Rc<View>) + 'static) -> impl Fn(&W) + 'static {
     let view = view.clone();
     move |_| {
-        if let Some(view) = view.upgrade() {
+        if let Some(view) = acting(&view) {
             act(&view);
         }
     }
@@ -1914,7 +1947,7 @@ fn scope_toggles(view: &Weak<View>) -> Vec<(MetaScope, gtk::ToggleButton)> {
             let weak = view.clone();
             toggle.connect_toggled(move |toggle| {
                 if toggle.is_active()
-                    && let Some(view) = weak.upgrade()
+                    && let Some(view) = acting(&weak)
                 {
                     view.change(Cause::Scope, |c| c.set_scope(scope));
                 }
@@ -2056,7 +2089,7 @@ impl Parts {
             let toggle = gtk::ToggleButton::with_label(&check.label);
             let (value, weak) = (check.value.clone(), view.clone());
             toggle.connect_toggled(move |toggle| {
-                if let Some(view) = weak.upgrade() {
+                if let Some(view) = acting(&weak) {
                     let on = toggle.is_active();
                     view.change(Cause::Filter, |c| c.set(&value, on));
                 }
@@ -2089,7 +2122,7 @@ impl Parts {
             let value = check.value.clone();
             let weak = view.clone();
             button.connect_toggled(move |button| {
-                if let Some(view) = weak.upgrade() {
+                if let Some(view) = acting(&weak) {
                     let on = button.is_active();
                     view.change(Cause::Filter, |c| c.set(&value, on));
                 }
@@ -2135,7 +2168,7 @@ impl Parts {
             dropdown.update_property(&[gtk::accessible::Property::Label(name)]);
             let (weak, years) = (view.clone(), years.clone());
             dropdown.connect_selected_notify(move |dropdown| {
-                if let Some(view) = weak.upgrade() {
+                if let Some(view) = acting(&weak) {
                     let year = year_at(&years, dropdown.selected());
                     view.change(Cause::Filter, |c| set(c, year));
                 }
@@ -2252,7 +2285,7 @@ fn when_on(
     let view = view.clone();
     move |radio| {
         if radio.is_active()
-            && let Some(view) = view.upgrade()
+            && let Some(view) = acting(&view)
         {
             act(&view);
         }
@@ -2309,6 +2342,27 @@ fn fit_to_width(grid: &gtk::GridView) {
     if perf::experiments().max_columns.is_some() {
         return;
     }
+    follow_adjustment(grid, gtk::Orientation::Horizontal, |grid, adjustment| {
+        let weak = grid.downgrade();
+        adjustment.connect_page_size_notify(move |adjustment| {
+            if let (Some(grid), Some(columns)) =
+                (weak.upgrade(), fit_columns(adjustment.page_size() as i32))
+                && grid.max_columns() != columns
+            {
+                grid.set_max_columns(columns);
+            }
+        })
+    });
+}
+
+/// Runs `connect` on `grid`'s adjustment along `orientation` each time it
+/// is given one (by the scroller it is put in), and disconnects what it
+/// connected to the one before, and when the grid goes.
+fn follow_adjustment(
+    grid: &gtk::GridView,
+    orientation: gtk::Orientation,
+    connect: impl Fn(&gtk::GridView, &gtk::Adjustment) -> glib::SignalHandlerId + 'static,
+) {
     type Watch = Rc<RefCell<Option<(gtk::Adjustment, glib::SignalHandlerId)>>>;
     let watch: Watch = Rc::default();
     let unwatch = |watch: &Watch| {
@@ -2316,23 +2370,20 @@ fn fit_to_width(grid: &gtk::GridView) {
             adjustment.disconnect(id);
         }
     };
+    let (property, adjustment_of): (&str, fn(&gtk::GridView) -> Option<gtk::Adjustment>) =
+        if orientation == gtk::Orientation::Horizontal {
+            ("hadjustment", |grid| grid.hadjustment())
+        } else {
+            ("vadjustment", |grid| grid.vadjustment())
+        };
     {
         let watch = watch.clone();
-        grid.connect_hadjustment_notify(move |grid| {
+        grid.connect_notify_local(Some(property), move |grid, _| {
             unwatch(&watch);
-            let Some(adjustment) = grid.hadjustment() else {
-                return;
-            };
-            let weak = grid.downgrade();
-            let id = adjustment.connect_page_size_notify(move |adjustment| {
-                if let (Some(grid), Some(columns)) =
-                    (weak.upgrade(), fit_columns(adjustment.page_size() as i32))
-                    && grid.max_columns() != columns
-                {
-                    grid.set_max_columns(columns);
-                }
-            });
-            watch.replace(Some((adjustment, id)));
+            if let Some(adjustment) = adjustment_of(grid) {
+                let id = connect(grid, &adjustment);
+                watch.replace(Some((adjustment, id)));
+            }
         });
     }
     grid.connect_destroy(move |_| unwatch(&watch));
@@ -2344,7 +2395,7 @@ fn fit_to_width(grid: &gtk::GridView) {
 #[cfg(test)]
 fn grid(pages: &Rc<Pages>, cards: Rc<Cards>, servers: bool, width: i32) -> gtk::GridView {
     let (grid, shown) = kept_grid(cards, width);
-    shown.show(pages, servers);
+    shown.show(pages, servers, true);
     grid
 }
 
@@ -2363,9 +2414,11 @@ fn kept_grid(cards: Rc<Cards>, width: i32) -> (gtk::GridView, Rc<Shown>) {
         cards,
         nearing: Nearing::new(),
         shells: RefCell::default(),
-        bound: RefCell::default(),
         mirror: RefCell::default(),
         slots: gio::ListStore::new::<glib::BoxedAnyObject>(),
+        stale: RefCell::default(),
+        rebinding: RefCell::default(),
+        grid: glib::WeakRef::new(),
     });
     let factory = gtk::SignalListItemFactory::new();
     {
@@ -2415,15 +2468,17 @@ fn kept_grid(cards: Rc<Cards>, width: i32) -> (gtk::GridView, Rc<Shown>) {
         .min_columns(1)
         .css_classes(["library-grid"])
         .build();
+    shown.grid.set(Some(&grid));
     fit_to_width(&grid);
     shown.nearing.watch(&grid);
     (grid, shown)
 }
 
-/// What a kept grid shows: one slot per position, each holding the shown
-/// pages' cell there (a `BoxedAnyObject` of [`Cell`]). GTK makes a card
-/// again whenever its item object changes, a few hundred for a new list;
-/// the slots stay, and a change binds again in place only the cards bound.
+/// What a kept grid shows. Its model is one placeholder per position of
+/// the shown pages, never replaced: GTK makes a card again whenever its
+/// item object changes, a few hundred for a new list. A card is bound
+/// from the shown pages' cell at its position, and a change binds again
+/// in place only the cards bound.
 struct Shown {
     pages: RefCell<Option<Rc<Pages>>>,
     servers: std::cell::Cell<bool>,
@@ -2431,24 +2486,34 @@ struct Shown {
     nearing: Rc<Nearing>,
     /// Each list item's card, made once in `setup` and filled on each
     /// bind: made again on each, cards were most of a grid's main-thread
-    /// time, in styling them and disposing of them.
+    /// time, in styling them and disposing of them. Those whose item is
+    /// set are the ones bound.
     shells: RefCell<HashMap<gtk::ListItem, views::GridCard>>,
-    /// The list items bound, by position.
-    bound: RefCell<HashMap<u32, glib::WeakRef<gtk::ListItem>>>,
-    /// The shown pages' store, and the handler that follows it.
-    mirror: RefCell<Option<(gio::ListStore, glib::SignalHandlerId)>>,
+    /// The handler on the shown pages' store that follows it.
+    mirror: RefCell<Option<glib::SignalHandlerId>>,
+    /// The grid's model: a placeholder per position.
     slots: gio::ListStore,
+    /// Cards bound at the old offset as a scrolled grid was given another
+    /// list ([`Shown::show`]): bound again once the grid has moved, unless
+    /// GTK binds or unbinds them first.
+    stale: RefCell<HashSet<gtk::ListItem>>,
+    /// The frame clock and handler that bind the stale cards again.
+    rebinding: RefCell<Option<(gtk::gdk::FrameClock, glib::SignalHandlerId)>>,
+    grid: glib::WeakRef<gtk::GridView>,
 }
 
 impl Shown {
-    /// Shows `pages` from now on, and follows their pages filling in.
-    fn show(self: &Rc<Self>, pages: &Rc<Pages>, servers: bool) {
-        if let Some((store, id)) = self.mirror.borrow_mut().take() {
-            store.disconnect(id);
-        }
+    /// Shows `pages` from now on, and follows their pages filling in. The
+    /// cards bound are bound again now with `rebind`; else once the grid
+    /// has moved, for a grid just scrolled to its top.
+    fn show(self: &Rc<Self>, pages: &Rc<Pages>, servers: bool, rebind: bool) {
+        self.unfollow();
         self.pages.replace(Some(pages.clone()));
         self.servers.set(servers);
-        self.follow(&pages.store);
+        self.follow(&pages.store, rebind);
+        if !rebind {
+            self.bind_after_frame();
+        }
         let shown = Rc::downgrade(self);
         let id = pages
             .store
@@ -2458,80 +2523,108 @@ impl Shown {
                 };
                 if removed == added {
                     // A page filled in.
-                    shown.point(store, position..position + added);
                     shown.bind_again(position..position + added);
                 } else {
-                    shown.follow(store);
+                    shown.follow(store, true);
                 }
             });
-        self.mirror.replace(Some((pages.store.clone(), id)));
+        self.mirror.replace(Some(id));
     }
 
-    /// The slots as long as `store`, each holding its cell; the cards
-    /// bound, bound again.
-    fn follow(&self, store: &gio::ListStore) {
+    /// Stops following the pages shown: a kept library's store outlives
+    /// the grid.
+    fn unfollow(&self) {
+        if let (Some(id), Some(pages)) = (self.mirror.take(), self.pages.borrow().as_ref()) {
+            pages.store.disconnect(id);
+        }
+    }
+
+    /// The slots as long as `store`; the cards bound, bound again with
+    /// `rebind`.
+    fn follow(&self, store: &gio::ListStore, rebind: bool) {
         let (now, total) = (self.slots.n_items(), store.n_items());
-        let common = now.min(total);
-        self.point(store, 0..common);
         if total > now {
             let more: Vec<glib::BoxedAnyObject> = (now..total)
-                .filter_map(|position| store.item(position))
-                .map(glib::BoxedAnyObject::new)
+                .map(|_| glib::BoxedAnyObject::new(()))
                 .collect();
             self.slots.splice(now, 0, &more);
         } else if total < now {
             self.slots
                 .splice(total, now - total, &[] as &[glib::BoxedAnyObject]);
         }
-        self.bind_again(0..common);
+        if rebind {
+            self.bind_again(0..now.min(total));
+        }
     }
 
-    /// The slots in `positions` hold `store`'s cells there.
-    fn point(&self, store: &gio::ListStore, positions: std::ops::Range<u32>) {
-        for position in positions {
-            if let (Some(slot), Some(cell)) = (
-                self.slots
-                    .item(position)
-                    .and_downcast::<glib::BoxedAnyObject>(),
-                store.item(position),
-            ) {
-                *slot.borrow_mut::<glib::Object>() = cell;
-            }
-        }
+    /// The list items bound now.
+    fn bound(&self) -> Vec<gtk::ListItem> {
+        self.shells
+            .borrow()
+            .keys()
+            .filter(|item| item.item().is_some())
+            .cloned()
+            .collect()
     }
 
     /// Binds again the cards bound in `positions`.
     fn bind_again(&self, positions: std::ops::Range<u32>) {
-        let items: Vec<gtk::ListItem> = self
-            .bound
-            .borrow()
-            .iter()
-            .filter(|(position, _)| positions.contains(*position))
-            .filter_map(|(_, item)| item.upgrade())
-            .collect();
-        for item in items {
-            self.bind(&item);
+        for item in self.bound() {
+            if positions.contains(&item.position()) {
+                self.bind(&item);
+            }
         }
+    }
+
+    /// Binds again, once the next frame has laid the grid out, the cards
+    /// bound now that GTK has not bound since. Without a frame to wait
+    /// for (the grid not shown), now.
+    fn bind_after_frame(self: &Rc<Self>) {
+        let Some(clock) = self
+            .grid
+            .upgrade()
+            .filter(|grid| grid.is_mapped())
+            .and_then(|grid| grid.frame_clock())
+        else {
+            self.bind_again(0..u32::MAX);
+            return;
+        };
+        self.stale.replace(self.bound().into_iter().collect());
+        if self.rebinding.borrow().is_some() {
+            return;
+        }
+        let shown = Rc::downgrade(self);
+        let id = clock.connect_after_paint(move |clock| {
+            let Some(shown) = shown.upgrade() else {
+                return;
+            };
+            if let Some((_, id)) = shown.rebinding.take() {
+                clock.disconnect(id);
+            }
+            let stale = shown.stale.take();
+            for item in stale.into_iter().filter(|item| item.item().is_some()) {
+                shown.bind(&item);
+            }
+        });
+        self.rebinding.replace(Some((clock.clone(), id)));
+        clock.request_phase(gtk::gdk::FrameClockPhase::AFTER_PAINT);
     }
 
     fn bind(&self, item: &gtk::ListItem) {
         let started = std::time::Instant::now();
-        let Some(cell) = item
-            .item()
+        let Some(pages) = self.pages.borrow().clone() else {
+            return;
+        };
+        let Some(cell) = pages
+            .store
+            .item(item.position())
             .and_downcast::<glib::BoxedAnyObject>()
-            .and_then(|slot| {
-                slot.borrow::<glib::Object>()
-                    .clone()
-                    .downcast::<glib::BoxedAnyObject>()
-                    .ok()
-            })
         else {
             return;
         };
+        self.stale.borrow_mut().remove(item);
         let media = cell.borrow::<Cell>();
-        if media.is_none()
-            && let Some(pages) = self.pages.borrow().as_ref()
-        {
+        if media.is_none() {
             pages.want(item.position());
         }
         let shells = self.shells.borrow();
@@ -2539,13 +2632,10 @@ impl Shown {
             return;
         };
         // The card GTK made for this place, filled again: no new widgets.
-        if let Some(later) = card.fill(media.as_ref(), &self.cards, self.servers.get()) {
-            self.nearing.add(card.card(), later);
-        }
+        // The item before's artwork, if it waited, is not asked for.
+        let later = card.fill(media.as_ref(), &self.cards, self.servers.get());
+        self.nearing.bind(item.position(), card.card(), later);
         drop((shells, media));
-        self.bound
-            .borrow_mut()
-            .insert(item.position(), item.downgrade());
         perf::count(|c| {
             c.bind += 1;
             c.bind_us += perf::micros(started.elapsed());
@@ -2554,18 +2644,19 @@ impl Shown {
 
     fn unbind(&self, item: &gtk::ListItem) {
         perf::count(|c| c.unbind += 1);
-        let mut bound = self.bound.borrow_mut();
-        if bound
-            .get(&item.position())
-            .and_then(|i| i.upgrade())
-            .as_ref()
-            == Some(item)
-        {
-            bound.remove(&item.position());
-        }
-        drop(bound);
+        self.stale.borrow_mut().remove(item);
         if let Some(card) = self.shells.borrow().get(item) {
+            self.nearing.unbind(card.card());
             card.clear();
+        }
+    }
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        self.unfollow();
+        if let Some((clock, id)) = self.rebinding.take() {
+            clock.disconnect(id);
         }
     }
 }
@@ -2573,172 +2664,458 @@ impl Shown {
 /// Cards' artwork put off until the card nears the screen: GTK builds a
 /// grid's cards some 30 rows deep, a few of them on it. Asked for once a
 /// card is within a screen of the visible part, looked at after each
-/// layout that bound cards and as the grid scrolls; a card gone first
-/// asks for nothing.
+/// layout that bound cards and as the grid scrolls; a card gone, unbound
+/// or filled again first asks for nothing.
+///
+/// Which cards are near is told from their place in the list: the grid's
+/// columns and rows are measured from the cards GTK placed ([`Layout`]),
+/// and a look takes the waiting positions in the rows near the screen
+/// alone, without touching the other cards. Unmeasured, just resized, or
+/// shown to be off by the guard ([`Nearing::covers`]), a look checks each
+/// waiting card's bounds instead ([`Nearing::ask_placed`]).
 struct Nearing {
-    /// Each card's artwork to ask for, once each: a card filled again
-    /// waits for its new item's alone. Keyed by the card's address too, to
-    /// find it without upgrading every weak reference.
-    waiting: RefCell<Vec<(usize, glib::WeakRef<gtk::Widget>, views::LaterArt)>>,
-    /// Whether a look is already queued.
+    /// The card bound at each position: what the grid is measured from.
+    bound: RefCell<BTreeMap<u32, Bound>>,
+    /// Each bound card's position, by the card's address: GTK unbinds a
+    /// card by its widget.
+    at: RefCell<HashMap<usize, u32>>,
+    /// The artwork to ask for, by its card's position: a position bound
+    /// again waits for its new item's alone.
+    waiting: RefCell<BTreeMap<u32, views::LaterArt>>,
+    /// The grid's rows as last measured; `None` before it has two placed.
+    layout: std::cell::Cell<Option<Layout>>,
+    /// Cards bound, or the grid's length or height changed, since it was
+    /// measured: measured again at the next look.
+    stale: std::cell::Cell<bool>,
+    /// The grid's width changed since the last look. GTK sets its columns
+    /// only in the layout after, so that look checks each card itself.
+    resized: std::cell::Cell<bool>,
+    /// Whether a look is queued for the next frame's end.
     queued: std::cell::Cell<bool>,
-    /// Looks again in a row for cards not placed yet ([`UNPLACED_LOOKS`]).
+    /// Looks again in a row for cards not placed yet, when checking each
+    /// card ([`UNPLACED_LOOKS`]).
     unplaced_looks: std::cell::Cell<u8>,
     grid: glib::WeakRef<gtk::GridView>,
+    /// While the grid is shown: its frame clock, and the one handler on
+    /// it that looks when a look is queued.
+    painting: RefCell<Option<(gtk::gdk::FrameClock, glib::SignalHandlerId)>>,
+    /// The positions whose artwork was asked for, for the tests to check.
+    #[cfg(test)]
+    asked: RefCell<std::collections::BTreeSet<u32>>,
+}
+
+/// A card bound at a position.
+struct Bound {
+    /// The card's address, as [`Nearing::at`] knows it.
+    key: usize,
+    card: glib::WeakRef<gtk::Widget>,
 }
 
 /// Frames looked at in a row while bound cards are not placed: GTK keeps
 /// some built and never placed while off the screen, which would otherwise
-/// be looked at on every frame.
+/// be looked at on every frame. Only while each card is checked itself:
+/// measured, a card's position says whether it is near.
 const UNPLACED_LOOKS: u8 = 4;
+
+/// A grid's rows, measured from the cards GTK placed: GTK tells neither
+/// its columns nor its rows' heights. Rows need not be as tall as each
+/// other (a caption may wrap), so rows away from the anchor are a guess:
+/// `pitch` is the least step seen, which errs towards more rows, and a row
+/// more each side absorbs the rest ([`Layout::near`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Layout {
+    columns: u32,
+    /// The least height seen from one row's top to the next's.
+    pitch: f32,
+    /// A row placed nearest the screen's top, and its top in the grid's
+    /// content.
+    anchor_row: u32,
+    anchor_y: f32,
+}
+
+impl Layout {
+    /// The positions of the rows over `top..bottom` of the grid's content,
+    /// with a row more each side.
+    fn near(&self, top: f32, bottom: f32) -> std::ops::Range<u32> {
+        let row = |y: f32| {
+            let rows = ((y - self.anchor_y) / self.pitch).floor() as i64;
+            (i64::from(self.anchor_row) + rows).max(0)
+        };
+        let first = (row(top) - 1).max(0) as u64;
+        let last = row(bottom) as u64 + 1;
+        let columns = u64::from(self.columns);
+        let position = |p: u64| p.min(u64::from(u32::MAX)) as u32;
+        position(first * columns)..position((last + 1) * columns)
+    }
+}
+
+/// `card`'s bounds in `grid`'s visible part, while GTK shows it. GTK maps
+/// only the cards in the rows over the screen; those it built off it are
+/// hidden and keep the allocation they had last, a place they are not.
+fn placed(grid: &gtk::GridView, card: &glib::WeakRef<gtk::Widget>) -> Option<gtk::graphene::Rect> {
+    let card = card.upgrade()?;
+    (card.is_mapped() && card.height() > 0)
+        .then(|| card.compute_bounds(grid))
+        .flatten()
+}
 
 impl Nearing {
     fn new() -> Rc<Self> {
         Rc::new(Self {
+            bound: RefCell::default(),
+            at: RefCell::default(),
             waiting: RefCell::default(),
+            layout: std::cell::Cell::new(None),
+            stale: std::cell::Cell::new(true),
+            resized: std::cell::Cell::new(false),
             queued: std::cell::Cell::new(false),
             unplaced_looks: std::cell::Cell::new(0),
             grid: glib::WeakRef::new(),
+            painting: RefCell::default(),
+            #[cfg(test)]
+            asked: RefCell::default(),
         })
     }
 
-    fn add(self: &Rc<Self>, card: &gtk::Widget, later: views::LaterArt) {
-        let key = card.as_ptr() as usize;
+    /// The address a card is known by.
+    fn key(card: &gtk::Widget) -> usize {
+        card.as_ptr() as usize
+    }
+
+    /// `card` is bound at `position`, its artwork to ask for `later` (none
+    /// when not put off). What waited at the position, or for the card
+    /// where it was before, asks for nothing now: replaced.
+    fn bind(self: &Rc<Self>, position: u32, card: &gtk::Widget, later: Option<views::LaterArt>) {
+        let key = Self::key(card);
         {
+            let mut bound = self.bound.borrow_mut();
             let mut waiting = self.waiting.borrow_mut();
-            match waiting.iter_mut().find(|(k, _, _)| *k == key) {
-                // The card's item before asks for nothing now: replaced.
-                Some(entry) => *entry = (key, card.downgrade(), later),
-                None => waiting.push((key, card.downgrade(), later)),
+            let mut at = self.at.borrow_mut();
+            if let Some(old) = at.insert(key, position)
+                && old != position
+            {
+                bound.remove(&old);
+                waiting.remove(&old);
             }
+            let card = card.downgrade();
+            if let Some(replaced) = bound.insert(position, Bound { key, card })
+                && replaced.key != key
+            {
+                at.remove(&replaced.key);
+            }
+            match later {
+                Some(later) => waiting.insert(position, later),
+                None => waiting.remove(&position),
+            };
         }
-        self.unplaced_looks.set(0);
-        self.queue();
+        // Placed by the layout to come: measured again after it.
+        self.stale.set(true);
+        if self.waiting.borrow().contains_key(&position) {
+            self.unplaced_looks.set(0);
+            self.queue();
+        }
+    }
+
+    /// `card` is unbound: its position no longer waits.
+    fn unbind(&self, card: &gtk::Widget) {
+        if let Some(position) = self.at.borrow_mut().remove(&Self::key(card)) {
+            self.bound.borrow_mut().remove(&position);
+            self.waiting.borrow_mut().remove(&position);
+            self.stale.set(true);
+        }
     }
 
     /// Looks once the next frame is painted: its layout has placed the
     /// cards bound before or during it. Before the grid is shown it has no
     /// frame clock: it looks when shown ([`Self::watch`]).
-    fn queue(self: &Rc<Self>) {
-        let Some(clock) = self
-            .grid
-            .upgrade()
-            .filter(|grid| grid.is_mapped())
-            .and_then(|grid| grid.frame_clock())
-        else {
+    fn queue(&self) {
+        let painting = self.painting.borrow();
+        let Some((clock, _)) = painting.as_ref() else {
             return;
         };
-        if self.queued.replace(true) {
-            return;
+        if !self.queued.replace(true) {
+            clock.request_phase(gtk::gdk::FrameClockPhase::AFTER_PAINT);
         }
-        let handler: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::default();
-        let nearing = Rc::downgrade(self);
-        let id = {
-            let handler = handler.clone();
-            clock.connect_after_paint(move |clock| {
-                if let Some(id) = handler.borrow_mut().take() {
-                    clock.disconnect(id);
-                }
-                if let Some(nearing) = nearing.upgrade() {
-                    nearing.queued.set(false);
-                    nearing.ask_near();
-                }
-            })
+    }
+
+    /// The grid's size changed: measured again at the next look, and with
+    /// `resized` that look checks each card itself.
+    fn changed(&self, resized: bool) {
+        self.stale.set(true);
+        if resized {
+            self.resized.set(true);
+        }
+        self.queue();
+    }
+
+    /// Looks on `clock`'s frames from now on; on none without one.
+    fn paint_on(self: &Rc<Self>, clock: Option<gtk::gdk::FrameClock>) {
+        if let Some((old, id)) = self.painting.take() {
+            old.disconnect(id);
+        }
+        // A look queued on the clock before is not coming.
+        self.queued.set(false);
+        let Some(clock) = clock else {
+            return;
         };
-        handler.replace(Some(id));
-        clock.request_phase(gtk::gdk::FrameClockPhase::AFTER_PAINT);
+        let nearing = Rc::downgrade(self);
+        let id = clock.connect_after_paint(move |_| {
+            if let Some(nearing) = nearing.upgrade()
+                && nearing.queued.replace(false)
+            {
+                nearing.ask_near();
+            }
+        });
+        self.painting.replace(Some((clock, id)));
     }
 
     /// Asks for the artwork of each waiting card within a screen of the
-    /// visible part; drops those of cards gone. A card not placed yet
-    /// waits for the next look.
+    /// visible part: by position when the grid is measured, else by each
+    /// card's bounds.
     fn ask_near(self: &Rc<Self>) {
         let Some(grid) = self.grid.upgrade() else {
             return;
         };
-        let Some(scroller) = grid
-            .ancestor(gtk::ScrolledWindow::static_type())
-            .and_downcast::<gtk::ScrolledWindow>()
-        else {
+        // Nothing waits (most looks while scrolling a list seen before):
+        // nothing measured either.
+        if self.waiting.borrow().is_empty() {
             return;
+        }
+        let value = grid.vadjustment().map_or(0.0, |a| a.value()) as f32;
+        let page = grid.height() as f32;
+        let due = match self.near(&grid, value, page) {
+            Some(near) => self.take(near),
+            None => self.ask_placed(&grid, page),
         };
-        let screen = scroller.height() as f32;
-        let waiting = std::mem::take(&mut *self.waiting.borrow_mut());
-        let mut still = Vec::with_capacity(waiting.len());
-        let mut due = Vec::new();
-        let mut unplaced = false;
-        for (key, card, later) in waiting {
-            let Some(widget) = card.upgrade() else {
-                continue;
-            };
-            if widget.height() == 0 {
-                unplaced = true;
-                still.push((key, card, later));
-                continue;
-            }
-            let near = widget
-                .compute_bounds(&scroller)
-                .is_some_and(|b| b.y() + b.height() > -screen && b.y() < 2.0 * screen);
-            if near {
-                due.push(later);
-            } else {
-                still.push((key, card, later));
+        // Asked for outside the borrow: a texture kept paints at once.
+        for (_position, later) in due {
+            #[cfg(test)]
+            self.asked.borrow_mut().insert(_position);
+            later();
+        }
+    }
+
+    /// The positions within a screen of the visible part, `value..value +
+    /// page` of the content, from the grid measured; `None` when it cannot
+    /// be told so (not measured, just resized, or off and measured again
+    /// in vain).
+    fn near(&self, grid: &gtk::GridView, value: f32, page: f32) -> Option<std::ops::Range<u32>> {
+        if self.resized.replace(false) {
+            self.stale.set(true);
+            return None;
+        }
+        let mut fresh = false;
+        if self.stale.replace(false) || self.layout.get().is_none() {
+            self.layout.set(self.measure(grid, value));
+            fresh = true;
+        }
+        let near = |layout: Layout| layout.near(value - page, value + 2.0 * page);
+        let range = near(self.layout.get()?);
+        if self.covers(grid, &range, page) {
+            return Some(range);
+        }
+        // Rows guessed far from the anchor, or moved since: measured again
+        // where the grid is now.
+        if !fresh {
+            self.layout.set(self.measure(grid, value));
+            if let Some(layout) = self.layout.get() {
+                let range = near(layout);
+                if self.covers(grid, &range, page) {
+                    return Some(range);
+                }
             }
         }
-        self.waiting.borrow_mut().extend(still);
+        self.stale.set(true);
+        None
+    }
+
+    /// The grid's rows, from the cards GTK placed, `value` the top of its
+    /// visible part in its content: its columns are the cards sharing a
+    /// row's top, its rows' tops are those of the cards starting them.
+    /// `None` until two rows are placed. GTK shows only the rows over the
+    /// screen, so it measures those: the first two rows' cards and each
+    /// row's first, not every card built.
+    fn measure(&self, grid: &gtk::GridView, value: f32) -> Option<Layout> {
+        let bound = self.bound.borrow();
+        let at = |p: u32| bound.get(&p).and_then(|b| placed(grid, &b.card));
+        let (first, top) = bound
+            .iter()
+            .find_map(|(&p, b)| placed(grid, &b.card).map(|r| (p, r)))?;
+        // The cards from `from` on sharing the top `y`.
+        let run = |from: u32, y: f32| {
+            (from..)
+                .take_while(|&p| at(p).is_some_and(|r| (r.y() - y).abs() < 0.5))
+                .count() as u32
+        };
+        let count = run(first, top.y());
+        let next = first + count;
+        let second = at(next).filter(|r| r.y() > top.y())?;
+        // The first card placed starts a row when it is as far left as the
+        // next row's first; else its row is cut short, and the next is full
+        // unless the list ends there.
+        let columns = if (top.x() - second.x()).abs() < 0.5 {
+            count
+        } else {
+            count.max(run(next, second.y()))
+        };
+        if columns == 0 || !next.is_multiple_of(columns) {
+            return None;
+        }
+        let last = *bound.keys().next_back()?;
+        let rows: Vec<(u32, f32)> = (first.div_ceil(columns)..=last / columns)
+            .filter_map(|row| at(row * columns).map(|r| (row, r.y() + value)))
+            .collect();
+        let pitch = rows
+            .windows(2)
+            .map(|w| (w[1].1 - w[0].1) / (w[1].0 - w[0].0) as f32)
+            .filter(|step| *step > 0.0)
+            .fold(f32::INFINITY, f32::min);
+        if !pitch.is_finite() {
+            return None;
+        }
+        let (anchor_row, anchor_y) = rows
+            .iter()
+            .rev()
+            .find(|(_, y)| *y <= value)
+            .or(rows.first())
+            .copied()?;
+        Some(Layout {
+            columns,
+            pitch,
+            anchor_row,
+            anchor_y,
+        })
+    }
+
+    /// The guard on a measured range: no card GTK shows outside `near` is
+    /// on the screen, `0..page` of the grid. GTK maps only the cards in the
+    /// rows over the screen, so the cards outside are told off by a flag
+    /// each, and only the few mapped have their bounds looked at. Cards not
+    /// built are not on the screen, and have no artwork waiting.
+    fn covers(&self, grid: &gtk::GridView, near: &std::ops::Range<u32>, page: f32) -> bool {
+        let bound = self.bound.borrow();
+        !bound
+            .range(..near.start)
+            .chain(bound.range(near.end..))
+            .any(|(_, b)| {
+                placed(grid, &b.card).is_some_and(|r| r.y() + r.height() > 0.0 && r.y() < page)
+            })
+    }
+
+    /// Takes the artwork waiting at `near`; the rest waits untouched.
+    fn take(&self, near: std::ops::Range<u32>) -> Vec<(u32, views::LaterArt)> {
+        let mut waiting = self.waiting.borrow_mut();
+        let positions: Vec<u32> = waiting.range(near).map(|(&p, _)| p).collect();
+        positions
+            .into_iter()
+            .filter_map(|p| waiting.remove(&p).map(|later| (p, later)))
+            .collect()
+    }
+
+    /// Takes the artwork of each waiting card shown within a screen of the
+    /// grid's visible part, `0..page`, by its bounds: the grid not
+    /// measured. A card shown but not placed yet waits for the next look.
+    fn ask_placed(&self, grid: &gtk::GridView, page: f32) -> Vec<(u32, views::LaterArt)> {
+        let mut near = Vec::new();
+        let mut unplaced = false;
+        {
+            let bound = self.bound.borrow();
+            for &position in self.waiting.borrow().keys() {
+                // Hidden by GTK, off the screen: its allocation is an old one.
+                let Some(card) = bound
+                    .get(&position)
+                    .and_then(|b| b.card.upgrade())
+                    .filter(|card| card.is_mapped())
+                else {
+                    continue;
+                };
+                if card.height() == 0 {
+                    unplaced = true;
+                } else if card
+                    .compute_bounds(grid)
+                    .is_some_and(|b| b.y() + b.height() > -page && b.y() < 2.0 * page)
+                {
+                    near.push(position);
+                }
+            }
+        }
         // Placed by a layout to come; asked for then. Not again when only
         // far cards wait: the next scroll or bind looks again.
         if unplaced && self.unplaced_looks.get() < UNPLACED_LOOKS {
             self.unplaced_looks.set(self.unplaced_looks.get() + 1);
             self.queue();
         }
-        // Asked for outside the borrow: a texture kept paints at once.
-        for later in due {
-            later();
-        }
+        let mut waiting = self.waiting.borrow_mut();
+        near.into_iter()
+            .filter_map(|p| waiting.remove(&p).map(|later| (p, later)))
+            .collect()
     }
 
-    /// Looks again as `grid` scrolls, in its scroller.
+    /// Looks again as `grid` scrolls or changes size, in its scroller, and
+    /// once it is shown.
     fn watch(self: &Rc<Self>, grid: &gtk::GridView) {
         self.grid.set(Some(grid));
-        type Watch = Rc<RefCell<Option<(gtk::Adjustment, glib::SignalHandlerId)>>>;
-        let watch: Watch = Rc::default();
-        let unwatch = |watch: &Watch| {
-            if let Some((adjustment, id)) = watch.borrow_mut().take() {
-                adjustment.disconnect(id);
-            }
-        };
         {
-            let watch = watch.clone();
             let nearing = Rc::downgrade(self);
-            grid.connect_vadjustment_notify(move |grid| {
-                unwatch(&watch);
-                let Some(adjustment) = grid.vadjustment() else {
-                    return;
-                };
+            follow_adjustment(grid, gtk::Orientation::Vertical, move |_, adjustment| {
                 let nearing = nearing.clone();
-                let id = adjustment.connect_value_changed(move |_| {
+                adjustment.connect_value_changed(move |_| {
                     if let Some(nearing) = nearing.upgrade() {
                         nearing.queue();
                     }
-                });
-                watch.replace(Some((adjustment, id)));
+                })
+            });
+        }
+        // Its length (its columns changed) or its height: measured again.
+        {
+            let nearing = Rc::downgrade(self);
+            follow_adjustment(grid, gtk::Orientation::Vertical, move |_, adjustment| {
+                let nearing = nearing.clone();
+                adjustment.connect_changed(move |_| {
+                    if let Some(nearing) = nearing.upgrade() {
+                        nearing.changed(false);
+                    }
+                })
+            });
+        }
+        // Its width: its page is the grid's width.
+        {
+            let nearing = Rc::downgrade(self);
+            follow_adjustment(grid, gtk::Orientation::Horizontal, move |_, adjustment| {
+                let nearing = nearing.clone();
+                adjustment.connect_page_size_notify(move |_| {
+                    if let Some(nearing) = nearing.upgrade() {
+                        nearing.changed(true);
+                    }
+                })
             });
         }
         // Cards are bound before the grid is shown.
         {
             let nearing = Rc::downgrade(self);
-            grid.connect_map(move |_| {
+            grid.connect_map(move |grid| {
                 if let Some(nearing) = nearing.upgrade() {
-                    nearing.queue();
+                    nearing.paint_on(grid.frame_clock());
+                    nearing.changed(false);
+                }
+            });
+        }
+        // Hidden, it is not looked at on every frame of its window.
+        {
+            let nearing = Rc::downgrade(self);
+            grid.connect_unmap(move |_| {
+                if let Some(nearing) = nearing.upgrade() {
+                    nearing.paint_on(None);
                 }
             });
         }
         // The grid holds the cards' wait: dropped with it.
         let nearing = self.clone();
         grid.connect_destroy(move |_| {
-            unwatch(&watch);
+            nearing.paint_on(None);
             nearing.waiting.borrow_mut().clear();
+            nearing.bound.borrow_mut().clear();
+            nearing.at.borrow_mut().clear();
         });
     }
 }
@@ -3226,8 +3603,18 @@ mod tests {
             ..home.clone()
         };
         let id = movies.id.clone();
+        // And a library of another kind, to open over Movies.
+        let shows = ItemFilterValues {
+            sorts: vec![SortKey::Title],
+            ..ItemFilterValues::default()
+        };
         let catalog = MockCatalog::new()
             .with_library(movies, films(), home)
+            .with_library(
+                shell::library("2", LibraryKind::Shows, "TV"),
+                Vec::new(),
+                shows,
+            )
             .with_scope_values(&id, MetaScope::All, all)
             .with_offline_sources(&id, vec![source("plex:cabin:3", "Kids", "Cabin")])
             .with_sorted(|_, _, _| Ok(films()));
@@ -3388,12 +3775,10 @@ mod tests {
     }
 
     /// The toggles the new page sets to its scope run their handlers; those
-    /// are the app's, change nothing, and are no interaction: one click is
-    /// one, and the handlers run are only counted.
+    /// are the app's, do nothing, and are no interaction: one click is one.
     #[test]
     #[ignore = "needs a display; run on its own"]
     fn the_app_setting_its_own_toggles_is_no_interaction_of_the_user_s() {
-        let before = perf::counts();
         let ((), trace) = perf::capture::capture(|| {
             let cache = meta_cache();
             let (home, _) = open_in(&cache, LibraryKind::Movies);
@@ -3406,11 +3791,7 @@ mod tests {
             .filter(|r| r.field("cause") != Some("open"))
             .map(|r| r.field("cause").map(str::to_owned))
             .collect();
-        let reentries = perf::counts().since(before).reentries;
-        assert!(
-            causes == [Some("scope".to_owned())] && reentries > 0,
-            "{causes:?}, {reentries} reentries"
-        );
+        assert_eq!(causes, [Some("scope".to_owned())]);
     }
 
     /// A library opened again refreshes its pages behind it; that work is
@@ -3467,18 +3848,9 @@ mod tests {
     #[test]
     #[ignore = "needs a display; run on its own"]
     fn a_grid_builds_cards_for_the_columns_its_width_fits() {
-        gtk::init().unwrap();
-        adw::init().unwrap();
+        let (window, scroller) = grid_window();
         let pages = Rc::new(pages());
         pages.resize(2000);
-        let scroller = gtk::ScrolledWindow::new();
-        let window = gtk::Window::builder()
-            .default_width(1280)
-            .default_height(800)
-            .child(&scroller)
-            .build();
-        window.present();
-        crate::ui_test::spin_until(std::time::Duration::from_secs(2), || scroller.width() > 0);
         let before = perf::counts();
         let width = scroller.width();
         scroller.set_child(Some(&grid(&pages, no_cards(), false, width)));
@@ -3500,42 +3872,14 @@ mod tests {
     #[ignore = "needs a display; run on its own"]
     fn posters_are_asked_for_near_the_screen_only() {
         use spoolframe_linux_core::backend::ServerKey;
-        use spoolframe_types::{Artwork, ArtworkId, ArtworkKind};
-        gtk::init().unwrap();
-        adw::init().unwrap();
-        let pages = Rc::new(pages());
-        pages.resize(600);
-        let films = (0..600)
-            .map(|n| {
-                let mut film = movie(&n.to_string(), &format!("Film {n}"));
-                if let Item::Movie(m) = &mut film {
-                    m.artwork = vec![Artwork {
-                        id: ArtworkId::new(
-                            spoolframe_types::Namespace::Preview,
-                            format!("poster{n}"),
-                        )
-                        .unwrap(),
-                        kind: ArtworkKind::Poster,
-                    }];
-                }
-                film
-            })
-            .collect();
-        pages.fill(0, films);
+        let (window, scroller) = grid_window();
+        let pages = films_tagged("", "Film", 600, true);
         let mut cards = Rc::into_inner(no_cards()).unwrap();
         cards.art = Some(crate::artwork::Art::new(
             pages.session.clone(),
             ServerKey("test".into()),
             None,
         ));
-        let scroller = gtk::ScrolledWindow::new();
-        let window = gtk::Window::builder()
-            .default_width(1280)
-            .default_height(800)
-            .child(&scroller)
-            .build();
-        window.present();
-        crate::ui_test::spin_until(std::time::Duration::from_secs(2), || scroller.width() > 0);
         let before = perf::counts();
         let grid = grid(&pages, Rc::new(cards), false, scroller.width());
         scroller.set_child(Some(&grid));
@@ -3561,62 +3905,210 @@ mod tests {
         );
     }
 
+    /// Rows of uneven heights (captions wrapping on every other row): the
+    /// range told from the least step and a row more each side still holds
+    /// every row within a screen of the visible part, with the anchor row
+    /// measured up to two screens away.
+    #[test]
+    fn near_rows_of_uneven_heights_hold_every_row_near_the_screen() {
+        let heights = |row: u32| if row.is_multiple_of(2) { 260.0 } else { 300.0 };
+        let tops: Vec<f32> = (0..400)
+            .scan(0.0, |top, row| {
+                let this = *top;
+                *top += heights(row);
+                Some(this)
+            })
+            .collect();
+        let (columns, page) = (6, 800.0);
+        let mut missed = Vec::new();
+        // Measured where the grid was before a scroll of up to two
+        // screens either way.
+        let scrolls = [-2.0 * page, -page, 0.0, page, 2.0 * page];
+        let values = (0..200).map(|n| n as f32 * 337.0);
+        for (value, scroll) in values.flat_map(|v| scrolls.map(|s| (v, s))) {
+            let measured = (value - scroll).max(0.0);
+            let anchor_row = tops.iter().rposition(|top| *top <= measured).unwrap() as u32;
+            let layout = Layout {
+                columns,
+                pitch: 260.0,
+                anchor_row,
+                anchor_y: tops[anchor_row as usize],
+            };
+            let range = layout.near(value - page, value + 2.0 * page);
+            for row in 0..tops.len() as u32 - 1 {
+                let (top, bottom) = (tops[row as usize], tops[row as usize + 1]);
+                let near = bottom > value - page && top < value + 2.0 * page;
+                let held = range.contains(&(row * columns))
+                    && range.contains(&(row * columns + columns - 1));
+                if near && !held {
+                    missed.push((value, row));
+                }
+            }
+        }
+        assert_eq!(missed, []);
+    }
+
+    /// The positions of the cards a kept grid has on its screen.
+    fn on_screen(grid: &gtk::GridView, shown: &Shown) -> Vec<u32> {
+        let page = grid.height() as f32;
+        let mut positions: Vec<u32> = shown
+            .bound()
+            .into_iter()
+            .filter(|item| {
+                let card = item.child().unwrap();
+                card.is_mapped()
+                    && card.height() > 0
+                    && card
+                        .compute_bounds(grid)
+                        .is_some_and(|b| b.y() + b.height() > 0.0 && b.y() < page)
+            })
+            .map(|item| item.position())
+            .collect();
+        positions.sort_unstable();
+        positions
+    }
+
+    /// The positions of the cards a kept grid has built some `screens`
+    /// screens below the screen: GTK places only the cards on it, so told
+    /// from its last card's position, the screen holding as many.
+    fn below(grid: &gtk::GridView, shown: &Shown, screens: u32) -> Vec<u32> {
+        let last = on_screen(grid, shown).last().copied().unwrap_or(0);
+        let mut positions: Vec<u32> = shown
+            .bound()
+            .into_iter()
+            .map(|item| item.position())
+            .filter(|p| *p > (screens + 1) * (last + 1))
+            .collect();
+        positions.sort_unstable();
+        positions
+    }
+
+    /// A kept grid of `count` films with posters in a shown window, laid
+    /// out.
+    fn poster_grid(count: u32) -> (gtk::Window, gtk::ScrolledWindow, gtk::GridView, Rc<Shown>) {
+        let (window, scroller) = grid_window();
+        let (grid, shown) = kept_grid(cards_with_art("near"), scroller.width());
+        shown.show(&films_tagged("near", "Film", count, true), false, true);
+        scroller.set_child(Some(&grid));
+        crate::ui_test::spin_until(std::time::Duration::from_secs(10), || grid.height() > 0);
+        (window, scroller, grid, shown)
+    }
+
+    /// Whether every card on the screen has had its poster asked for, once
+    /// it has within `limit`.
+    fn all_on_screen_asked(grid: &gtk::GridView, shown: &Shown, limit: u64) -> bool {
+        crate::ui_test::spin_until(std::time::Duration::from_secs(limit), || {
+            let asked = shown.nearing.asked.borrow();
+            let on = on_screen(grid, shown);
+            !on.is_empty() && on.iter().all(|p| asked.contains(p))
+        })
+    }
+
+    /// Laid out, every card on the screen has its poster asked for, and
+    /// none of those built screens below.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn every_card_on_the_screen_is_asked_and_none_far_below() {
+        let (window, _scroller, grid, shown) = poster_grid(600);
+        let all = all_on_screen_asked(&grid, &shown, 10);
+        let far = below(&grid, &shown, 3);
+        let asked = shown.nearing.asked.borrow().clone();
+        window.destroy();
+        let far_asked: Vec<&u32> = far.iter().filter(|p| asked.contains(p)).collect();
+        assert!(
+            all && !far.is_empty() && far_asked.is_empty(),
+            "all on screen: {all}; far {far:?}, of them asked {far_asked:?}"
+        );
+    }
+
+    /// Scrolled far at once, the cards now on the screen have their posters
+    /// asked for, and none of the positions scrolled past.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_grid_scrolled_far_asks_for_the_new_screen_not_the_skipped_rows() {
+        let (window, scroller, grid, shown) = poster_grid(2000);
+        all_on_screen_asked(&grid, &shown, 10);
+        let first = shown.nearing.asked.borrow().last().copied().unwrap_or(0);
+        let adjustment = scroller.vadjustment();
+        adjustment.set_value(adjustment.upper() / 2.0);
+        let all = all_on_screen_asked(&grid, &shown, 10);
+        let top = on_screen(&grid, &shown).first().copied().unwrap_or(0);
+        let asked = shown.nearing.asked.borrow().clone();
+        window.destroy();
+        // Past the first screens asked, and over a screen above the new one.
+        let skipped: Vec<u32> = asked
+            .range(first + 1..top.saturating_sub(200))
+            .copied()
+            .collect();
+        assert!(
+            all && top > first + 400 && skipped.is_empty(),
+            "all on screen: {all}; first {first}, top now {top}, skipped asked {skipped:?}"
+        );
+    }
+
+    /// The window made narrower (fewer columns) as the grid is given
+    /// another list: every card on the screen in its new rows has its new
+    /// poster asked for, by the look that cannot trust the rows measured.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_resized_grid_asks_for_every_card_on_the_screen() {
+        let (window, scroller, grid, shown) = poster_grid(2000);
+        all_on_screen_asked(&grid, &shown, 10);
+        let adjustment = scroller.vadjustment();
+        adjustment.set_value(adjustment.page_size() * 6.0);
+        all_on_screen_asked(&grid, &shown, 10);
+        let before = on_screen(&grid, &shown);
+        shown.nearing.asked.borrow_mut().clear();
+        window.set_default_size(640, 800);
+        shown.show(&films_tagged("wide", "Other", 2000, true), false, true);
+        crate::ui_test::spin_until(std::time::Duration::from_secs(10), || {
+            on_screen(&grid, &shown).len() < before.len()
+        });
+        let all = all_on_screen_asked(&grid, &shown, 10);
+        let after = on_screen(&grid, &shown);
+        let width = scroller.width();
+        window.destroy();
+        assert!(
+            all && after.len() < before.len(),
+            "all on screen: {all}; {width}px; before {before:?}, after {after:?}"
+        );
+    }
+
     /// Another list in the kept grid binds its cards again in place: GTK
-    /// makes no new ones, and the slots hold the new list's items.
+    /// makes no new ones, and the first card shows the new list's first
+    /// item.
     #[test]
     #[ignore = "needs a display; run on its own"]
     fn a_kept_grid_shows_another_list_without_new_cards() {
-        gtk::init().unwrap();
-        adw::init().unwrap();
-        let make = |tag: &str| {
-            let pages = Rc::new(pages());
-            pages.resize(300);
-            let films = (0..300)
-                .map(|n| movie(&format!("{tag}{n}"), &format!("Film {n}")))
-                .collect();
-            pages.fill(0, films);
-            pages
-        };
-        let (first, second) = (make("a"), make("b"));
-        let scroller = gtk::ScrolledWindow::new();
-        let window = gtk::Window::builder()
-            .default_width(1280)
-            .default_height(800)
-            .child(&scroller)
-            .build();
-        window.present();
-        crate::ui_test::spin_until(std::time::Duration::from_secs(2), || scroller.width() > 0);
+        let (window, scroller) = grid_window();
         let (grid, shown) = kept_grid(no_cards(), scroller.width());
-        shown.show(&first, false);
+        shown.show(&films_tagged("a", "Film", 300, false), false, true);
         scroller.set_child(Some(&grid));
         crate::ui_test::spin_until(std::time::Duration::from_secs(10), || grid.height() > 0);
         let before = perf::counts();
-        shown.show(&second, false);
+        shown.show(&films_tagged("b", "Other", 300, false), false, true);
         crate::ui_test::spin_until(std::time::Duration::from_millis(500), || false);
         let did = perf::counts().since(before);
-        let slot = shown
-            .slots
-            .item(0)
-            .and_downcast::<glib::BoxedAnyObject>()
-            .unwrap();
-        let holds_second = *slot.borrow::<glib::Object>() == second.store.item(0).unwrap();
+        let caption = caption_of(&card_at(&shown, 0));
         window.destroy();
-        assert_eq!((did.setup, did.bind > 0, holds_second), (0, true, true));
+        assert_eq!(
+            (did.setup, did.bind > 0, caption.as_str()),
+            (0, true, "Other 0")
+        );
     }
 
     /// The first widget at or under `widget` with `class`, depth first.
     fn with_class(widget: &gtk::Widget, class: &str) -> Option<gtk::Widget> {
-        if widget.has_css_class(class) {
-            return Some(widget.clone());
-        }
-        let mut child = widget.first_child();
-        while let Some(c) = child {
-            if let Some(found) = with_class(&c, class) {
-                return Some(found);
-            }
-            child = c.next_sibling();
-        }
-        None
+        crate::ui_test::find(widget, |w| w.has_css_class(class))
+    }
+
+    /// The caption under a card.
+    fn caption_of(card: &gtk::Widget) -> String {
+        with_class(card, "card-caption")
+            .and_downcast::<gtk::Label>()
+            .unwrap()
+            .label()
+            .to_string()
     }
 
     /// `count` films keyed `tag`, titled `title` and their number, each
@@ -3662,7 +4154,11 @@ mod tests {
 
     /// The card a kept grid shows at `position`.
     fn card_at(shown: &Shown, position: u32) -> gtk::Widget {
-        let item = shown.bound.borrow()[&position].upgrade().unwrap();
+        let item = shown
+            .bound()
+            .into_iter()
+            .find(|item| item.position() == position)
+            .unwrap();
         with_class(&item.child().unwrap(), "card-button").unwrap()
     }
 
@@ -3673,37 +4169,25 @@ mod tests {
     fn a_card_bound_again_is_filled_in_place() {
         let (window, scroller) = grid_window();
         let (grid, shown) = kept_grid(no_cards(), scroller.width());
-        shown.show(&films_tagged("a", "Film", 300, false), false);
+        shown.show(&films_tagged("a", "Film", 300, false), false, true);
         scroller.set_child(Some(&grid));
         crate::ui_test::spin_until(std::time::Duration::from_secs(10), || grid.height() > 0);
         let before = card_at(&shown, 0);
-        shown.show(&films_tagged("b", "Other", 300, false), false);
+        shown.show(&films_tagged("b", "Other", 300, false), false, true);
         crate::ui_test::spin_until(std::time::Duration::from_millis(300), || false);
         let after = card_at(&shown, 0);
-        let caption = with_class(&after, "card-caption")
-            .and_downcast::<gtk::Label>()
-            .unwrap()
-            .label();
+        let caption = caption_of(&after);
         window.destroy();
         assert_eq!((before == after, caption.as_str()), (true, "Other 0"));
     }
 
     /// Whether any card under `widget` shows a painted picture.
     fn painted(widget: &gtk::Widget) -> bool {
-        if let Some(picture) = widget.downcast_ref::<gtk::Picture>()
-            && picture.is_visible()
-            && picture.paintable().is_some()
-        {
-            return true;
-        }
-        let mut child = widget.first_child();
-        while let Some(c) = child {
-            if painted(&c) {
-                return true;
-            }
-            child = c.next_sibling();
-        }
-        false
+        crate::ui_test::find(widget, |w| {
+            w.downcast_ref::<gtk::Picture>()
+                .is_some_and(|p| p.is_visible() && p.paintable().is_some())
+        })
+        .is_some()
     }
 
     /// Cards whose posters are images served by a mock server.
@@ -3726,11 +4210,11 @@ mod tests {
     fn a_card_filled_again_draws_its_new_poster() {
         let (window, scroller) = grid_window();
         let (grid, shown) = kept_grid(cards_with_art("again"), scroller.width());
-        shown.show(&films_tagged("one", "Film", 300, false), false);
+        shown.show(&films_tagged("one", "Film", 300, false), false, true);
         scroller.set_child(Some(&grid));
         crate::ui_test::spin_until(std::time::Duration::from_secs(10), || grid.height() > 0);
         let before = perf::counts();
-        shown.show(&films_tagged("two", "Other", 300, true), false);
+        shown.show(&films_tagged("two", "Other", 300, true), false, true);
         let drawn = crate::ui_test::spin_until(std::time::Duration::from_secs(10), || {
             perf::counts().since(before).art_painted > 0
         });
@@ -3748,14 +4232,14 @@ mod tests {
         let (window, scroller) = grid_window();
         let first = films_tagged("stale", "Film", 300, true);
         let (grid, shown) = kept_grid(cards_with_art("stale"), scroller.width());
-        shown.show(&first, false);
+        shown.show(&first, false, true);
         scroller.set_child(Some(&grid));
         let before = perf::counts();
         // Moved on as soon as posters are asked for, before they come.
         crate::ui_test::spin_until(std::time::Duration::from_secs(10), || {
             perf::counts().since(before).art_requested > 0
         });
-        shown.show(&films_tagged("plain", "Other", 300, false), false);
+        shown.show(&films_tagged("plain", "Other", 300, false), false, true);
         crate::ui_test::spin_until(std::time::Duration::from_secs(1), || false);
         let did = perf::counts().since(before);
         let drawn = painted(grid.upcast_ref());
@@ -3801,7 +4285,7 @@ mod tests {
         scope_toggle(&home, MetaScope::Federated).set_active(true);
         scope_toggle(&home, MetaScope::All).set_active(true);
         let all = remade(&cache, &home);
-        federated.notify_one();
+        federated.open();
         crate::ui_test::spin_until(std::time::Duration::from_millis(500), || false);
         let shown = cache.shown.borrow().clone().unwrap();
         assert_eq!(
@@ -3821,7 +4305,7 @@ mod tests {
         scope_toggle(&home, MetaScope::All).set_active(true);
         scope_toggle(&home, MetaScope::Home).set_active(true);
         let settled = !scroller.has_css_class(PENDING) && !home.widgets.loading.is_visible();
-        all.notify_one();
+        all.open();
         crate::ui_test::spin_until(std::time::Duration::from_millis(500), || false);
         let shown = cache.shown.borrow().clone().unwrap();
         assert_eq!(
@@ -3865,7 +4349,7 @@ mod tests {
             catalog.sorted_asked().len() > before
         });
         let asked_while_held = catalog.sorted_asked().len() - before;
-        values.notify_one();
+        values.open();
         let all = remade(&cache, &home);
         assert!(crate::ui_test::spin_until(
             std::time::Duration::from_secs(5),
@@ -4045,5 +4529,105 @@ mod tests {
         assert!(view.widgets.scopes.is_empty());
         assert!(!view.widgets.offline.is_revealed());
         assert_eq!(count_text(&view), "8 films");
+    }
+
+    /// Leaving a library while a change is on its way: the root page's
+    /// scroller is neither dimmed nor untouchable after, and the page that
+    /// asked stops its spinner when the answer comes.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_change_left_on_its_way_leaves_nothing_dimmed() {
+        let (cache, catalog) = meta_parts();
+        let all = catalog.hold_values(MetaScope::All);
+        let (home, scroller) = open_in(&cache, LibraryKind::Movies);
+        scope_toggle(&home, MetaScope::All).set_active(true);
+        // As the app shows Home in the same place.
+        left(&scroller);
+        scroller.set_child(Some(&gtk::Label::new(Some("Home"))));
+        all.open();
+        crate::ui_test::spin_until(std::time::Duration::from_millis(500), || false);
+        assert_eq!(
+            (
+                scroller.has_css_class(PENDING),
+                scroller.can_target(),
+                home.widgets.loading.is_visible(),
+            ),
+            (false, true, false)
+        );
+    }
+
+    /// A sort picked while another scope is on its way is that scope's:
+    /// the scope comes, sorted so.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_sort_picked_while_a_scope_comes_keeps_the_scope() {
+        let (cache, catalog) = meta_parts();
+        let all = catalog.hold_values(MetaScope::All);
+        let (home, _scroller) = open_in(&cache, LibraryKind::Movies);
+        let flipped = !home.choice.borrow().sort.descending;
+        scope_toggle(&home, MetaScope::All).set_active(true);
+        home.change(Cause::Sort, |c| c.sort.descending = flipped);
+        all.open();
+        let shown = remade(&cache, &home);
+        let choice = shown.choice.borrow().clone();
+        assert_eq!(
+            (choice.scope(), choice.sort.descending),
+            (MetaScope::All, flipped)
+        );
+    }
+
+    /// A scope's answer that comes after another library opened in its
+    /// place is not shown over it.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_scope_that_comes_after_another_library_opened_is_not_shown() {
+        let (cache, catalog) = meta_parts();
+        let all = catalog.hold_values(MetaScope::All);
+        let (movies, scroller) = open_in(&cache, LibraryKind::Movies);
+        scope_toggle(&movies, MetaScope::All).set_active(true);
+        let shows = open_with(&cache, LibraryKind::Shows, &scroller);
+        all.open();
+        crate::ui_test::spin_until(std::time::Duration::from_millis(500), || false);
+        let shown = cache.shown.borrow().clone().unwrap();
+        assert!(Rc::ptr_eq(&shown, &shows));
+    }
+
+    /// The sorted first page asked for as a library opens is the
+    /// opening's to stop, as a later change's would be.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn an_opening_s_early_page_can_be_stopped() {
+        let cache = cache(SavedChoices::default());
+        saved_drama(&cache);
+        let (view, _) = open_in(&cache, LibraryKind::Movies);
+        assert!(!view.shared.base.inflight.borrow().is_empty());
+    }
+
+    /// A scrolled grid given another list is moved to its top first: the
+    /// cards bound at the old offset fetch none of the new list's pages
+    /// there, and the cards at the top show the new list once it has.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_scrolled_grid_given_another_list_fetches_no_page_at_the_old_offset() {
+        let (window, scroller) = grid_window();
+        let (grid, shown) = kept_grid(no_cards(), scroller.width());
+        shown.show(&films_tagged("a", "Film", 2000, false), false, true);
+        scroller.set_child(Some(&grid));
+        crate::ui_test::spin_until(std::time::Duration::from_secs(10), || grid.height() > 0);
+        let adjustment = scroller.vadjustment();
+        adjustment.set_value(adjustment.upper());
+        crate::ui_test::spin_until(std::time::Duration::from_millis(500), || false);
+        // Its first page loaded, the rest placeholders.
+        let next = films_tagged("b", "Other", page_size(), false);
+        next.resize(2000);
+        adjustment.set_value(0.0);
+        shown.show(&next, false, false);
+        let top = crate::ui_test::spin_until(std::time::Duration::from_secs(5), || {
+            shown.bound().iter().any(|item| item.position() == 0)
+                && caption_of(&card_at(&shown, 0)) == "Other 0"
+        });
+        let asked: Vec<u32> = next.asked.borrow().iter().copied().collect();
+        window.destroy();
+        assert!(top && asked.iter().all(|page| *page < 5), "{top} {asked:?}");
     }
 }

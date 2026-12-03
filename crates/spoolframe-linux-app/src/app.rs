@@ -2572,7 +2572,7 @@ impl Component for App {
                 }
             }
             Msg::MinimizePlayer => {
-                close_player(widgets);
+                widgets.layers.close_player();
                 self.refresh_home(&sender);
                 // A subtitle found while it played is the item's now; the
                 // page under the player read its tracks before.
@@ -5133,7 +5133,7 @@ impl App {
         widgets.mini_bar.detach();
         widgets.mpris.detach();
         self.now_playing.send_replace(None);
-        close_player(widgets);
+        widgets.layers.close_player();
     }
 
     /// Whether Home is what the window shows, nothing over it.
@@ -6269,6 +6269,8 @@ fn clear(content: &gtk::Box) {
 /// place of a library grid, and takes the library's menus, bar and
 /// Filters pane away with it.
 fn show_content(widgets: &AppWidgets) {
+    // A library change still on its way leaves the scroller as it was.
+    crate::library::left(&widgets.scroller);
     widgets.library_controls.set_child(gtk::Widget::NONE);
     widgets.library_bar.set_child(gtk::Widget::NONE);
     widgets.library_pane.set_show_sidebar(false);
@@ -6422,9 +6424,7 @@ impl Layers {
 
     /// Whether the full player or Now Playing covers the window.
     fn showing_player(&self) -> bool {
-        self.window_stack
-            .visible_page()
-            .is_some_and(|p| is_player(&p))
+        player_on_top(&self.window_stack)
     }
 
     /// Closes the full player or Now Playing, leaving whatever page was
@@ -6440,7 +6440,7 @@ impl Layers {
     fn hide_under_player(&self, bar: &gtk::Revealer) {
         let bar = bar.clone();
         self.window_stack.connect_visible_page_notify(move |stack| {
-            bar.set_visible(!stack.visible_page().is_some_and(|p| is_player(&p)));
+            bar.set_visible(!player_on_top(stack));
         });
     }
 }
@@ -6453,10 +6453,10 @@ fn is_player(page: &adw::NavigationPage) -> bool {
     page.tag().as_deref() == Some(PLAYER_TAG)
 }
 
-/// Closes the full player or Now Playing, leaving whatever page was under
-/// it.
-fn close_player(widgets: &AppWidgets) {
-    widgets.layers.close_player();
+/// Whether the full player or Now Playing is `window_stack`'s page on
+/// top ([`Layers::showing_player`]).
+fn player_on_top(window_stack: &adw::NavigationView) -> bool {
+    window_stack.visible_page().is_some_and(|p| is_player(&p))
 }
 
 /// An item page that did not load; `reopen` gives it another go in its

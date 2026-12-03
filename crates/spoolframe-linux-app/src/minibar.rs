@@ -641,17 +641,16 @@ fn pan_done(elapsed: f64, range: f64) -> bool {
 /// Where the pan is `elapsed` seconds in, over text `range` px too wide:
 /// a pause, 28 px a second along, a pause, and back.
 fn pan_offset(elapsed: f64, range: f64) -> f64 {
-    let pause = PAN_PAUSE;
     let travel = range / PAN_SPEED;
     let phase = elapsed % pan_cycle(range);
-    let offset = if phase < pause {
+    let offset = if phase < PAN_PAUSE {
         0.0
-    } else if phase < pause + travel {
-        (phase - pause) * PAN_SPEED
-    } else if phase < 2.0 * pause + travel {
+    } else if phase < PAN_PAUSE + travel {
+        (phase - PAN_PAUSE) * PAN_SPEED
+    } else if phase < 2.0 * PAN_PAUSE + travel {
         range
     } else {
-        range - (phase - 2.0 * pause - travel) * PAN_SPEED
+        range - (phase - 2.0 * PAN_PAUSE - travel) * PAN_SPEED
     };
     offset.clamp(0.0, range)
 }

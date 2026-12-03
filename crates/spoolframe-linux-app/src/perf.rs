@@ -136,67 +136,99 @@ pub(crate) fn delivered(done: Instant) {
     );
 }
 
-/// Running totals of the main thread's grid and artwork work, never
-/// reset: a probe reads what changed since it began ([`Counts::since`]),
-/// so two probes at once do not take each other's counts.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Counts {
+/// `work` on Relm4's runtime, [`timed`] in the span current now; its
+/// output is [`delivered`] when waited for ([`Spawned::output`]).
+pub(crate) fn spawn_timed<F>(work: F) -> Spawned<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    use tracing::Instrument as _;
+    Spawned(relm4::spawn(timed(work).in_current_span()))
+}
+
+/// Work [`spawn_timed`] started: stopped by its abort handle, or waited
+/// for.
+pub(crate) struct Spawned<T>(tokio::task::JoinHandle<(T, Instant)>);
+
+impl<T> Spawned<T> {
+    /// What stops the work, for whoever overtakes it.
+    pub(crate) fn abort_handle(&self) -> tokio::task::AbortHandle {
+        self.0.abort_handle()
+    }
+
+    /// The work's output, its delivery reported; an error when it was
+    /// stopped or panicked.
+    pub(crate) async fn output(self) -> Result<T, tokio::task::JoinError> {
+        let (output, done) = self.0.await?;
+        delivered(done);
+        Ok(output)
+    }
+}
+
+/// The [`Counts`] struct from one list of its fields: [`Counts::since`]
+/// and [`Counts::named`] go through them all, so a field added is in
+/// both.
+macro_rules! counts {
+    ($($(#[$doc:meta])* $field:ident),* $(,)?) => {
+        /// Running totals of the main thread's grid and artwork work, never
+        /// reset: a probe reads what changed since it began ([`Counts::since`]),
+        /// so two probes at once do not take each other's counts.
+        #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+        pub(crate) struct Counts {
+            $($(#[$doc])* pub $field: u64,)*
+        }
+
+        impl Counts {
+            /// What was counted since `start`.
+            pub(crate) fn since(self, start: Counts) -> Counts {
+                Counts {
+                    $($field: self.$field - start.$field,)*
+                }
+            }
+
+            /// How many counts there are.
+            const FIELDS: usize = [$(stringify!($field)),*].len();
+
+            /// Each count with its name, as a span's field is named.
+            pub(crate) fn named(&self) -> [(&'static str, u64); Self::FIELDS] {
+                [$((stringify!($field), self.$field)),*]
+            }
+        }
+    };
+}
+
+counts! {
     /// A grid factory's calls, and the time its binds took.
-    pub setup: u64,
-    pub bind: u64,
-    pub unbind: u64,
-    pub bind_us: u64,
+    setup,
+    bind,
+    unbind,
+    bind_us,
     /// Poster cards built, and placeholders built for items not loaded.
-    pub cards: u64,
-    pub placeholders: u64,
+    cards,
+    placeholders,
     /// Artwork asked for by a tile, and how each ended: bytes from the
     /// device's cache (`art_cached`) or the server; decoded (with the time
     /// it took, off the main thread, and how many took over a frame);
     /// painted, or dropped because its tile had gone, or failed.
-    pub art_requested: u64,
+    art_requested,
     /// Painted at once from the decoded artwork kept.
-    pub art_texture_hit: u64,
-    pub art_cached: u64,
-    pub art_decoded: u64,
-    pub art_decode_us: u64,
-    pub art_slow_decodes: u64,
-    pub art_painted: u64,
-    pub art_dropped: u64,
-    pub art_failed: u64,
+    art_texture_hit,
+    art_cached,
+    art_decoded,
+    art_decode_us,
+    art_slow_decodes,
+    art_painted,
+    art_dropped,
+    art_failed,
     /// Time artwork bytes took to come back from the device cache or the
     /// server, off the main thread; the decode is off it too, and painting
     /// the decoded image is on it.
-    pub art_fetch_us: u64,
-    pub art_paint_us: u64,
-    /// A control's handler run while the app set its own controls.
-    pub reentries: u64,
+    art_fetch_us,
+    art_paint_us,
 }
 
 impl Counts {
-    /// What was counted since `start`.
-    pub(crate) fn since(self, start: Counts) -> Counts {
-        Counts {
-            setup: self.setup - start.setup,
-            bind: self.bind - start.bind,
-            unbind: self.unbind - start.unbind,
-            bind_us: self.bind_us - start.bind_us,
-            cards: self.cards - start.cards,
-            placeholders: self.placeholders - start.placeholders,
-            art_requested: self.art_requested - start.art_requested,
-            art_texture_hit: self.art_texture_hit - start.art_texture_hit,
-            art_cached: self.art_cached - start.art_cached,
-            art_decoded: self.art_decoded - start.art_decoded,
-            art_decode_us: self.art_decode_us - start.art_decode_us,
-            art_slow_decodes: self.art_slow_decodes - start.art_slow_decodes,
-            art_painted: self.art_painted - start.art_painted,
-            art_dropped: self.art_dropped - start.art_dropped,
-            art_failed: self.art_failed - start.art_failed,
-            art_fetch_us: self.art_fetch_us - start.art_fetch_us,
-            art_paint_us: self.art_paint_us - start.art_paint_us,
-            reentries: self.reentries - start.reentries,
-        }
-    }
-
     /// Artwork asked for and not yet ended.
     fn art_pending(self) -> u64 {
         self.art_requested
@@ -533,25 +565,8 @@ impl Probe {
             let work = counts().since(self.start);
             settle.record("settled_us", self.busy_us.get());
             settle.record("timed_out", timed_out);
-            for (name, value) in [
-                ("setup", work.setup),
-                ("bind", work.bind),
-                ("unbind", work.unbind),
-                ("bind_us", work.bind_us),
-                ("cards", work.cards),
-                ("placeholders", work.placeholders),
-                ("art_requested", work.art_requested),
-                ("art_texture_hit", work.art_texture_hit),
-                ("art_cached", work.art_cached),
-                ("art_decoded", work.art_decoded),
-                ("art_decode_us", work.art_decode_us),
-                ("art_slow_decodes", work.art_slow_decodes),
-                ("art_painted", work.art_painted),
-                ("art_dropped", work.art_dropped),
-                ("art_failed", work.art_failed),
-                ("art_fetch_us", work.art_fetch_us),
-                ("art_paint_us", work.art_paint_us),
-            ] {
+            // Each one declared on the span (`frame.settle`, in `first`).
+            for (name, value) in work.named() {
                 settle.record(name, value);
             }
             // To weigh the decoded-artwork budget (a setting): what it
@@ -575,7 +590,6 @@ impl Probe {
         if let Some(wait) = self.wait.borrow_mut().take() {
             tracing::trace!(target: TARGET, parent: &wait, "frame.missed");
         }
-        self.interaction.borrow_mut().take();
         self.stop(clock);
     }
 

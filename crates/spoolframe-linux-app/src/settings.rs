@@ -213,21 +213,11 @@ impl Settings {
     /// sooner: the server reads every item of a page before it answers.
     /// Read once at start-up: pages already fetched are kept by it.
     pub fn page_size(&self) -> u32 {
-        self.file
-            .integer(LIBRARY, PAGE_SIZE)
-            .ok()
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|n| PAGE_SIZES.contains(n))
-            .unwrap_or(DEFAULT_PAGE_SIZE)
+        self.ranged(LIBRARY, PAGE_SIZE, &PAGE_SIZES, DEFAULT_PAGE_SIZE)
     }
 
     pub fn set_page_size(&mut self, size: u32) {
-        self.file.set_integer(
-            LIBRARY,
-            PAGE_SIZE,
-            size.clamp(*PAGE_SIZES.start(), *PAGE_SIZES.end()) as i32,
-        );
-        self.save();
+        self.set_ranged(LIBRARY, PAGE_SIZE, &PAGE_SIZES, size);
     }
 
     /// How much decoded artwork is kept in memory, in MiB (Settings ›
@@ -235,20 +225,46 @@ impl Settings {
     /// keeps more posters drawn at once when a grid is made again. Read
     /// once at start-up.
     pub fn texture_cache_mib(&self) -> u32 {
-        self.file
-            .integer(LIBRARY, TEXTURE_CACHE)
-            .ok()
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|n| TEXTURE_CACHE_MIBS.contains(n))
-            .unwrap_or(DEFAULT_TEXTURE_CACHE_MIB)
+        self.ranged(
+            LIBRARY,
+            TEXTURE_CACHE,
+            &TEXTURE_CACHE_MIBS,
+            DEFAULT_TEXTURE_CACHE_MIB,
+        )
     }
 
     pub fn set_texture_cache_mib(&mut self, mib: u32) {
-        self.file.set_integer(
-            LIBRARY,
-            TEXTURE_CACHE,
-            mib.clamp(*TEXTURE_CACHE_MIBS.start(), *TEXTURE_CACHE_MIBS.end()) as i32,
-        );
+        self.set_ranged(LIBRARY, TEXTURE_CACHE, &TEXTURE_CACHE_MIBS, mib);
+    }
+
+    /// The number kept under `group` and `key`, or `default` when there is
+    /// none or it is out of `range`.
+    fn ranged(
+        &self,
+        group: &str,
+        key: &str,
+        range: &std::ops::RangeInclusive<u32>,
+        default: u32,
+    ) -> u32 {
+        self.file
+            .integer(group, key)
+            .ok()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| range.contains(n))
+            .unwrap_or(default)
+    }
+
+    /// Keeps `value` under `group` and `key`, brought into `range`.
+    fn set_ranged(
+        &mut self,
+        group: &str,
+        key: &str,
+        range: &std::ops::RangeInclusive<u32>,
+        value: u32,
+    ) {
+        let value = value.clamp(*range.start(), *range.end());
+        self.file
+            .set_integer(group, key, i32::try_from(value).unwrap_or(i32::MAX));
         self.save();
     }
 

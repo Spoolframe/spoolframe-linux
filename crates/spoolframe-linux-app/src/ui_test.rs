@@ -1,5 +1,5 @@
 //! What the display tests share: run the main loop until something holds,
-//! and find a row by its title.
+//! and find a widget, or a row by its title.
 
 use std::time::{Duration, Instant};
 
@@ -36,4 +36,23 @@ pub fn row_titled(root: &gtk::Widget, title: &str) -> Option<adw::ActionRow> {
         child = widget.next_sibling();
     }
     None
+}
+
+/// The first widget at or under `root`, depth first, for which `matches`
+/// holds.
+pub fn find(root: &gtk::Widget, matches: impl Fn(&gtk::Widget) -> bool) -> Option<gtk::Widget> {
+    fn walk(widget: &gtk::Widget, matches: &dyn Fn(&gtk::Widget) -> bool) -> Option<gtk::Widget> {
+        if matches(widget) {
+            return Some(widget.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            if let Some(found) = walk(&c, matches) {
+                return Some(found);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+    walk(root, &matches)
 }

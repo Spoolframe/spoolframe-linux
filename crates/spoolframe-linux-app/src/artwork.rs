@@ -71,10 +71,10 @@ impl Art {
         })
     }
 
-    /// Draws the first of `kinds` the item has over `tile`, once it loads.
+    /// Draws the first of `kinds` the item has into `sink`, once it loads.
     pub fn show(
         self: &Rc<Self>,
-        tile: &gtk::Overlay,
+        sink: impl Into<Sink>,
         artwork: &[Artwork],
         kinds: &[ArtworkKind],
         size: ArtworkSize,
@@ -82,7 +82,7 @@ impl Art {
         let Some(id) = first_of(artwork, kinds) else {
             return;
         };
-        self.show_id(tile, &id, size);
+        self.show_id(sink, &id, size);
     }
 
     /// Draws the first of `kinds` the item has over `tile` as a wide hero
@@ -120,7 +120,7 @@ impl Art {
                 Err(e) => return tracing::warn!(error = %e, "backdrop is not an image to show"),
             };
             let Some(shown) = tile.upgrade() else { return };
-            let painted = paint(&shown, &texture);
+            let painted = paint_tile(&shown, &texture);
             drop(shown);
             let known = backdrop.faces.is_some();
             painted.set_faces(backdrop.faces);
@@ -159,13 +159,11 @@ impl Art {
         }
     }
 
-    /// Draws the artwork `id` names over `tile`, once it loads: a
-    /// playlist's cover (PX-53), which is not one of an item's kinds.
-    /// Paints the first of `kinds` the item has over `tile` now, if it was
-    /// decoded before and is kept; true when it was.
+    /// Paints the first of `kinds` the item has into `sink` now, if it was
+    /// decoded before and is kept; true when it was, or the item has none.
     pub fn kept(
         &self,
-        tile: &gtk::Overlay,
+        sink: &Sink,
         artwork: &[Artwork],
         kinds: &[ArtworkKind],
         size: ArtworkSize,
@@ -173,30 +171,37 @@ impl Art {
         let Some(id) = first_of(artwork, kinds) else {
             return true;
         };
-        match textures().get(&texture_key(&self.server, &id, size)) {
-            Some(texture) => {
-                perf::count(|c| {
-                    c.art_requested += 1;
-                    c.art_texture_hit += 1;
-                });
-                painted(tile, texture.value());
-                true
-            }
-            None => false,
-        }
+        self.paint_kept(sink, &id, size)
     }
 
-    pub fn show_id(self: &Rc<Self>, tile: &gtk::Overlay, id: &ArtworkId, size: ArtworkSize) {
-        self.show_id_while(tile, id, size, None);
+    /// Paints artwork `id` into `sink` now, the same texture as before, if
+    /// it was decoded before and is kept (the renderer keeps its upload
+    /// too); true when it was.
+    fn paint_kept(&self, sink: &Sink, id: &ArtworkId, size: ArtworkSize) -> bool {
+        let Some(texture) = textures().get(&texture_key(&self.server, id, size)) else {
+            return false;
+        };
+        perf::count(|c| {
+            c.art_requested += 1;
+            c.art_texture_hit += 1;
+        });
+        painted(sink, texture.value());
+        true
     }
 
-    /// [`Self::show`] onto a tile that is used again for another item (a
+    /// Draws the artwork `id` names into `sink`, once it loads: a
+    /// playlist's cover (PX-53), which is not one of an item's kinds.
+    pub fn show_id(self: &Rc<Self>, sink: impl Into<Sink>, id: &ArtworkId, size: ArtworkSize) {
+        self.show_id_while(sink.into(), id, size, None);
+    }
+
+    /// [`Self::show`] into a sink that is used again for another item (a
     /// library grid's card): drawn only while `wanted` holds. Whoever
-    /// fills the tile again clears it, so artwork that comes late for the
+    /// fills the card again clears it, so artwork that comes late for the
     /// item before is neither decoded nor drawn.
     pub fn show_while(
         self: &Rc<Self>,
-        tile: &gtk::Overlay,
+        sink: impl Into<Sink>,
         artwork: &[Artwork],
         kinds: &[ArtworkKind],
         size: ArtworkSize,
@@ -205,35 +210,31 @@ impl Art {
         let Some(id) = first_of(artwork, kinds) else {
             return;
         };
-        self.show_id_while(tile, &id, size, Some(wanted));
+        self.show_id_while(sink.into(), &id, size, Some(wanted));
     }
 
     /// [`Self::show_id`], drawn only while `wanted` holds; without it,
-    /// while the tile lives.
+    /// while the sink wants it ([`ArtSink::wanted`]).
     fn show_id_while(
         self: &Rc<Self>,
-        tile: &gtk::Overlay,
+        sink: Sink,
         id: &ArtworkId,
         size: ArtworkSize,
         wanted: Option<Wanted>,
     ) {
-        let key = texture_key(&self.server, id, size);
-        perf::count(|c| c.art_requested += 1);
-        // Decoded before, and kept: painted now, the same texture, so the
-        // renderer keeps its upload too.
-        if let Some(texture) = textures().get(&key) {
-            perf::count(|c| c.art_texture_hit += 1);
-            painted(tile, texture.value());
+        if self.paint_kept(&sink, id, size) {
             return;
         }
+        perf::count(|c| c.art_requested += 1);
+        let key = texture_key(&self.server, id, size);
         let (session, server, cache, id) = (
             self.session.clone(),
             self.server.clone(),
             self.cache.clone(),
             id.clone(),
         );
-        load(tile, key, wanted, move |network| async move {
-            fetch(session, server, cache, id, size, network).await
+        load(sink, key, wanted, move |network| async move {
+            fetch(session, server, cache, id, size, Some(network)).await
         });
     }
 
@@ -384,20 +385,18 @@ pub type Wanted = Arc<AtomicBool>;
 /// What became of a tile's artwork off the main thread.
 #[derive(Debug)]
 enum Prepared {
-    /// Its texture, with how long the bytes took to come, and the decode
-    /// when this request made it (`None`: another request decoded it, or
-    /// it was kept).
+    /// Its texture, and the decode when this request made it (`None`:
+    /// another request decoded it, or it was kept).
     Texture {
         texture: gdk::Texture,
-        fetch: Duration,
         decode: Option<Duration>,
     },
     /// The bytes did not come.
-    NoBytes(BackendError, Duration),
+    NoBytes(BackendError),
     /// The bytes are no image to show.
-    NotImage(String, Duration),
+    NotImage(String),
     /// The tile went before its turn to be decoded: nothing was decoded.
-    TileGone(Duration),
+    TileGone,
 }
 
 /// How many artworks are decoded at once: half the processors, two to
@@ -418,156 +417,218 @@ fn decoders() -> &'static tokio::sync::Semaphore {
 /// thread (`gdk_texture_new_from_bytes` is documented thread-safe, and
 /// `gdk::Texture` is `Send`); only painting it needs the main thread.
 /// The texture is kept ([`textures`]) under `key`, and two requests for
-/// one key at once decode it once. Runs on the tokio runtime, where the
-/// cache spawns its decode.
+/// one key at once decode it once: the one that decodes takes a turn,
+/// the other waits for it without one. Runs on the tokio runtime, where
+/// the cache spawns its decode. Hands back how long the bytes took too.
 async fn prepare(
     key: String,
     bytes: impl std::future::Future<Output = Result<Vec<u8>, BackendError>>,
     wanted: Arc<AtomicBool>,
-) -> Prepared {
+) -> (Prepared, Duration) {
     let started = Instant::now();
     let bytes = bytes.await;
     let fetch = started.elapsed();
     let bytes = match bytes {
         Ok(bytes) => bytes,
-        Err(e) => return Prepared::NoBytes(e, fetch),
+        Err(e) => return (Prepared::NoBytes(e), fetch),
     };
     let gone = || !wanted.load(Ordering::Relaxed);
     if gone() {
-        return Prepared::TileGone(fetch);
+        return (Prepared::TileGone, fetch);
     }
-    let Ok(_turn) = decoders().acquire().await else {
-        unreachable!("the decoders' semaphore is never closed")
-    };
-    if gone() {
-        return Prepared::TileGone(fetch);
-    }
-    // Set by the decode, when this request is the one that runs it.
-    let took = Arc::new(std::sync::Mutex::new(None));
-    let decoded = {
-        let took = took.clone();
-        textures()
-            .get_or_fetch(&key, move || async move {
-                let (texture, decode) = tokio::task::spawn_blocking(move || {
-                    let started = Instant::now();
-                    (decode(&bytes), started.elapsed())
+    let bytes = Arc::new(bytes);
+    // Twice at most: a decode another request began and gave up (its tile
+    // went while it waited for its turn) is this one's to run.
+    for _ in 0..2 {
+        // Set by the decode, when this request is the one that runs it.
+        let took = Arc::new(std::sync::Mutex::new(None));
+        let decoded = {
+            let (took, bytes, wanted) = (took.clone(), bytes.clone(), wanted.clone());
+            textures()
+                .get_or_fetch(&key, move || async move {
+                    let Ok(_turn) = decoders().acquire().await else {
+                        unreachable!("the decoders' semaphore is never closed")
+                    };
+                    if !wanted.load(Ordering::Relaxed) {
+                        return Err(anyhow::anyhow!("the tile went before its decode"));
+                    }
+                    let (texture, decode) = tokio::task::spawn_blocking(move || {
+                        let started = Instant::now();
+                        (decode(&bytes), started.elapsed())
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("the decode did not finish: {e}"))?;
+                    *took
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(decode);
+                    texture.map_err(anyhow::Error::msg)
                 })
                 .await
-                .map_err(|e| anyhow::anyhow!("the decode did not finish: {e}"))?;
-                *took
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(decode);
-                texture.map_err(anyhow::Error::msg)
-            })
-            .await
-    };
-    let decode = *took
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match decoded {
-        Ok(entry) => Prepared::Texture {
-            texture: entry.value().clone(),
-            fetch,
-            decode,
-        },
-        Err(e) => Prepared::NotImage(e.to_string(), fetch),
+        };
+        let decode = *took
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match decoded {
+            Ok(entry) => {
+                let texture = entry.value().clone();
+                return (Prepared::Texture { texture, decode }, fetch);
+            }
+            Err(_) if gone() => return (Prepared::TileGone, fetch),
+            // A real failure fails again, and is told then.
+            Err(_) if decode.is_none() => continue,
+            Err(e) => return (Prepared::NotImage(e.to_string()), fetch),
+        }
     }
+    (
+        Prepared::NotImage("the image was not decoded".to_owned()),
+        fetch,
+    )
 }
 
 /// Runs `bytes` on Relm4's tokio runtime, where the SDK's networking lives,
-/// decodes them there too ([`prepare`]), and paints the image over `tile`
+/// decodes them there too ([`prepare`]), and paints the image into `sink`
 /// on the main loop. `bytes` is told where to mark that it went to the
 /// server; each step is counted ([`perf::Counts`]). Painted only while
-/// `wanted` holds; without one, while the tile lives. A tile used again
+/// `wanted` holds; without one, while the sink wants it. A card used again
 /// passes its own: a handler on its `destroy` for each load would pile up.
-fn load<B, F>(tile: &gtk::Overlay, key: String, wanted: Option<Wanted>, bytes: B)
+fn load<B, F>(sink: Sink, key: String, wanted: Option<Wanted>, bytes: B)
 where
-    B: FnOnce(Option<Arc<AtomicBool>>) -> F,
+    B: FnOnce(Arc<AtomicBool>) -> F,
     F: std::future::Future<Output = Result<Vec<u8>, BackendError>> + Send + 'static,
 {
     let network = Arc::new(AtomicBool::new(false));
-    let wanted = wanted.unwrap_or_else(|| {
-        let wanted = Arc::new(AtomicBool::new(true));
-        let gone = wanted.clone();
-        tile.connect_destroy(move |_| gone.store(false, Ordering::Relaxed));
-        wanted
-    });
-    let bytes = bytes(Some(network.clone()));
+    let wanted = wanted.unwrap_or_else(|| sink.0.wanted());
+    let bytes = bytes(network.clone());
     let work = relm4::spawn(prepare(key, bytes, wanted.clone()));
-    let tile = tile.downgrade();
     glib::spawn_future_local(async move {
         let prepared = work.await;
         if !network.load(Ordering::Relaxed) {
             perf::count(|c| c.art_cached += 1);
         }
-        let texture = match prepared {
-            Ok(Prepared::Texture {
-                texture,
-                fetch,
-                decode,
-            }) => {
-                perf::count(|c| {
-                    c.art_fetch_us += perf::micros(fetch);
-                    if let Some(decode) = decode {
-                        c.art_decoded += 1;
-                        c.art_decode_us += perf::micros(decode);
-                        c.art_slow_decodes += u64::from(decode > perf::SLOW_DECODE);
-                    }
-                });
-                texture
-            }
-            Ok(Prepared::TileGone(fetch)) => {
-                perf::count(|c| {
-                    c.art_fetch_us += perf::micros(fetch);
-                    c.art_dropped += 1;
-                });
-                return;
-            }
-            Ok(Prepared::NoBytes(e, fetch)) => {
-                perf::count(|c| {
-                    c.art_fetch_us += perf::micros(fetch);
-                    c.art_failed += 1;
-                });
-                return tracing::debug!(error = %e, "no artwork");
-            }
-            Ok(Prepared::NotImage(e, fetch)) => {
-                perf::count(|c| {
-                    c.art_fetch_us += perf::micros(fetch);
-                    c.art_failed += 1;
-                });
-                return tracing::warn!(error = %e, "artwork is not an image to show");
+        let prepared = match prepared {
+            Ok((prepared, fetch)) => {
+                perf::count(|c| c.art_fetch_us += perf::micros(fetch));
+                prepared
             }
             Err(e) => {
                 perf::count(|c| c.art_failed += 1);
                 return tracing::warn!(error = %e, "artwork fetch panicked");
             }
         };
-        // A tile filled again since shows another item: not this one's.
-        match tile.upgrade().filter(|_| wanted.load(Ordering::Relaxed)) {
-            Some(tile) => painted(&tile, &texture),
-            None => perf::count(|c| c.art_dropped += 1),
+        let texture = match prepared {
+            Prepared::Texture { texture, decode } => {
+                if let Some(decode) = decode {
+                    perf::count(|c| {
+                        c.art_decoded += 1;
+                        c.art_decode_us += perf::micros(decode);
+                        c.art_slow_decodes += u64::from(decode > perf::SLOW_DECODE);
+                    });
+                }
+                texture
+            }
+            Prepared::TileGone => {
+                perf::count(|c| c.art_dropped += 1);
+                return;
+            }
+            Prepared::NoBytes(e) => {
+                perf::count(|c| c.art_failed += 1);
+                return tracing::debug!(error = %e, "no artwork");
+            }
+            Prepared::NotImage(e) => {
+                perf::count(|c| c.art_failed += 1);
+                return tracing::warn!(error = %e, "artwork is not an image to show");
+            }
+        };
+        // A card filled again since shows another item: not this one's.
+        if wanted.load(Ordering::Relaxed) {
+            painted(&sink, &texture);
+        } else {
+            perf::count(|c| c.art_dropped += 1);
         }
     });
 }
 
-/// [`paint`], counted.
-fn painted(tile: &gtk::Overlay, texture: &gdk::Texture) {
+/// [`ArtSink::paint`], counted; dropped when what it paints went.
+fn painted(sink: &Sink, texture: &gdk::Texture) {
     let started = Instant::now();
-    paint(tile, texture);
+    if !sink.0.paint(texture) {
+        return perf::count(|c| c.art_dropped += 1);
+    }
     perf::count(|c| {
         c.art_painted += 1;
         c.art_paint_us += perf::micros(started.elapsed());
     });
 }
 
+/// Where a loaded artwork is drawn. A load keeps it while the image comes,
+/// so it holds its widgets weakly: one that went is not kept alive for a
+/// poster nobody will see.
+pub trait ArtSink {
+    /// Draws `texture` in place of the placeholder; false when what it
+    /// draws on went, and nothing was drawn.
+    fn paint(&self, texture: &gdk::Texture) -> bool;
+
+    /// A token cleared once the artwork is not wanted any more, for a load
+    /// that was handed none of its own ([`Art::show_while`] hands one).
+    /// By default, one that holds: the sink's weak hold still drops a
+    /// paint for widgets that went.
+    fn wanted(&self) -> Wanted {
+        Arc::new(AtomicBool::new(true))
+    }
+}
+
+/// An [`ArtSink`] to hand to [`Art`]: shared, as a load and the card it
+/// is for both keep it. A plain tile converts to one ([`TileSink`]).
+#[derive(Clone)]
+pub struct Sink(Rc<dyn ArtSink>);
+
+impl Sink {
+    pub fn new(sink: impl ArtSink + 'static) -> Self {
+        Self(Rc::new(sink))
+    }
+}
+
+impl From<&gtk::Overlay> for Sink {
+    fn from(tile: &gtk::Overlay) -> Self {
+        Self::new(TileSink(tile.downgrade()))
+    }
+}
+
+/// The sink for a tile made by [`crate::views::tile`] and painted once:
+/// its image replaces the placeholder ([`paint_tile`]). Wanted while the
+/// tile lives.
+pub struct TileSink(glib::WeakRef<gtk::Overlay>);
+
+impl ArtSink for TileSink {
+    fn paint(&self, texture: &gdk::Texture) -> bool {
+        let Some(tile) = self.0.upgrade() else {
+            return false;
+        };
+        paint_tile(&tile, texture);
+        true
+    }
+
+    fn wanted(&self) -> Wanted {
+        let wanted = Arc::new(AtomicBool::new(true));
+        match self.0.upgrade() {
+            Some(tile) => {
+                let gone = wanted.clone();
+                tile.connect_destroy(move |_| gone.store(false, Ordering::Relaxed));
+            }
+            None => wanted.store(false, Ordering::Relaxed),
+        }
+        wanted
+    }
+}
+
 /// Replaces the tile's placeholder with the image, at the placeholder's
 /// size, and hides the placeholder's title. Overlays on the tile (progress,
 /// watched badge) stay on top. What draws the image, for its faces.
-/// A tile that has its picture already (painted before, or a reused card's
-/// kept for it) has the image put in that one: a new widget each time
-/// is styled and later disposed of, which a grid's cards did by the
-/// hundred.
-fn paint(tile: &gtk::Overlay, texture: &gdk::Texture) -> Unsized {
+/// A tile painted before has the image put in the picture it has: a new
+/// widget each time is styled and later disposed of. A grid's cards,
+/// filled again by the hundred, paint their own picture instead
+/// ([`crate::views::GridCard`]).
+fn paint_tile(tile: &gtk::Overlay, texture: &gdk::Texture) -> Unsized {
     let paintable = Unsized::new(texture);
     if let Some(picture) = tile_image(tile) {
         picture.set_paintable(Some(&paintable));
@@ -576,13 +637,8 @@ fn paint(tile: &gtk::Overlay, texture: &gdk::Texture) -> Unsized {
         let (width, height) = tile
             .child()
             .map_or((-1, -1), |c| (c.width_request(), c.height_request()));
-        let picture = gtk::Picture::builder()
-            .paintable(&paintable)
-            .content_fit(gtk::ContentFit::Fill)
-            .width_request(width)
-            .height_request(height)
-            .css_classes(["tile-image"])
-            .build();
+        let picture = tile_picture(width, height);
+        picture.set_paintable(Some(&paintable));
         tile.set_child(Some(&picture));
     }
     // The tile's own colour no longer shows: not at the rounded corners
@@ -598,14 +654,30 @@ fn paint(tile: &gtk::Overlay, texture: &gdk::Texture) -> Unsized {
     paintable
 }
 
-/// A tile's class once its image is drawn ([`paint`]).
+/// A tile's class once its image is drawn ([`paint_tile`]): style.css
+/// makes its placeholder's colour clear under it.
 pub const PAINTED: &str = "tile-painted";
 
-/// The picture among `tile`'s children that draws its image, if it has one.
+/// The class of the picture that draws a tile's image: how a tile painted
+/// again finds it ([`tile_image`]).
+const TILE_IMAGE: &str = "tile-image";
+
+/// A picture for a tile's image, `width` by `height`, filled edge to edge.
+pub(crate) fn tile_picture(width: i32, height: i32) -> gtk::Picture {
+    gtk::Picture::builder()
+        .content_fit(gtk::ContentFit::Fill)
+        .width_request(width)
+        .height_request(height)
+        .css_classes([TILE_IMAGE])
+        .build()
+}
+
+/// The picture among `tile`'s children that [`paint_tile`] put there
+/// before, if it has one.
 fn tile_image(tile: &gtk::Overlay) -> Option<gtk::Picture> {
     let mut child = tile.first_child();
     while let Some(widget) = child {
-        if widget.has_css_class("tile-image")
+        if widget.has_css_class(TILE_IMAGE)
             && let Ok(picture) = widget.clone().downcast::<gtk::Picture>()
         {
             return Some(picture);
@@ -801,6 +873,13 @@ mod tests {
         Arc::new(AtomicBool::new(true))
     }
 
+    /// What [`prepare`] made of `key`'s small PNG for a tile `wanted`.
+    async fn prepared(key: String, wanted: Arc<AtomicBool>) -> Prepared {
+        prepare(key, async { Ok(SMALL_PNG.to_vec()) }, wanted)
+            .await
+            .0
+    }
+
     /// Whether `prepared` decoded its texture itself.
     fn decoded(prepared: &Prepared) -> bool {
         matches!(
@@ -814,11 +893,7 @@ mod tests {
 
     #[test]
     fn artwork_is_decoded_off_the_main_thread_into_a_texture() {
-        let prepared = on_runtime(prepare(
-            key("decoded"),
-            async { Ok(SMALL_PNG.to_vec()) },
-            wanted(),
-        ));
+        let prepared = on_runtime(prepared(key("decoded"), wanted()));
         assert!(
             matches!(&prepared, Prepared::Texture { texture, decode: Some(_), .. } if texture.width() == 1),
             "{prepared:?}"
@@ -831,8 +906,8 @@ mod tests {
     fn artwork_shown_again_is_not_decoded_again() {
         let key = key("again");
         let (first, second) = on_runtime(async {
-            let first = prepare(key.clone(), async { Ok(SMALL_PNG.to_vec()) }, wanted()).await;
-            let second = prepare(key.clone(), async { Ok(SMALL_PNG.to_vec()) }, wanted()).await;
+            let first = prepared(key.clone(), wanted()).await;
+            let second = prepared(key.clone(), wanted()).await;
             (first, second)
         });
         assert_eq!((decoded(&first), decoded(&second)), (true, false));
@@ -844,8 +919,8 @@ mod tests {
         let key = key("twice");
         let (a, b) = on_runtime(async {
             tokio::join!(
-                prepare(key.clone(), async { Ok(SMALL_PNG.to_vec()) }, wanted()),
-                prepare(key.clone(), async { Ok(SMALL_PNG.to_vec()) }, wanted()),
+                prepared(key.clone(), wanted()),
+                prepared(key.clone(), wanted()),
             )
         });
         assert_eq!(
@@ -860,13 +935,9 @@ mod tests {
     #[test]
     fn artwork_for_a_tile_gone_is_not_decoded() {
         let key = key("gone");
-        let prepared = on_runtime(prepare(
-            key.clone(),
-            async { Ok(SMALL_PNG.to_vec()) },
-            Arc::new(AtomicBool::new(false)),
-        ));
+        let prepared = on_runtime(prepared(key.clone(), Arc::new(AtomicBool::new(false))));
         assert!(
-            matches!(prepared, Prepared::TileGone(_)) && textures().get(&key).is_none(),
+            matches!(prepared, Prepared::TileGone) && textures().get(&key).is_none(),
             "{prepared:?}"
         );
     }

@@ -651,38 +651,22 @@ pub(crate) fn connection(device: &Device) -> adw::PreferencesPage {
 /// How a library loads: items asked for at once, and the decoded artwork
 /// kept. Both apply from the next start.
 fn library(device: &Device) -> adw::PreferencesGroup {
-    let number = |value: u32, range: &std::ops::RangeInclusive<u32>, step: f64| {
-        gtk::Adjustment::new(
-            f64::from(value),
-            f64::from(*range.start()),
-            f64::from(*range.end()),
-            step,
-            step * 4.0,
-            0.0,
-        )
-    };
-    let page_size = adw::SpinRow::builder()
-        .use_markup(false)
-        .title("Items loaded at once")
-        .subtitle("Fewer show sooner; more scroll further before loading again.")
-        .adjustment(&number(
-            device.page_size,
-            &crate::settings::PAGE_SIZES,
-            25.0,
-        ))
-        .build();
+    let page_size = spin_row(
+        "Items loaded at once",
+        "Fewer show sooner; more scroll further before loading again.",
+        &crate::settings::PAGE_SIZES,
+        25.0,
+        device.page_size,
+    );
     let set_page_size = device.set_page_size.clone();
     page_size.connect_value_notify(move |row| set_page_size(row.value() as u32));
-    let textures = adw::SpinRow::builder()
-        .use_markup(false)
-        .title("Artwork kept in memory (MiB)")
-        .subtitle("More draws posters seen before at once, and takes more memory.")
-        .adjustment(&number(
-            device.texture_cache_mib,
-            &crate::settings::TEXTURE_CACHE_MIBS,
-            32.0,
-        ))
-        .build();
+    let textures = spin_row(
+        "Artwork kept in memory (MiB)",
+        "More draws posters seen before at once, and takes more memory.",
+        &crate::settings::TEXTURE_CACHE_MIBS,
+        32.0,
+        device.texture_cache_mib,
+    );
     let set_textures = device.set_texture_cache_mib.clone();
     textures.connect_value_notify(move |row| set_textures(row.value() as u32));
     let group = adw::PreferencesGroup::builder()
@@ -692,6 +676,22 @@ fn library(device: &Device) -> adw::PreferencesGroup {
     group.add(&page_size);
     group.add(&textures);
     group
+}
+
+/// A row to pick a number in `range` by `step`, showing `value`.
+fn spin_row(
+    title: &str,
+    subtitle: &str,
+    range: &std::ops::RangeInclusive<u32>,
+    step: f64,
+    value: u32,
+) -> adw::SpinRow {
+    let row = adw::SpinRow::with_range(f64::from(*range.start()), f64::from(*range.end()), step);
+    row.set_use_markup(false);
+    row.set_title(title);
+    row.set_subtitle(subtitle);
+    row.set_value(f64::from(value));
+    row
 }
 
 /// Downloads (PX-38), as the LinuxSettingsDevice board has them: the room

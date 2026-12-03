@@ -218,17 +218,16 @@ fn main() -> Result<()> {
         runtime.handle().clone(),
         Some(storage),
     ));
+    let settings = settings::Settings::load();
     {
         let export = export.clone();
-        application.connect_startup(move |_| export.start(settings::Settings::load().telemetry()));
+        let config = settings.telemetry();
+        application.connect_startup(move |_| export.start(config.clone()));
     }
 
-    {
-        // Read once: pages and the decoded artwork are kept by them.
-        let settings = settings::Settings::load();
-        library::set_page_size(settings.page_size());
-        artwork::set_texture_budget(settings.texture_cache_mib());
-    }
+    // Read once: pages and the decoded artwork are kept by them.
+    library::set_page_size(settings.page_size());
+    artwork::set_texture_budget(settings.texture_cache_mib());
     let artwork_cache = open_artwork_cache(&runtime);
     app.run::<app::App>(app::Init {
         client,

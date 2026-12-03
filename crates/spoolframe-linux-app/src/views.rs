@@ -15,7 +15,7 @@ use spoolframe_types::{
     Show, Track,
 };
 
-use crate::artwork::{Art, Wanted};
+use crate::artwork::{Art, ArtSink, Sink, Wanted};
 use crate::show_order;
 
 const LANDSCAPE: (i32, i32) = (300, 169);
@@ -89,46 +89,44 @@ pub enum Enqueue {
 }
 
 impl Cards {
-    /// Draws the item's artwork over `tile` once it loads, if the item has
-    /// one of `kinds`.
+    /// Draws the item's artwork into `sink` (a tile, most often) once it
+    /// loads, if the item has one of `kinds`.
     pub fn art(
         &self,
-        tile: &gtk::Overlay,
+        sink: impl Into<Sink>,
         artwork: &[Artwork],
         kinds: &[ArtworkKind],
         size: ArtworkSize,
     ) {
         if let Some(art) = &self.art {
-            art.show(tile, artwork, kinds, size);
+            art.show(sink, artwork, kinds, size);
         }
     }
 
     /// [`Self::art`] put off: drawn now if it was decoded before and is
     /// kept, else handed back to be asked for when its card nears the
     /// screen ([`LaterArt`]). `None` when there is nothing left to do.
-    /// Asked for and drawn only while `wanted` holds: the tile is a reused
+    /// Asked for and drawn only while `wanted` holds: the sink is a reused
     /// card's ([`GridCard`]), which clears it when it shows another item.
     pub fn art_later(
         &self,
-        tile: &gtk::Overlay,
+        sink: &Sink,
         artwork: &[Artwork],
         kinds: &[ArtworkKind],
         size: ArtworkSize,
         wanted: &Wanted,
     ) -> Option<LaterArt> {
         let art = self.art.clone()?;
-        if art.kept(tile, artwork, kinds, size) {
+        if art.kept(sink, artwork, kinds, size) {
             return None;
         }
-        let (tile, artwork, kinds) = (tile.downgrade(), artwork.to_vec(), kinds.to_vec());
+        let (sink, artwork, kinds) = (sink.clone(), artwork.to_vec(), kinds.to_vec());
         let wanted = wanted.clone();
         Some(Box::new(move || {
             if !wanted.load(Ordering::Relaxed) {
                 return;
             }
-            if let Some(tile) = tile.upgrade() {
-                art.show_while(&tile, &artwork, &kinds, size, wanted);
-            }
+            art.show_while(sink, &artwork, &kinds, size, wanted);
         }))
     }
 
@@ -452,27 +450,10 @@ pub fn initials(name: &str) -> String {
         .collect()
 }
 
-/// A library grid's card for `item`, made for it alone: a [`GridCard`]
-/// filled once. The card, and its artwork to ask for once it nears the
-/// screen.
-#[cfg(test)]
-pub fn grid_card(item: &Item, cards: &Cards, servers: bool) -> (gtk::Widget, Option<LaterArt>) {
-    let card = GridCard::new();
-    let later = card.fill(Some(item), cards, servers);
-    (card.widget().clone(), later)
-}
-
-/// A poster card: the title on the tile, a badge when watched, and the
-/// title and year below.
+/// A poster card: the title on the tile, a badge when watched, a paired
+/// server's item badged, and the title and year below. 2:3 for films and
+/// shows, square for albums and artists.
 pub fn poster_card(item: &Item, cards: &Cards) -> gtk::Widget {
-    poster(item, cards, true, true)
-}
-
-/// A poster card: the title on the tile, a badge when watched, and the
-/// title below, with the year when `detail`; with `servers`, a paired
-/// server's item badged. 2:3 for films and shows, square for albums and
-/// artists.
-fn poster(item: &Item, cards: &Cards, detail: bool, servers: bool) -> gtk::Widget {
     let facts = Facts::of(item);
     let music = is_music(item);
     let (shape, size) = shape_of(item);
@@ -488,18 +469,12 @@ fn poster(item: &Item, cards: &Cards, detail: bool, servers: bool) -> gtk::Widge
     }
     // A paired server's badge wherever its item shows among others (States
     // 3).
-    if servers {
-        crate::federation_view::badge_tile(&tile, cards.servers.of(item.id()).as_ref());
-    }
+    crate::federation_view::badge_tile(&tile, cards.servers.of(item.id()).as_ref());
 
     let caption = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    if detail {
-        caption.append(&caption_label(&facts.title, &["heading"]));
-        if let Some(detail) = &facts.detail {
-            caption.append(&caption_label(detail, &["dim-label", "caption"]));
-        }
-    } else {
-        caption.append(&caption_label(&facts.title, &["card-caption"]));
+    caption.append(&caption_label(&facts.title, &["heading"]));
+    if let Some(detail) = &facts.detail {
+        caption.append(&caption_label(detail, &["dim-label", "caption"]));
     }
     let card = card(item, &tile, &caption, size.0, &cards.open);
     // The menu is made when first opened: a grid builds a few hundred
@@ -583,9 +558,11 @@ pub struct GridCard {
     tile: gtk::Overlay,
     /// The tile's coloured placeholder, under the picture.
     background: gtk::Box,
-    /// The artwork, drawn in by [`crate::artwork`]; hidden until then.
+    /// The artwork, drawn in by its [`CardArt`]; hidden until then.
     picture: gtk::Picture,
     title: gtk::Label,
+    /// Where the card's artwork is drawn: its own picture.
+    art: Sink,
     caption: gtk::Label,
     watched: gtk::Image,
     /// A paired server's badge, and the server it names.
@@ -640,6 +617,35 @@ impl Filled {
     }
 }
 
+/// A [`GridCard`]'s artwork sink: paints into the card's own picture and
+/// hides its own title, which [`GridCard::clear`] shows again. Named, not
+/// looked up by class, so a class renamed cannot stop the picture being
+/// reused. Weak: a load keeps it while the poster comes.
+struct CardArt {
+    tile: gtk::glib::WeakRef<gtk::Overlay>,
+    picture: gtk::glib::WeakRef<gtk::Picture>,
+    title: gtk::glib::WeakRef<gtk::Label>,
+}
+
+impl ArtSink for CardArt {
+    fn paint(&self, texture: &gtk::gdk::Texture) -> bool {
+        let (Some(tile), Some(picture), Some(title)) = (
+            self.tile.upgrade(),
+            self.picture.upgrade(),
+            self.title.upgrade(),
+        ) else {
+            return false;
+        };
+        picture.set_paintable(Some(&crate::artwork::Unsized::new(texture)));
+        picture.set_visible(true);
+        // On the overlay, the placeholder's parent: `.tile-painted > .tile`
+        // clears its colour at the corners round the picture.
+        tile.add_css_class(crate::artwork::PAINTED);
+        title.set_visible(false);
+        true
+    }
+}
+
 impl Default for GridCard {
     fn default() -> Self {
         Self::new()
@@ -652,13 +658,8 @@ impl GridCard {
         let (shape, size) = ("portrait", PORTRAIT);
         let hue = TILE_HUES[0];
         let tile = tile_parts(shape, hue, size);
-        let picture = gtk::Picture::builder()
-            .content_fit(gtk::ContentFit::Fill)
-            .width_request(size.0)
-            .height_request(size.1)
-            .css_classes(["tile-image"])
-            .visible(false)
-            .build();
+        let picture = crate::artwork::tile_picture(size.0, size.1);
+        picture.set_visible(false);
         // Under the title and the badges, as the picture that replaced the
         // placeholder was.
         tile.overlay.add_overlay(&picture);
@@ -670,8 +671,10 @@ impl GridCard {
         let caption_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
         caption_box.append(&caption);
         // Held by the button's handlers too: the card works on without its
-        // `GridCard`. The menu it holds keeps no hold on the button.
+        // `GridCard`. The menu it holds keeps no hold on the button. Its
+        // first item's artwork is wanted, as each one's is after `clear`.
         let filled = Rc::new(Filled::default());
+        filled.wanted.replace(Arc::new(AtomicBool::new(true)));
         let button = card_button(&tile.overlay, &caption_box, size.0);
         {
             let filled = filled.clone();
@@ -698,6 +701,11 @@ impl GridCard {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&blank);
         root.append(&button);
+        let art = Sink::new(CardArt {
+            tile: tile.overlay.downgrade(),
+            picture: picture.downgrade(),
+            title: tile.title.downgrade(),
+        });
         Self {
             root,
             blank,
@@ -706,6 +714,7 @@ impl GridCard {
             background: tile.background,
             picture,
             title: tile.title,
+            art,
             caption,
             watched,
             server: RefCell::default(),
@@ -732,6 +741,8 @@ impl GridCard {
     /// screen: the artwork is handed back, to ask for once the card nears
     /// it, unless it was decoded before.
     pub fn fill(&self, item: Option<&Item>, cards: &Cards, servers: bool) -> Option<LaterArt> {
+        // Filled again in place (a page came, another list) without an
+        // unbind between: the item before goes first.
         self.clear();
         let Some(item) = item else {
             crate::perf::count(|c| c.placeholders += 1);
@@ -759,7 +770,7 @@ impl GridCard {
             return None;
         }
         cards.art_later(
-            &self.tile,
+            &self.art,
             facts.artwork,
             &[ArtworkKind::Poster],
             ArtworkSize::Small,
@@ -767,11 +778,17 @@ impl GridCard {
         )
     }
 
-    /// The item shown no more (GTK unbound it): its click, its menu and
-    /// its artwork go, and artwork still on its way is not drawn.
+    /// The item shown no more (GTK unbound it, or another fills the card):
+    /// its click, its menu and its artwork go, and artwork still on its way
+    /// is not drawn. Nothing to do for a card that shows no item, cleared
+    /// already or the blank: only an item's fill hands artwork out.
     pub fn clear(&self) {
+        if self.filled.item.borrow().is_none() {
+            return;
+        }
         self.filled.forget();
         self.filled.wanted.replace(Arc::new(AtomicBool::new(true)));
+        // What `CardArt::paint` did, undone on the same widgets.
         self.picture.set_paintable(gtk::gdk::Paintable::NONE);
         self.picture.set_visible(false);
         self.tile.remove_css_class(crate::artwork::PAINTED);
@@ -1494,28 +1511,18 @@ mod tests {
     }
 
     fn has_class(widget: &gtk::Widget, class: &str) -> bool {
-        if widget.has_css_class(class) {
-            return true;
-        }
-        let mut child = widget.first_child();
-        while let Some(c) = child {
-            if has_class(&c, class) {
-                return true;
-            }
-            child = c.next_sibling();
-        }
-        false
+        crate::ui_test::find(widget, |w| w.has_css_class(class)).is_some()
     }
 
     fn has_popover(widget: &gtk::Widget) -> bool {
-        let mut child = widget.first_child();
-        while let Some(c) = child {
-            if c.is::<gtk::Popover>() || has_popover(&c) {
-                return true;
-            }
-            child = c.next_sibling();
-        }
-        false
+        crate::ui_test::find(widget, |w| w.is::<gtk::Popover>()).is_some()
+    }
+
+    /// A library grid's card filled with `item`.
+    fn grid_card(item: &Item, cards: &Cards, servers: bool) -> gtk::Widget {
+        let card = GridCard::new();
+        card.fill(Some(item), cards, servers);
+        card.widget().clone()
     }
 
     /// A page loading shows its rows' shape, blank tiles that pulse, not
@@ -1553,7 +1560,61 @@ mod tests {
             shows: Default::default(),
         };
         let film = spoolframe_linux_core::mock::movie("12", "Fargo");
-        assert!(!has_popover(&grid_card(&film, &cards, false).0));
+        assert!(!has_popover(&grid_card(&film, &cards, false)));
+    }
+
+    /// A grid card paints its poster into the picture it holds, found by
+    /// name, not by class: with the class gone it is still the one drawn,
+    /// and `clear` hides it again.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_grid_card_paints_its_own_picture_whatever_its_class() {
+        gtk::init().unwrap();
+        adw::init().unwrap();
+        let session = spoolframe_linux_core::mock::playback::MockPlayback::new(None, []);
+        let cards = Cards {
+            open: std::rc::Rc::new(|_| {}),
+            art: Some(crate::artwork::Art::new(
+                Arc::new(session),
+                spoolframe_linux_core::backend::ServerKey("own-picture".into()),
+                None,
+            )),
+            set_watched: None,
+            hide: None,
+            enqueue: None,
+            open_person: None,
+            add_to_playlist: None,
+            hearts: None,
+            servers: Default::default(),
+            shows: Default::default(),
+        };
+        let Item::Movie(mut film) = spoolframe_linux_core::mock::movie("12", "Fargo") else {
+            unreachable!("a movie");
+        };
+        film.artwork = vec![Artwork {
+            id: spoolframe_types::ArtworkId::new(Namespace::Preview, "own-picture").unwrap(),
+            kind: ArtworkKind::Poster,
+        }];
+        let card = GridCard::new();
+        card.picture.remove_css_class("tile-image");
+        let before = crate::perf::counts();
+        let later = card.fill(Some(&Item::Movie(film)), &cards, false);
+        if let Some(later) = later {
+            later();
+        }
+        crate::ui_test::spin_until(std::time::Duration::from_secs(10), || {
+            crate::perf::counts().since(before).art_painted > 0
+        });
+        let painted = card.picture.is_visible()
+            && card.picture.paintable().is_some()
+            && !card.title.is_visible()
+            && card.tile.has_css_class(crate::artwork::PAINTED);
+        card.clear();
+        let cleared = !card.picture.is_visible()
+            && card.picture.paintable().is_none()
+            && card.title.is_visible()
+            && !card.tile.has_css_class(crate::artwork::PAINTED);
+        assert_eq!((painted, cleared), (true, true));
     }
 
     /// A meta library's grid past Home mixes servers: a paired server's
@@ -1592,11 +1653,8 @@ mod tests {
         };
         film.id = MediaId::federated("bob", &id(MediaKind::Movie, "12")).unwrap();
         let item = Item::Movie(film);
-        assert!(has_class(&grid_card(&item, &cards, true).0, "server-badge"));
-        assert!(!has_class(
-            &grid_card(&item, &cards, false).0,
-            "server-badge"
-        ));
+        assert!(has_class(&grid_card(&item, &cards, true), "server-badge"));
+        assert!(!has_class(&grid_card(&item, &cards, false), "server-badge"));
     }
 
     #[test]

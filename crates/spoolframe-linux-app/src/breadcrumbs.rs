@@ -2,7 +2,9 @@
 //! it on its stack, so a long chain (a library, a film, a person, another
 //! film) stays one click from any step of it.
 
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::glib;
@@ -22,12 +24,63 @@ pub fn attach(page: &adw::NavigationPage, header: &adw::HeaderBar) {
         .build();
     trail.update_property(&[gtk::accessible::Property::Label("Breadcrumbs")]);
     header.set_title_widget(Some(&trail));
-    fill(&trail, page);
+    let trail = Rc::new(Trail {
+        trail,
+        shown: RefCell::default(),
+    });
+    trail.fill(page);
     {
         let trail = trail.clone();
-        page.connect_showing(move |page| fill(&trail, page));
+        page.connect_showing(move |page| trail.fill(page));
     }
-    page.connect_title_notify(move |page| fill(&trail, page));
+    page.connect_title_notify(move |page| trail.fill(page));
+}
+
+/// A trail, and what it was filled from last.
+struct Trail {
+    trail: gtk::Box,
+    /// The pages it shows, held weakly (they hold the trail), their titles
+    /// then, and the label of the last: the current page's.
+    shown: RefCell<Option<Shown>>,
+}
+
+/// What a [`Trail`] shows.
+struct Shown {
+    pages: Vec<glib::WeakRef<adw::NavigationPage>>,
+    titles: Vec<glib::GString>,
+    current: gtk::Label,
+}
+
+impl Trail {
+    /// Fills the trail for `page`, unless it shows those pages already:
+    /// with only the current page's title changed, that label alone.
+    fn fill(&self, page: &adw::NavigationPage) {
+        let crumbs = crumbs(page);
+        let titles: Vec<glib::GString> = crumbs.iter().map(|p| p.title()).collect();
+        let last = crumbs.len() - 1;
+        let mut shown = self.shown.borrow_mut();
+        if let Some(was) = shown.as_mut()
+            && was.pages.len() == crumbs.len()
+            && was
+                .pages
+                .iter()
+                .zip(&crumbs)
+                .all(|(was, now)| was.upgrade().as_ref() == Some(now))
+            && was.titles[..last] == titles[..last]
+        {
+            if was.titles[last] != titles[last] {
+                was.current.set_label(&titles[last]);
+                was.titles = titles;
+            }
+            return;
+        }
+        let current = fill(&self.trail, &crumbs);
+        *shown = Some(Shown {
+            pages: crumbs.iter().map(|p| p.downgrade()).collect(),
+            titles,
+            current,
+        });
+    }
 }
 
 /// Which crumbs show for `count` of them: those before the fold, the
@@ -60,25 +113,28 @@ fn crumbs(page: &adw::NavigationPage) -> Vec<adw::NavigationPage> {
     }
 }
 
-fn fill(trail: &gtk::Box, page: &adw::NavigationPage) {
+/// Fills `trail` with `crumbs`, the last the page shown; its label is
+/// handed back.
+fn fill(trail: &gtk::Box, crumbs: &[adw::NavigationPage]) -> gtk::Label {
     while let Some(child) = trail.first_child() {
         trail.remove(&child);
     }
-    let crumbs = crumbs(page);
     let (before, folded, after) = fold(crumbs.len());
     let last = crumbs.len() - 1;
+    let shown = current(&crumbs[last]);
     for at in before.chain(after.clone()) {
         if at == after.start && !folded.is_empty() {
             trail.append(&fold_button(&crumbs[folded.clone()]));
             trail.append(&separator());
         }
         if at == last {
-            trail.append(&current(&crumbs[at]));
+            trail.append(&shown);
         } else {
             trail.append(&crumb(&crumbs[at], None));
             trail.append(&separator());
         }
     }
+    shown
 }
 
 /// A page's title, short enough for a narrow header: ellipsized, whole in
@@ -165,17 +221,7 @@ pub(crate) mod probe {
     }
 
     pub fn first_of<T: IsA<gtk::Widget>>(widget: &gtk::Widget) -> Option<T> {
-        if let Some(found) = widget.downcast_ref::<T>() {
-            return Some(found.clone());
-        }
-        let mut child = widget.first_child();
-        while let Some(c) = child {
-            if let Some(found) = first_of(&c) {
-                return Some(found);
-            }
-            child = c.next_sibling();
-        }
-        None
+        crate::ui_test::find(widget, |w| w.is::<T>()).and_downcast()
     }
 
     /// What the trail reads, "…" for the fold; separators left out.
@@ -246,10 +292,7 @@ mod tests {
     #[ignore = "needs a display; run on its own"]
     fn a_person_page_shows_the_root_and_the_item_before_it() {
         let (_view, pages) = view_with(&["Movies", "Alien", "Sigourney Weaver"]);
-        assert_eq!(
-            read(&trail_of(&pages[2])),
-            ["Movies", "Alien", "Sigourney Weaver"]
-        );
+        assert_eq!(shown(&pages[2]), ["Movies", "Alien", "Sigourney Weaver"]);
     }
 
     #[test]
@@ -275,10 +318,7 @@ mod tests {
             "Joaquin Phoenix",
             "Joker",
         ]);
-        assert_eq!(
-            read(&trail_of(&pages[5])),
-            ["Home", "…", "Joaquin Phoenix", "Joker"]
-        );
+        assert_eq!(shown(&pages[5]), ["Home", "…", "Joaquin Phoenix", "Joker"]);
     }
 
     #[test]
@@ -298,7 +338,7 @@ mod tests {
             .and_then(|p| p.child())
             .and_downcast::<gtk::Box>()
             .unwrap();
-        let folded = read_list(&list);
+        let folded = read(&list);
         assert_eq!(folded, ["Alien", "Ridley Scott", "Gladiator"]);
         let ridley = list
             .first_child()
@@ -309,19 +349,19 @@ mod tests {
         assert_eq!(view.visible_page().as_ref(), Some(&pages[2]));
     }
 
-    fn read_list(list: &gtk::Box) -> Vec<String> {
-        let mut shown = Vec::new();
-        let mut child = list.first_child();
-        while let Some(c) = child {
-            let label = c
-                .downcast_ref::<gtk::Button>()
-                .and_then(|b| b.child())
-                .and_downcast::<gtk::Label>()
-                .unwrap();
-            shown.push(label.label().to_string());
-            child = c.next_sibling();
-        }
-        shown
+    /// A page's own title changing changes its crumb alone: the trail is
+    /// not made again.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_new_title_changes_only_the_current_crumb() {
+        let (_view, pages) = view_with(&["Movies", "Alien"]);
+        let root_crumb = trail_of(&pages[1]).first_child();
+        pages[1].set_title("Aliens");
+        let same = trail_of(&pages[1]).first_child() == root_crumb;
+        assert_eq!(
+            (same, shown(&pages[1])),
+            (true, vec!["Movies".to_owned(), "Aliens".into()])
+        );
     }
 
     #[test]
@@ -329,6 +369,6 @@ mod tests {
     fn going_back_shows_the_shorter_trail() {
         let (view, pages) = view_with(&["Movies", "Alien", "Sigourney Weaver"]);
         view.pop();
-        assert_eq!(read(&trail_of(&pages[1])), ["Movies", "Alien"]);
+        assert_eq!(shown(&pages[1]), ["Movies", "Alien"]);
     }
 }

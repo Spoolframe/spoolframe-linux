@@ -172,15 +172,46 @@ pub struct MockCatalog {
     row: Option<Vec<RecentCard>>,
     row_preferences: Mutex<RecentlyPlayedPreferences>,
     /// Scopes whose values are held back until released ([`Self::hold_values`]).
-    held: Mutex<HashMap<MetaScope, std::sync::Arc<tokio::sync::Notify>>>,
+    held: Mutex<HashMap<MetaScope, std::sync::Arc<Gate>>>,
+}
+
+/// Holds back a scope's values until opened ([`MockCatalog::hold_values`]).
+/// Once open it stays open: every read waiting then, or asked later,
+/// goes through. A one-shot wake-up could go to a read already stopped
+/// (a later change stops the earlier's fetch) and leave the live one
+/// waiting.
+#[derive(Default)]
+pub struct Gate {
+    open: std::sync::atomic::AtomicBool,
+    opened: tokio::sync::Notify,
+}
+
+impl Gate {
+    /// Lets every read through, now and from now on.
+    pub fn open(&self) {
+        self.open.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.opened.notify_waiters();
+    }
+
+    async fn pass(&self) {
+        loop {
+            // Asked for before the check, so an open in between is not
+            // missed.
+            let opened = self.opened.notified();
+            if self.open.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            opened.await;
+        }
+    }
 }
 
 impl MockCatalog {
     /// Holds back the values asked for in `scope` until the returned gate
-    /// is opened (`notify_one`), as a slow server would: for tests of
+    /// is opened ([`Gate::open`]), as a slow server would: for tests of
     /// answers that come in another order than asked.
-    pub fn hold_values(&self, scope: MetaScope) -> std::sync::Arc<tokio::sync::Notify> {
-        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    pub fn hold_values(&self, scope: MetaScope) -> std::sync::Arc<Gate> {
+        let gate = std::sync::Arc::new(Gate::default());
         self.held.lock().unwrap().insert(scope, gate.clone());
         gate
     }
@@ -389,7 +420,7 @@ impl Session for MockCatalog {
         let gate = scope.and_then(|s| self.held.lock().unwrap().get(&s).cloned());
         Box::pin(async move {
             if let Some(gate) = gate {
-                gate.notified().await;
+                gate.pass().await;
             }
             answer
         })
