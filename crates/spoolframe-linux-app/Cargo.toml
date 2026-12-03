@@ -23,6 +23,10 @@ pango = { workspace = true }
 imagesize = { workspace = true }
 qrcode = { workspace = true }
 anyhow = { workspace = true }
+thiserror = { workspace = true }
+spoolframe-telemetry = { workspace = true }
+opentelemetry = { workspace = true }
+tracing-opentelemetry = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -43,6 +47,7 @@ stratum-dsp = { version = "1", default-features = false }
 [dev-dependencies]
 tempfile = { workspace = true }
 spoolframe-linux-core = { workspace = true, features = ["testing"] }
+spoolframe-telemetry = { workspace = true, features = ["testing"] }
 
 [build-dependencies]
 glib-build-tools = { workspace = true }

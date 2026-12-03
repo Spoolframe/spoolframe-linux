@@ -29,9 +29,10 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use spoolframe_linux_core::paths;
-use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::Layer as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
-use tracing_subscriber::{EnvFilter, Layer as _};
+
+use crate::telemetry;
 
 /// The journal's name for the app (`journalctl -t`), and its log file's.
 const IDENTIFIER: &str = "spoolframe-linux";
@@ -164,8 +165,11 @@ fn journal_layer() -> Option<tracing_journald::Layer> {
         .map(|layer| layer.with_syslog_identifier(IDENTIFIER.to_owned()))
 }
 
-/// Starts logging with `filter`, and says where it goes.
-pub(crate) fn init(filter: EnvFilter) -> Sink {
+/// Starts logging what `directives` (an `EnvFilter`'s) keep, and says where
+/// it goes. The subscriber also holds telemetry's slot, empty (see
+/// [`crate::telemetry`]); `directives` are the local log's alone, and the
+/// handle fills the slot.
+pub(crate) fn init(directives: &str) -> (Sink, telemetry::Handle) {
     let forced = std::env::var_os(FILE_VAR)
         .filter(|p| !p.is_empty())
         .map(PathBuf::from);
@@ -212,14 +216,12 @@ pub(crate) fn init(filter: EnvFilter) -> Sink {
             .with_ansi(std::io::stderr().is_terminal())
             .boxed(),
     };
-    tracing_subscriber::registry()
-        .with(layer)
-        .with(filter)
-        .init();
+    let (subscriber, telemetry) = telemetry::subscriber(layer, directives);
+    subscriber.init();
     for why in failed {
         tracing::warn!("{why}");
     }
-    sink
+    (sink, telemetry)
 }
 
 #[cfg(test)]

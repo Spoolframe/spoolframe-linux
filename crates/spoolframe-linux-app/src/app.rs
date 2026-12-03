@@ -32,6 +32,7 @@ use spoolframe_types::{
     Album, Artist, Item, Library, LibraryId, LibraryKind, MediaId, MediaTracks, Season, Show,
     TrackPreferences,
 };
+use tracing::Instrument as _;
 
 use crate::artwork::Art;
 use crate::minibar::MiniBar;
@@ -71,6 +72,8 @@ pub struct Init {
     pub client: Arc<dyn Client>,
     /// The device's artwork cache, if it could be opened.
     pub artwork_cache: Option<Arc<ArtworkCache>>,
+    /// Telemetry export, which Settings › Telemetry sets (Proposal 3).
+    pub export: Arc<crate::telemetry_export::Export>,
 }
 
 /// What to play, before a session is attached: see [`Playlist`].
@@ -146,6 +149,8 @@ pub struct App {
     root_load: Option<glib::JoinHandle<()>>,
     libraries: Vec<Library>,
     settings: Settings,
+    /// Telemetry export, for its Settings page.
+    export: Arc<crate::telemetry_export::Export>,
     theme: ThemeApplier,
     /// Given to every card: opens its item, loads its artwork.
     cards: Rc<Cards>,
@@ -582,6 +587,8 @@ pub enum Msg {
     SetShowHdr(bool),
     /// Relays on or off (P6-03), from the next start.
     SetUseRelays(bool),
+    /// Telemetry settings applied from their page: kept for the next start.
+    KeepTelemetry(crate::telemetry_config::Config),
     /// The session ended under the screen (signed out elsewhere, or its
     /// password changed): back to "Who's watching".
     SessionEnded,
@@ -890,10 +897,14 @@ impl Component for App {
         Init {
             client,
             artwork_cache,
+            export,
         }: Self::Init,
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        // How late the main loop runs, while performance spans are asked
+        // for (Proposal 3); it beats for as long as the app does.
+        let _beat = crate::perf::heartbeat();
         let settings = Settings::load();
         let theme = ThemeApplier::new();
         theme.apply(settings.theme());
@@ -1257,6 +1268,7 @@ impl Component for App {
             root_load: None,
             libraries: Vec::new(),
             settings,
+            export,
             theme,
             cards: Rc::new(Cards {
                 open: open_with(&sender),
@@ -1950,15 +1962,30 @@ impl Component for App {
                     toasts: widgets.toasts.clone(),
                 };
                 let cards = self.cards.clone();
-                self.root_load = Some(glib::spawn_future_local(async move {
-                    // The grid goes in the scroller, its name and chips
-                    // over it, the menus in the header and the filters in
-                    // the pane.
-                    if let Err(e) = cache.open(library, cards, slots).await {
-                        clear(&content);
-                        content.append(&error_status(&e, None));
+                let root = tracing::trace_span!(
+                    target: "spoolframe_perf",
+                    parent: None,
+                    "library.interaction",
+                    interaction_id = crate::perf::interaction_id(),
+                    cause = crate::perf::Cause::Open.as_str(),
+                    outcome = tracing::field::Empty,
+                );
+                crate::perf::begin();
+                self.root_load = Some(glib::spawn_future_local(
+                    async move {
+                        // The grid goes in the scroller, its name and chips
+                        // over it, the menus in the header and the filters
+                        // in the pane.
+                        let opened = cache.open(library, cards, slots).await;
+                        tracing::Span::current()
+                            .record("outcome", if opened.is_ok() { "ok" } else { "error" });
+                        if let Err(e) = opened {
+                            clear(&content);
+                            content.append(&error_status(&e, None));
+                        }
                     }
-                }));
+                    .instrument(root),
+                ));
             }
             Msg::OpenPlaylist(id) => self.open_playlist(id, PlaylistPlace::Library, &sender),
             Msg::BrowsePlaylists => self.show_playlist_list(widgets, &sender, true),
@@ -2771,6 +2798,16 @@ impl Component for App {
                         "HDR off · from the next thing you play"
                     },
                 );
+            }
+            Msg::KeepTelemetry(config) => {
+                // Applied already: only keeping it can fail here.
+                if let Err(e) = self.settings.set_telemetry(&config) {
+                    tracing::warn!(error = %e, "telemetry settings not saved");
+                    toast_text(
+                        widgets,
+                        "Telemetry settings apply for this run only: they could not be saved",
+                    );
+                }
             }
             Msg::SetUseRelays(on) => {
                 // The SDK's endpoint is made with or without relays.
@@ -4027,6 +4064,14 @@ impl App {
             let sender = sender.clone();
             Rc::new(move |on| sender.input(Msg::SetShowDiagnostics(on)))
         };
+        let telemetry = crate::telemetry_page::Telemetry {
+            export: self.export.clone(),
+            config: self.settings.telemetry(),
+            keep: {
+                let sender = sender.clone();
+                Rc::new(move |config| sender.input(Msg::KeepTelemetry(config)))
+            },
+        };
         let signed = self.signed(sender).map(|profile| preferences::Signed {
             profile,
             tracks: tracks.map(|tracks| (tracks, set_tracks)),
@@ -4050,6 +4095,7 @@ impl App {
                     set_skip_intros,
                     show_diagnostics: self.settings.show_diagnostics(),
                     set_show_diagnostics,
+                    telemetry: Some(telemetry),
                 },
             },
             open,
@@ -5491,6 +5537,8 @@ impl App {
     fn select_root(&mut self, root: Root) {
         self.root = root;
         if let Some(load) = self.root_load.take() {
+            // Its span ends unfinished: the trace shows the work left.
+            tracing::trace!(target: "spoolframe_perf", "root.load_aborted");
             load.abort();
         }
         // Made again each time it is chosen.

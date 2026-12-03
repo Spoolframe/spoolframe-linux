@@ -558,6 +558,8 @@ pub struct Device {
     pub set_skip_intros: SetSkipIntros,
     pub show_diagnostics: bool,
     pub set_show_diagnostics: SetSkipIntros,
+    /// Telemetry export; `None` where there is none (in tests).
+    pub telemetry: Option<crate::telemetry_page::Telemetry>,
 }
 
 /// Playback, on this computer for every server and profile: the preferred

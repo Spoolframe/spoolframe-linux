@@ -42,6 +42,7 @@ mod pair_device;
 mod passkey_dialog;
 mod passkeys;
 mod password_change;
+mod perf;
 mod pin;
 mod pipeline;
 mod playback;
@@ -74,6 +75,10 @@ mod start;
 mod stylesheet;
 mod subtitle_search;
 mod subtitle_timing;
+mod telemetry;
+mod telemetry_config;
+mod telemetry_export;
+mod telemetry_page;
 mod theme;
 mod tracks;
 mod transport;
@@ -94,7 +99,6 @@ use spoolframe_linux_core::artcache::{ArtworkCache, Limits};
 use spoolframe_linux_core::backend::Client;
 use spoolframe_linux_core::sdk::{SdkClient, SdkStorage};
 use spoolframe_linux_core::storage::{DataStore, Storage};
-use tracing_subscriber::EnvFilter;
 
 #[global_allocator]
 static ALLOC: snmalloc_rs::SnMalloc = snmalloc_rs::SnMalloc;
@@ -130,11 +134,11 @@ fn main() -> Result<()> {
     };
     // SPOOLFRAME_LINUX_LOG overrides the level with a full filter
     // expression, e.g. `SPOOLFRAME_LINUX_LOG=spoolframe_linux_core=trace`.
-    let filter = std::env::var("SPOOLFRAME_LINUX_LOG")
-        .map(EnvFilter::new)
-        .unwrap_or_else(|_| EnvFilter::new(level));
+    let directives = std::env::var("SPOOLFRAME_LINUX_LOG").unwrap_or_else(|_| level.to_owned());
     // A terminal's stderr, else the journal, else a file (see `logging`).
-    let sink = logging::init(filter);
+    // Telemetry's slot comes with logging, empty: nothing is exported
+    // until it is filled, after the forks and only in this process.
+    let (sink, telemetry) = logging::init(&directives);
     tracing::info!(?sink, version = env!("CARGO_PKG_VERSION"), "logging");
     // Before GTK, GStreamer or the SDK start a thread (C-15).
     // Security keys (P7-08) through a helper forked now, before the app
@@ -198,17 +202,33 @@ fn main() -> Result<()> {
     // as long as the app does. Kept in scope until the app returns.
     let runtime = tokio::runtime::Runtime::new().context("cannot start the async runtime")?;
     quit_on_signals(&runtime)?;
-    let sdk = Arc::new(open_sdk(&runtime)?);
+    let (sdk, storage) = open_sdk(&runtime)?;
+    let sdk = Arc::new(sdk);
     let client: Arc<dyn Client> = sdk.clone();
+    // Telemetry export (Proposal 3), on the settings kept. Started by
+    // `startup`, which only the primary process gets: a second launch
+    // hands itself over before it, and `--self-check` exited above.
+    let export = Arc::new(telemetry_export::Export::new(
+        &telemetry,
+        runtime.handle().clone(),
+        Some(storage),
+    ));
+    {
+        let export = export.clone();
+        application.connect_startup(move |_| export.start(settings::Settings::load().telemetry()));
+    }
 
     let artwork_cache = open_artwork_cache(&runtime);
     app.run::<app::App>(app::Init {
         client,
         artwork_cache: artwork_cache.clone(),
+        export: export.clone(),
     });
     playback::shutdown();
     // The queue saved last is written before the client closes.
     saved_queue::shutdown();
+    // What telemetry holds is sent, for a few seconds at most.
+    export.shutdown();
     // The downloads stop where they got to, for the next start (PX-38),
     // and the connections close.
     if within(&runtime, CLOSE_WAIT, sdk.close()).is_err() {
@@ -310,6 +330,9 @@ fn client_options(settings: &settings::Settings) -> sdk::ClientOptions {
         relays: settings.use_relays(),
         downloads_dir: downloads_dir(),
         language: device_language(),
+        // Each request carries the trace it is part of, when its span is
+        // exported, so the server's spans join it.
+        trace: Some(sdk::TraceSource::new(telemetry::current_trace)),
         experimental: sdk::Experimental {
             federation: true,
             smart_crop: true,
@@ -362,7 +385,7 @@ fn open_artwork_cache(runtime: &tokio::runtime::Runtime) -> Option<Arc<ArtworkCa
 /// Opens the device: its storage (the Secret Service for keys and tokens,
 /// files for the rest) and the SDK on it. No Secret Service is an error
 /// the user sees, never a fallback to a plain file.
-fn open_sdk(runtime: &tokio::runtime::Runtime) -> Result<SdkClient> {
+fn open_sdk(runtime: &tokio::runtime::Runtime) -> Result<(SdkClient, Storage)> {
     let data = DataStore::default_dir()
         .context("no data directory (no home directory?), so there is nowhere to keep data")?;
     let storage = runtime.block_on(Storage::open(DataStore::new(data)))?;
@@ -378,12 +401,12 @@ fn open_sdk(runtime: &tokio::runtime::Runtime) -> Result<SdkClient> {
     };
     let client = runtime
         .block_on(sdk::Client::open_with_options(
-            Arc::new(SdkStorage(storage)),
+            Arc::new(SdkStorage(storage.clone())),
             device,
             client_options(&settings),
         ))
         .context("cannot open this device's Spoolframe identity")?;
-    Ok(SdkClient::new(client, runtime.handle().clone()))
+    Ok((SdkClient::new(client, runtime.handle().clone()), storage))
 }
 
 #[cfg(test)]

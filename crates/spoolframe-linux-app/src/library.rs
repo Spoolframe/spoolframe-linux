@@ -31,10 +31,13 @@ use spoolframe_linux_core::backend::{
     MetaScope, Session, SortKey,
 };
 use spoolframe_types::{Item, Library, LibraryId};
+use tracing::Instrument as _;
+use tracing::field::Empty;
 
 use crate::library_browse::{
     self as browse, Body, Choice, First, Noun, Plan, Request, Section, Value,
 };
+use crate::perf::{self, Cause};
 use crate::saved_choices::SavedChoices;
 use crate::views::{self, Cards};
 
@@ -71,42 +74,82 @@ impl Pages {
         }
     }
 
-    /// Fetches `page` and puts its items in place.
+    /// Fetches `page` and puts its items in place. Its own root, linked
+    /// to what asked (a scroll, a refresh behind an opened library): as a
+    /// child it would hold that span open until the page came, and an
+    /// interaction would seem to last as long as its background work.
+    /// `parent` and `follows_from` before `target`: tracing-attributes
+    /// 0.1.31 refuses either after a `target`.
+    #[tracing::instrument(
+        parent = None,
+        follows_from = [tracing::Span::current().id()],
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "library.page",
+        skip_all,
+        fields(page, sorted = self.request.is_some(), returned = Empty, total = Empty, outcome = Empty)
+    )]
     fn fetch(self: &Rc<Self>, page: u32) {
         let session = self.session.clone();
         let id = self.library.id.clone();
         let request = self.request.clone();
-        let fetch = relm4::spawn(async move {
-            browse::page(session.as_ref(), &id, request.as_ref(), page * PAGE, PAGE).await
-        });
+        let fetch = relm4::spawn(
+            perf::timed(async move {
+                browse::page(session.as_ref(), &id, request.as_ref(), page * PAGE, PAGE).await
+            })
+            .in_current_span(),
+        );
         let pages = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let result = fetch.await;
-            let Some(pages) = pages.upgrade() else { return };
-            match result {
-                Ok(Ok(fetched)) => {
-                    pages.resize(fetched.total);
-                    pages.fill(page * PAGE, fetched.items);
-                    pages.offline.replace(fetched.unavailable_sources);
-                }
-                Ok(Err(BackendError::InvalidInput(why))) if pages.refused.is_some() => {
-                    tracing::info!(why, page, "sorted library page refused");
-                    if let Some(refused) = &pages.refused {
-                        refused();
+        glib::spawn_future_local(
+            async move {
+                let result = fetch.await;
+                let span = tracing::Span::current();
+                let Some(pages) = pages.upgrade() else {
+                    span.record("outcome", "gone");
+                    return;
+                };
+                match result {
+                    Ok((Ok(fetched), done)) => {
+                        perf::delivered(done);
+                        span.record("returned", fetched.items.len());
+                        span.record("total", fetched.total);
+                        span.record("outcome", "ok");
+                        pages.resize(fetched.total);
+                        pages.fill(page * PAGE, fetched.items);
+                        pages.offline.replace(fetched.unavailable_sources);
+                    }
+                    Ok((Err(BackendError::InvalidInput(why)), _)) if pages.refused.is_some() => {
+                        span.record("outcome", "refused");
+                        tracing::info!(why, page, "sorted library page refused");
+                        if let Some(refused) = &pages.refused {
+                            refused();
+                        }
+                    }
+                    Ok((Err(e), _)) => {
+                        span.record("outcome", "error");
+                        tracing::warn!(error = %e, page, "library page not loaded");
+                        // Asked again when its items come into view again.
+                        pages.asked.borrow_mut().remove(&page);
+                    }
+                    Err(e) => {
+                        span.record("outcome", "error");
+                        tracing::warn!(error = %e, page, "library page fetch failed")
                     }
                 }
-                Ok(Err(e)) => {
-                    tracing::warn!(error = %e, page, "library page not loaded");
-                    // Asked again when its items come into view again.
-                    pages.asked.borrow_mut().remove(&page);
-                }
-                Err(e) => tracing::warn!(error = %e, page, "library page fetch failed"),
             }
-        });
+            .in_current_span(),
+        );
     }
 
     /// Makes the list as long as the library now is: placeholders added at
     /// the end, or cells taken off it.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "pages.resize",
+        skip_all,
+        fields(total, before = self.store.n_items())
+    )]
     fn resize(&self, total: u32) {
         let now = self.store.n_items();
         if total > now {
@@ -130,6 +173,13 @@ impl Pages {
 
     /// Puts a page's items in place of its placeholders. Items past the
     /// list (the library grew since it was opened) are left out.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "pages.fill",
+        skip_all,
+        fields(offset, items = items.len())
+    )]
     fn fill(&self, offset: u32, items: Vec<Item>) {
         let room = self.store.n_items().saturating_sub(offset) as usize;
         let cells: Vec<glib::BoxedAnyObject> = items
@@ -185,6 +235,17 @@ impl Cache {
 
     /// Fetches `library`'s first page in the background, if it has not
     /// been fetched yet.
+    // `parent` before `target`: tracing-attributes 0.1.31 refuses a
+    // `parent` that comes after a `target` (its duplicate check reads the
+    // wrong argument).
+    #[tracing::instrument(
+        parent = None,
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "library.interaction",
+        skip_all,
+        fields(interaction_id = perf::interaction_id(), cause = Cause::Prefetch.as_str())
+    )]
     pub fn prefetch(self: &Rc<Self>, library: Library) {
         if self
             .libraries
@@ -194,27 +255,47 @@ impl Cache {
             return;
         }
         let cache = self.clone();
-        glib::spawn_future_local(async move {
-            if let Err(e) = cache.pages(library).await {
-                tracing::debug!(error = %e, "library not fetched ahead");
+        glib::spawn_future_local(
+            async move {
+                if let Err(e) = cache.pages(library).await {
+                    tracing::debug!(error = %e, "library not fetched ahead");
+                }
             }
-        });
+            .in_current_span(),
+        );
     }
 
     /// `library`'s pages: kept ones, or a first page fetched now.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "library.first_page",
+        skip_all,
+        fields(cache = Empty, returned = Empty, total = Empty)
+    )]
     async fn pages(&self, library: Library) -> Result<Rc<Pages>, BackendError> {
+        let span = tracing::Span::current();
         let key = library.id.to_string();
         if let Some(pages) = self.libraries.borrow().get(&key) {
+            span.record("cache", "hit");
             return Ok(pages.clone());
         }
+        span.record("cache", "miss");
         let first = {
             let (session, id) = (self.session.clone(), library.id.clone());
-            relm4::spawn(async move { session.items(&id, 0, PAGE).await })
-                .await
-                .map_err(|e| BackendError::Other(format!("the call did not finish: {e}")))??
+            let (first, done) = relm4::spawn(
+                perf::timed(async move { session.items(&id, 0, PAGE).await }).in_current_span(),
+            )
+            .await
+            .map_err(|e| BackendError::Other(format!("the call did not finish: {e}")))?;
+            perf::delivered(done);
+            first?
         };
+        span.record("returned", first.items.len());
+        span.record("total", first.total);
         // Fetched twice at once (ahead, and by opening it): keep the first.
         if let Some(pages) = self.libraries.borrow().get(&key) {
+            span.record("cache", "raced");
             return Ok(pages.clone());
         }
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
@@ -240,8 +321,21 @@ impl Cache {
     /// reads its sorts and filters again and, if its sources or values
     /// changed, is made again from them, quietly; a chosen source no
     /// longer listed is dropped. Its Filters pane stays as open as it was.
+    // `parent` before `target`: tracing-attributes 0.1.31 refuses a
+    // `parent` that comes after a `target` (its duplicate check reads the
+    // wrong argument).
+    #[tracing::instrument(
+        parent = None,
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "library.interaction",
+        skip_all,
+        fields(interaction_id = perf::interaction_id(), cause = Cause::Refresh.as_str(), outcome = Empty)
+    )]
     pub fn refresh_shown(&self) {
+        let span = tracing::Span::current();
         let Some(view) = self.shown.borrow().clone() else {
+            span.record("outcome", "nothing_shown");
             return;
         };
         let base = view.shared.base.clone();
@@ -249,38 +343,58 @@ impl Cache {
         let shown = view.shared.values.clone();
         let open = view.widgets.filters.is_active();
         let values = values_in(&base.session, &base.library.id, choice.filter.scope);
-        glib::spawn_future_local(async move {
-            let values = loaded(values.await);
-            if values.is_none() || values == shown {
-                return;
-            }
-            let holder = base.holder.clone();
-            // Only if that page is still the one showing.
-            if !holder
-                .borrow()
-                .as_ref()
-                .is_some_and(|v| Rc::ptr_eq(v, &view))
-            {
-                return;
-            }
-            match present(base, values, choice, false).await {
-                Ok(()) => {
-                    if let Some(view) = holder.borrow().as_ref() {
-                        view.widgets.filters.set_active(open);
+        glib::spawn_future_local(
+            async move {
+                let values = loaded(values.await);
+                if values.is_none() || values == shown {
+                    span.record("outcome", "unchanged");
+                    return;
+                }
+                let holder = base.holder.clone();
+                // Only if that page is still the one showing.
+                if !holder
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|v| Rc::ptr_eq(v, &view))
+                {
+                    span.record("outcome", "stale");
+                    return;
+                }
+                match present(base, values, choice, false).await {
+                    Ok(()) => {
+                        span.record("outcome", "rebuilt");
+                        if let Some(view) = holder.borrow().as_ref() {
+                            view.widgets.filters.set_active(open);
+                        }
+                    }
+                    Err(e) => {
+                        span.record("outcome", "error");
+                        tracing::warn!(error = %e, "library not made again after sharing changed")
                     }
                 }
-                Err(e) => {
-                    tracing::warn!(error = %e, "library not made again after sharing changed")
-                }
             }
-        });
+            .in_current_span(),
+        );
     }
 
+    // `parent` before `target`: tracing-attributes 0.1.31 refuses a
+    // `parent` that comes after a `target` (its duplicate check reads the
+    // wrong argument).
+    #[tracing::instrument(
+        parent = None,
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "library.interaction",
+        skip_all,
+        fields(interaction_id = perf::interaction_id(), cause = Cause::Refresh.as_str(), offset, refetched = Empty)
+    )]
     pub fn changed(&self, library: &LibraryId, offset: u32) {
         let pages = self.libraries.borrow().get(&library.to_string()).cloned();
         let Some(pages) = pages else { return };
         let page = offset / PAGE;
-        if pages.asked.borrow().contains(&page) {
+        let refetch = pages.asked.borrow().contains(&page);
+        tracing::Span::current().record("refetched", refetch);
+        if refetch {
             pages.fetch(page);
         }
     }
@@ -289,6 +403,13 @@ impl Cache {
     /// left, the header's Sort menu and Filters button, and the Filters
     /// pane; or what went wrong getting its first page. A library seen
     /// before shows at once, and refreshes behind it.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "library.open",
+        skip_all,
+        fields(kind = ?library.kind, kept = Empty)
+    )]
     pub async fn open(
         &self,
         library: Library,
@@ -301,6 +422,7 @@ impl Cache {
         // left in; the page works without it.
         let values = values_in(&self.session, &library.id, choice.filter.scope);
         let kept = self.libraries.borrow().get(&key).cloned();
+        tracing::Span::current().record("kept", kept.is_some());
         let plain = match kept {
             Some(pages) => {
                 pages.refresh();
@@ -337,21 +459,41 @@ struct Base {
     holder: Holder,
 }
 
+/// What [`values_in`] hands back: the values, and when they were ready.
+type Values = tokio::task::JoinHandle<(Result<ItemFilterValues, BackendError>, std::time::Instant)>;
+
 /// `library`'s sorts and filters in `scope`, fetched on the runtime.
-fn values_in(
-    session: &Arc<dyn Session>,
-    library: &LibraryId,
-    scope: Option<MetaScope>,
-) -> tokio::task::JoinHandle<Result<ItemFilterValues, BackendError>> {
+fn values_in(session: &Arc<dyn Session>, library: &LibraryId, scope: Option<MetaScope>) -> Values {
     let (session, id) = (session.clone(), library.clone());
-    relm4::spawn(async move { session.item_filter_values(&id, scope).await })
+    let span = tracing::trace_span!(
+        target: "spoolframe_perf",
+        "library.values",
+        scope = ?scope,
+        sources = Empty,
+    );
+    relm4::spawn(
+        perf::timed(async move {
+            let values = session.item_filter_values(&id, scope).await;
+            if let Ok(values) = &values {
+                tracing::Span::current().record("sources", values.sources.len());
+            }
+            values
+        })
+        .instrument(span),
+    )
 }
 
 /// The values, or `None` (logged) when they did not load.
 fn loaded(
-    values: Result<Result<ItemFilterValues, BackendError>, tokio::task::JoinError>,
+    values: Result<
+        (Result<ItemFilterValues, BackendError>, std::time::Instant),
+        tokio::task::JoinError,
+    >,
 ) -> Option<ItemFilterValues> {
-    match values {
+    if let Ok((_, done)) = &values {
+        perf::delivered(*done);
+    }
+    match values.map(|(values, _)| values) {
         Ok(Ok(values)) => Some(values),
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "library's sorts and filters not loaded");
@@ -368,6 +510,13 @@ fn loaded(
 /// keeps it as the one showing. A source the values no longer list is
 /// dropped first. With `first_time`, a saved choice that comes back is
 /// told.
+#[tracing::instrument(
+    target = "spoolframe_perf",
+    level = "trace",
+    name = "library.present",
+    skip_all,
+    fields(values = values.is_some(), sources_dropped = Empty, plan = Empty)
+)]
 async fn present(
     base: Base,
     values: Option<ItemFilterValues>,
@@ -379,6 +528,7 @@ async fn present(
         choice.keep_listed_sources(values);
         // A source gone is gone from the saved choice too, so it does not
         // come back should the library list it again.
+        tracing::Span::current().record("sources_dropped", choice != before);
         if choice != before {
             base.choices
                 .borrow_mut()
@@ -386,6 +536,7 @@ async fn present(
         }
     }
     let plan = browse::plan(&choice, values.as_ref());
+    tracing::Span::current().record("plan", plan_kind(&plan));
     // A sorted or filtered first page is waited for as a plain one is,
     // so the page lands whole.
     let first = match &plan {
@@ -408,14 +559,61 @@ async fn present(
     Ok(())
 }
 
+/// A plan's kind, for a span: never a refusal's reason, which is text.
+fn plan_kind(plan: &Plan) -> &'static str {
+    match plan {
+        Plan::Plain => "plain",
+        Plan::Sorted(_) => "sorted",
+        Plan::Refused(_) => "refused",
+    }
+}
+
 /// `request`'s first page of `library`, fetched on the runtime.
+#[tracing::instrument(
+    target = "spoolframe_perf",
+    level = "trace",
+    name = "library.sorted_first",
+    skip_all,
+    fields(
+        sort = ?request.sort.map(|s| s.key),
+        filter_parts = request.filter.as_ref().map_or(0, browse::parts_in_use),
+        outcome = Empty,
+        returned = Empty,
+        total = Empty,
+    )
+)]
 async fn sorted_first(session: &Arc<dyn Session>, library: &LibraryId, request: &Request) -> First {
     let (session, id, request) = (session.clone(), library.clone(), request.clone());
-    relm4::spawn(async move { browse::first(session.as_ref(), &id, &request, PAGE).await })
-        .await
-        .unwrap_or_else(|e| {
-            First::Failed(BackendError::Other(format!("the call did not finish: {e}")))
-        })
+    let first = match relm4::spawn(
+        perf::timed(async move { browse::first(session.as_ref(), &id, &request, PAGE).await })
+            .in_current_span(),
+    )
+    .await
+    {
+        Ok((first, done)) => {
+            perf::delivered(done);
+            first
+        }
+        Err(e) => First::Failed(BackendError::Other(format!("the call did not finish: {e}"))),
+    };
+    let span = tracing::Span::current();
+    match &first {
+        First::Items(page) => {
+            span.record("outcome", "items");
+            span.record("returned", page.items.len());
+            span.record("total", page.total);
+        }
+        First::Nothing(_) => {
+            span.record("outcome", "nothing");
+        }
+        First::Refused => {
+            span.record("outcome", "refused");
+        }
+        First::Failed(_) => {
+            span.record("outcome", "error");
+        }
+    }
+    first
 }
 
 /// Where a library page's parts go; the app's root page holds the places
@@ -449,7 +647,7 @@ pub struct View {
     shared: Shared,
     choice: RefCell<Choice>,
     /// Counts the loads; an answer to an older one is dropped.
-    generation: std::cell::Cell<u64>,
+    generation: Rc<std::cell::Cell<u64>>,
     /// What it put in the scroller last. A load's answer replaces it only
     /// while it is still there: the user has not gone elsewhere.
     shown: RefCell<Option<gtk::Widget>>,
@@ -504,6 +702,12 @@ struct Widgets {
 }
 
 impl View {
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "library.view",
+        skip_all
+    )]
     fn new(shared: Shared) -> Rc<Self> {
         Rc::new_cyclic(|view: &Weak<View>| {
             let widgets = Widgets::new(view, &shared);
@@ -525,7 +729,7 @@ impl View {
             View {
                 shared,
                 choice: RefCell::new(Choice::default()),
-                generation: std::cell::Cell::new(0),
+                generation: Rc::new(std::cell::Cell::new(0)),
                 shown: RefCell::new(None),
                 widgets,
                 #[cfg(test)]
@@ -562,25 +766,61 @@ impl View {
         let toast = crate::markup::toast(&text);
         toast.set_button_label(Some("Clear all"));
         toast.connect_button_clicked(on(&Rc::downgrade(self), |view| {
-            view.change(|c| *c = Choice::default())
+            view.change(Cause::Clear, |c| *c = Choice::default())
         }));
         self.shared.base.slots.toasts.add_toast(toast);
         #[cfg(test)]
         self.toasted.borrow_mut().push(text);
     }
 
-    /// Changes the choice by `edit`, and shows it if it changed.
-    fn change(self: &Rc<Self>, edit: impl FnOnce(&mut Choice)) {
+    /// Changes the choice by `edit`, and shows it if it changed. One call
+    /// is one interaction: its span is the root of the work it sets off,
+    /// and ends with the last of it.
+    #[tracing::instrument(
+        parent = None,
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "library.interaction",
+        skip_all,
+        fields(
+            interaction_id = perf::interaction_id(),
+            cause = cause.as_str(),
+            origin = perf::origin(),
+            shown_scope = ?self.choice.borrow().scope(),
+            scope = Empty,
+            sort = Empty,
+            descending = Empty,
+            filter_parts = Empty,
+            outcome = Empty,
+        )
+    )]
+    fn change(self: &Rc<Self>, cause: Cause, edit: impl FnOnce(&mut Choice)) {
         let mut choice = self.choice.borrow().clone();
         edit(&mut choice);
-        if choice != *self.choice.borrow() {
-            self.choose(choice);
+        let span = tracing::Span::current();
+        span.record("scope", tracing::field::debug(choice.scope()));
+        span.record("sort", tracing::field::debug(choice.sort.key));
+        span.record("descending", choice.sort.descending);
+        span.record("filter_parts", browse::parts_in_use(&choice.filter));
+        if choice == *self.choice.borrow() {
+            span.record("outcome", "no_change");
+            return;
         }
+        span.record("outcome", "changed");
+        perf::begin();
+        self.choose(choice);
     }
 
     /// Saves `choice` for the library, shows it in the menu, the pane and
     /// the bar, and loads the grid for it from its first page. In another
     /// scope the page is made again ([`View::rescope`]).
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "library.choose",
+        skip_all,
+        fields(branch = Empty)
+    )]
     fn choose(self: &Rc<Self>, choice: Choice) {
         self.shared
             .base
@@ -588,9 +828,11 @@ impl View {
             .borrow_mut()
             .set(&self.shared.base.library.id.to_string(), choice.clone());
         if choice.scope() != self.choice.borrow().scope() {
+            tracing::Span::current().record("branch", "rescope");
             self.rescope(choice);
             return;
         }
+        tracing::Span::current().record("branch", "load");
         self.choice.replace(choice);
         self.sync();
         self.load();
@@ -600,6 +842,13 @@ impl View {
     /// its own sources and values (the paired servers' in Federated and
     /// All), so its menus and pane are built from them. The Filters pane
     /// stays as open as it was.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "library.rescope",
+        skip_all,
+        fields(generation = self.generation.get() + 1, outcome = Empty)
+    )]
     fn rescope(self: &Rc<Self>, choice: Choice) {
         // An answer still on its way to this page is dropped.
         self.generation.set(self.generation.get() + 1);
@@ -607,28 +856,42 @@ impl View {
         let open = self.widgets.filters.is_active();
         let values = values_in(&base.session, &base.library.id, choice.filter.scope);
         let toasts = base.slots.toasts.clone();
-        glib::spawn_future_local(async move {
-            let holder = base.holder.clone();
-            let values = loaded(values.await);
-            match present(base, values, choice, false).await {
-                Ok(()) => {
-                    if let Some(view) = holder.borrow().as_ref() {
-                        view.widgets.filters.set_active(open);
+        glib::spawn_future_local(
+            async move {
+                let holder = base.holder.clone();
+                let values = loaded(values.await);
+                match present(base, values, choice, false).await {
+                    Ok(()) => {
+                        tracing::Span::current().record("outcome", "ok");
+                        if let Some(view) = holder.borrow().as_ref() {
+                            view.widgets.filters.set_active(open);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::Span::current().record("outcome", "error");
+                        tracing::warn!(error = %e, "library not loaded in its new scope");
+                        toasts.add_toast(crate::markup::toast(&e.to_string()));
                     }
                 }
-                Err(e) => {
-                    tracing::warn!(error = %e, "library not loaded in its new scope");
-                    toasts.add_toast(crate::markup::toast(&e.to_string()));
-                }
             }
-        });
+            .in_current_span(),
+        );
     }
 
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "library.load",
+        skip_all,
+        fields(generation = self.generation.get() + 1, plan = Empty, outcome = Empty)
+    )]
     fn load(self: &Rc<Self>) {
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
         let choice = self.choice.borrow().clone();
-        match browse::plan(&choice, self.shared.values.as_ref()) {
+        let plan = browse::plan(&choice, self.shared.values.as_ref());
+        tracing::Span::current().record("plan", plan_kind(&plan));
+        match plan {
             Plan::Plain => self.plain(),
             Plan::Refused(why) => self.fall_back(&why),
             Plan::Sorted(request) => {
@@ -637,22 +900,38 @@ impl View {
                     self.shared.base.session.clone(),
                     self.shared.base.library.id.clone(),
                 );
-                glib::spawn_future_local(async move {
-                    let first = sorted_first(&session, &id, &request).await;
-                    let Some(view) = view.upgrade() else { return };
-                    if !view.current(generation) {
-                        return;
+                glib::spawn_future_local(
+                    async move {
+                        let first = sorted_first(&session, &id, &request).await;
+                        let span = tracing::Span::current();
+                        let Some(view) = view.upgrade() else {
+                            span.record("outcome", "gone");
+                            return;
+                        };
+                        if !view.current(generation) {
+                            span.record("outcome", "stale");
+                            return;
+                        }
+                        span.record("outcome", "shown");
+                        if let Some(e) = view.show(request, first, generation) {
+                            span.record("outcome", "error");
+                            tracing::warn!(error = %e, "sorted library not loaded");
+                            view.toast(&e.to_string());
+                        }
                     }
-                    if let Some(e) = view.show(request, first, generation) {
-                        tracing::warn!(error = %e, "sorted library not loaded");
-                        view.toast(&e.to_string());
-                    }
-                });
+                    .in_current_span(),
+                );
             }
         }
     }
 
     /// The library as `items` gives it, and its own count.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "library.plain",
+        skip_all
+    )]
     fn plain(&self) {
         self.count(None);
         self.offline(&self.shared.base.plain.offline.borrow());
@@ -677,16 +956,33 @@ impl View {
 
     /// Whether load `generation` is the latest, and the page still shows.
     fn current(&self, generation: u64) -> bool {
-        self.generation.get() == generation
-            && self
-                .shown
-                .borrow()
-                .as_ref()
-                .is_some_and(|shown| holds(&self.shared.base.slots.scroller, shown))
+        let latest = self.generation.get() == generation;
+        let showing = self
+            .shown
+            .borrow()
+            .as_ref()
+            .is_some_and(|shown| holds(&self.shared.base.slots.scroller, shown));
+        if !(latest && showing) {
+            tracing::trace!(
+                target: perf::TARGET,
+                generation,
+                latest = self.generation.get(),
+                reason = if latest { "not_showing" } else { "superseded" },
+                "library.stale"
+            );
+        }
+        latest && showing
     }
 
     /// Shows `request`'s first page; a failure is handed back, and what
     /// showed stays.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "library.show",
+        skip_all,
+        fields(generation)
+    )]
     fn show(
         self: &Rc<Self>,
         request: Request,
@@ -744,14 +1040,39 @@ impl View {
     /// changed. Everything shows again, the saved choice is forgotten so
     /// the next start does not ask again, and the user is told why.
     fn fall_back(self: &Rc<Self>, why: &str) {
+        // The reason itself is text that can name a filter's value: it
+        // stays in the local log, and the performance trace only marks it.
+        tracing::trace!(target: perf::TARGET, "library.fell_back");
         tracing::info!(why, "library sort and filter fell back");
         self.choose(Choice::default());
         self.toast(browse::FELL_BACK);
     }
 
+    /// Puts `widget` in the scroller, and has the first frame drawn with it
+    /// reported (in the span current now: the interaction's).
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "library.put",
+        skip_all
+    )]
     fn put(&self, widget: gtk::Widget) {
-        self.shared.base.slots.scroller.set_child(Some(&widget));
+        let scroller = &self.shared.base.slots.scroller;
+        scroller.set_child(Some(&widget));
+        let generation = self.generation.get();
+        let shown = widget.downgrade();
+        let scroller_weak = scroller.downgrade();
+        let generations = Rc::downgrade(&self.generation);
         self.shown.replace(Some(widget));
+        perf::first_frame(scroller, move || {
+            // Still this result: no newer load, and the widget still there.
+            let latest = generations.upgrade().is_some_and(|g| g.get() == generation);
+            let there = match (scroller_weak.upgrade(), shown.upgrade()) {
+                (Some(scroller), Some(shown)) => holds(&scroller, &shown),
+                _ => false,
+            };
+            latest && there
+        });
     }
 
     /// The count beside the library's name: `kept` of all, or all; with
@@ -785,8 +1106,18 @@ impl View {
 
     /// Shows the choice in the Sort menu and its button, the pane, the
     /// badge and the chips. Ticks set here to what they already are change
-    /// nothing.
+    /// nothing; a handler a tick sets off is the app's, not the user's.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "library.sync",
+        skip_all
+    )]
     fn sync(self: &Rc<Self>) {
+        perf::syncing(|| self.set_controls());
+    }
+
+    fn set_controls(self: &Rc<Self>) {
         let choice = self.choice.borrow().clone();
         let filter = &choice.filter;
         let widgets = &self.widgets;
@@ -883,7 +1214,7 @@ fn clear_all(view: &Weak<View>, classes: &[&str]) -> gtk::Button {
         .css_classes(classes)
         .build();
     clear.connect_clicked(on(view, |view| {
-        view.change(|c| c.filter = ItemFilter::default())
+        view.change(Cause::Clear, |c| c.filter = ItemFilter::default())
     }));
     clear
 }
@@ -929,7 +1260,9 @@ fn chip_widget(view: &Weak<View>, chip: browse::Chip) -> gtk::Widget {
         .css_classes(["flat", "circular", "filter-chip-remove"])
         .build();
     let what = chip.remove;
-    remove.connect_clicked(on(view, move |view| view.change(|c| c.remove(&what))));
+    remove.connect_clicked(on(view, move |view| {
+        view.change(Cause::Filter, |c| c.remove(&what))
+    }));
     widget.append(&remove);
     widget.upcast()
 }
@@ -991,6 +1324,21 @@ impl Widgets {
             .tooltip_text("Show the filters")
             .visible(!sections.is_empty())
             .build();
+        // Opening or closing the pane asks the server nothing: its own
+        // span and first frame keep a slow slide apart from a slow load.
+        filters.connect_toggled(|button| {
+            let span = tracing::trace_span!(
+                target: "spoolframe_perf",
+                parent: None,
+                "library.filters_pane",
+                open = button.is_active(),
+                origin = perf::origin(),
+            );
+            let _entered = span.enter();
+            perf::begin();
+            let weak = button.downgrade();
+            perf::first_frame(button, move || weak.upgrade().is_some());
+        });
 
         // Over the grid: the name and its count, then the chips (the
         // view fills them), which wrap.
@@ -1124,7 +1472,7 @@ fn scope_toggles(view: &Weak<View>) -> Vec<(MetaScope, gtk::ToggleButton)> {
                 if toggle.is_active()
                     && let Some(view) = weak.upgrade()
                 {
-                    view.change(|c| c.set_scope(scope));
+                    view.change(Cause::Scope, |c| c.set_scope(scope));
                 }
             });
             (scope, toggle)
@@ -1156,7 +1504,9 @@ fn sort_menu(view: &Weak<View>, values: &ItemFilterValues) -> SortMenu {
     let mut group: Option<gtk::CheckButton> = None;
     for &key in &offered {
         let radio = radio(&mut group, browse::key_label(key).unwrap_or_default());
-        radio.connect_toggled(when_on(view, move |view| view.change(|c| c.sort.key = key)));
+        radio.connect_toggled(when_on(view, move |view| {
+            view.change(Cause::Sort, |c| c.sort.key = key)
+        }));
         column.append(&radio);
         keys.push((key, radio));
     }
@@ -1170,7 +1520,9 @@ fn sort_menu(view: &Weak<View>, values: &ItemFilterValues) -> SortMenu {
     let directions = [0, 1].map(|row: usize| {
         let radio = radio(&mut group, "");
         radio.connect_toggled(when_on(view, move |view| {
-            view.change(|c| c.sort.descending = browse::menu_directions(c.sort.key)[row])
+            view.change(Cause::Sort, |c| {
+                c.sort.descending = browse::menu_directions(c.sort.key)[row]
+            })
         }));
         column.append(&radio);
         radio
@@ -1235,7 +1587,9 @@ impl Parts {
             .tooltip_text(format!("Reset {}", section.title.to_lowercase()))
             .css_classes(["flat", "accent", "filter-reset"])
             .build();
-        reset.connect_clicked(on(view, move |view| view.change(|c| c.reset(part))));
+        reset.connect_clicked(on(view, move |view| {
+            view.change(Cause::Filter, |c| c.reset(part))
+        }));
         head.append(&reset);
         self.resets.push((part, reset));
         column.append(&head);
@@ -1260,7 +1614,7 @@ impl Parts {
             toggle.connect_toggled(move |toggle| {
                 if let Some(view) = weak.upgrade() {
                     let on = toggle.is_active();
-                    view.change(|c| c.set(&value, on));
+                    view.change(Cause::Filter, |c| c.set(&value, on));
                 }
             });
             row.append(&toggle);
@@ -1293,7 +1647,7 @@ impl Parts {
             button.connect_toggled(move |button| {
                 if let Some(view) = weak.upgrade() {
                     let on = button.is_active();
-                    view.change(|c| c.set(&value, on));
+                    view.change(Cause::Filter, |c| c.set(&value, on));
                 }
             });
             let n = n as u32;
@@ -1339,7 +1693,7 @@ impl Parts {
             dropdown.connect_selected_notify(move |dropdown| {
                 if let Some(view) = weak.upgrade() {
                     let year = year_at(&years, dropdown.selected());
-                    view.change(|c| set(c, year));
+                    view.change(Cause::Filter, |c| set(c, year));
                 }
             });
             row.append(&dropdown);
@@ -1491,6 +1845,7 @@ fn grid(pages: &Rc<Pages>, cards: Rc<Cards>, servers: bool) -> gtk::GridView {
     let store = pages.store.clone();
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(|_, item| {
+        perf::factory(|f| f.setup += 1);
         let item = item.downcast_ref::<gtk::ListItem>().expect("a list item");
         item.set_child(Some(&adw::Bin::new()));
         // The card inside is a button; the list item itself is not.
@@ -1499,6 +1854,7 @@ fn grid(pages: &Rc<Pages>, cards: Rc<Cards>, servers: bool) -> gtk::GridView {
     {
         let pages = pages.clone();
         factory.connect_bind(move |_, item| {
+            perf::factory(|f| f.bind += 1);
             let item = item.downcast_ref::<gtk::ListItem>().expect("a list item");
             let Some(bin) = item.child().and_downcast::<adw::Bin>() else {
                 return;
@@ -1517,6 +1873,7 @@ fn grid(pages: &Rc<Pages>, cards: Rc<Cards>, servers: bool) -> gtk::GridView {
         });
     }
     factory.connect_unbind(|_, item| {
+        perf::factory(|f| f.unbind += 1);
         let item = item.downcast_ref::<gtk::ListItem>().expect("a list item");
         if let Some(bin) = item.child().and_downcast::<adw::Bin>() {
             bin.set_child(gtk::Widget::NONE);
@@ -1751,7 +2108,7 @@ mod tests {
                 .block_on(SavedChoices::in_store(store, None, &andrey))
         };
         let (view, _) = open_in(&cache(saved()), LibraryKind::Movies);
-        view.change(|c| {
+        view.change(Cause::Filter, |c| {
             c.sort = ItemSort {
                 key: SortKey::Added,
                 descending: true,
@@ -1831,7 +2188,7 @@ mod tests {
     #[ignore = "needs a display; run on its own"]
     fn the_badge_counts_the_parts_in_use() {
         let (_cache, view, _) = opened(LibraryKind::Movies);
-        view.change(|c| {
+        view.change(Cause::Filter, |c| {
             c.set(&Value::Genre("Drama".into()), true);
             c.set(&Value::Genre("Science Fiction".into()), true);
             c.set(&Value::Watched(WatchedState::Unwatched), true);
@@ -1844,7 +2201,9 @@ mod tests {
     #[ignore = "needs a display; run on its own"]
     fn a_parts_reset_shows_while_it_is_in_use() {
         let (_cache, view, _) = opened(LibraryKind::Movies);
-        view.change(|c| c.set(&Value::Genre("Drama".into()), true));
+        view.change(Cause::Filter, |c| {
+            c.set(&Value::Genre("Drama".into()), true)
+        });
         let shown: Vec<FilterPart> = view
             .widgets
             .resets
@@ -1904,7 +2263,7 @@ mod tests {
     #[ignore = "needs a display; run on its own"]
     fn clearing_a_filter_that_keeps_nothing_shows_the_library_again() {
         let (_cache, view, scroller) = opened(LibraryKind::Movies);
-        view.change(|c| {
+        view.change(Cause::Filter, |c| {
             c.set(&Value::Genre("Horror".into()), true);
             c.set(
                 &Value::Resolution(spoolframe_linux_core::backend::Resolution::Uhd),
@@ -1915,7 +2274,7 @@ mod tests {
             std::time::Duration::from_secs(5),
             || holds(&scroller, view.widgets.empty.upcast_ref())
         ));
-        view.change(|c| c.filter = ItemFilter::default());
+        view.change(Cause::Filter, |c| c.filter = ItemFilter::default());
         assert_eq!(grid_length(&scroller), 8);
     }
 
@@ -2036,7 +2395,9 @@ mod tests {
         let kids = source("plex:cabin:3", "Kids", "Cabin");
         catalog.set_values(&id, movies_with(vec![tower.clone(), kids.clone()]));
         let (view, _) = open_in(&cache, LibraryKind::Movies);
-        view.change(|c| c.set(&Value::Source(kids.id.clone()), true));
+        view.change(Cause::Filter, |c| {
+            c.set(&Value::Source(kids.id.clone()), true)
+        });
         view.widgets.filters.set_active(true);
         catalog.set_values(&id, movies_with(vec![tower]));
         cache.refresh_shown();
@@ -2125,7 +2486,7 @@ mod tests {
         let (home, _) = open_in(&cache, LibraryKind::Movies);
         scope_toggle(&home, MetaScope::All).set_active(true);
         let all = remade(&cache, &home);
-        all.change(|c| c.filter = ItemFilter::default());
+        all.change(Cause::Filter, |c| c.filter = ItemFilter::default());
         let back = remade(&cache, &all);
         assert!(scope_toggle(&back, MetaScope::Home).is_active());
         assert!(
@@ -2134,6 +2495,117 @@ mod tests {
                 .checks
                 .iter()
                 .any(|(v, _)| *v == Value::Source(bobs_movies().id))
+        );
+    }
+
+    /// A scope toggled is one interaction, down to the page it presents:
+    /// the trace the performance work reads (Proposal 3).
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_scope_change_traces_one_interaction_down_to_its_page() {
+        let ((), trace) = perf::capture::capture(|| {
+            let cache = meta_cache();
+            let (home, _) = open_in(&cache, LibraryKind::Movies);
+            scope_toggle(&home, MetaScope::All).set_active(true);
+            let all = remade(&cache, &home);
+            assert!(crate::ui_test::spin_until(
+                std::time::Duration::from_secs(5),
+                || count_text(&all) == "8 films from all your servers"
+            ));
+        });
+        let chain = ["library.rescope", "library.choose", "library.interaction"];
+        assert!(
+            trace
+                .spans("library.present")
+                .iter()
+                .any(|present| trace.ancestry(present) == chain),
+            "{:#?}",
+            trace.records()
+        );
+    }
+
+    /// The toggles the new page sets to its scope run their handlers; those
+    /// are the app's, change nothing, and start no work.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn the_app_setting_its_own_toggles_is_no_interaction_of_the_user_s() {
+        let ((), trace) = perf::capture::capture(|| {
+            let cache = meta_cache();
+            let (home, _) = open_in(&cache, LibraryKind::Movies);
+            scope_toggle(&home, MetaScope::All).set_active(true);
+            remade(&cache, &home);
+        });
+        let outcomes: Vec<_> = trace
+            .spans("library.interaction")
+            .into_iter()
+            .filter(|r| r.field("origin") == Some("programmatic"))
+            .map(|r| r.field("outcome").map(str::to_owned))
+            .collect();
+        assert!(
+            !outcomes.is_empty() && outcomes.iter().all(|o| o.as_deref() == Some("no_change")),
+            "{outcomes:?}"
+        );
+    }
+
+    /// A library opened again refreshes its pages behind it; that work is
+    /// not the opening's, which would otherwise last until it is done.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_refresh_behind_an_opened_library_is_its_own_root() {
+        let ((), trace) = perf::capture::capture(|| {
+            let cache = cache(SavedChoices::default());
+            open_in(&cache, LibraryKind::Movies);
+            open_in(&cache, LibraryKind::Movies);
+        });
+        let pages = trace.spans("library.page");
+        assert!(
+            !pages.is_empty() && pages.iter().all(|p| p.parent.is_none()),
+            "{pages:#?}"
+        );
+    }
+
+    /// A load overtaken by the next change says so when its page comes.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_load_overtaken_by_the_next_change_is_marked_stale() {
+        let ((), trace) = perf::capture::capture(|| {
+            let cache = cache(SavedChoices::default());
+            let (view, _) = open_in(&cache, LibraryKind::Movies);
+            view.change(Cause::Filter, |c| {
+                c.set(&Value::Genre("Drama".into()), true)
+            });
+            view.change(Cause::Sort, |c| c.sort.descending = !c.sort.descending);
+            crate::ui_test::spin_until(std::time::Duration::from_secs(2), || false);
+        });
+        let outcomes: Vec<_> = trace
+            .spans("library.load")
+            .iter()
+            .map(|r| r.field("outcome").map(str::to_owned))
+            .collect();
+        assert!(outcomes.contains(&Some("stale".to_owned())), "{outcomes:?}");
+    }
+
+    /// The trace has the choice's shape, never its values: a genre ticked
+    /// is a count of parts in use, not its name.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn the_trace_never_names_a_filter_s_value() {
+        let ((), trace) = perf::capture::capture(|| {
+            let cache = cache(SavedChoices::default());
+            let (view, _) = open_in(&cache, LibraryKind::Movies);
+            view.change(Cause::Filter, |c| {
+                c.set(&Value::Genre("Drama".into()), true)
+            });
+            crate::ui_test::spin_until(std::time::Duration::from_secs(2), || false);
+        });
+        let named: Vec<_> = trace
+            .records()
+            .into_iter()
+            .filter(|r| r.fields.iter().any(|(_, v)| v.contains("Drama")))
+            .collect();
+        assert!(
+            !trace.spans("library.interaction").is_empty() && named.is_empty(),
+            "{named:#?}"
         );
     }
 

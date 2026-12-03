@@ -10,6 +10,7 @@ use spoolframe_linux_core::paths;
 use spoolframe_linux_core::theme::Theme;
 
 use crate::downloads::Holder;
+use crate::telemetry_config::Config as TelemetryConfig;
 
 const APPEARANCE: &str = "appearance";
 const THEME: &str = "theme";
@@ -28,6 +29,17 @@ const SHOW_HDR: &str = "show-hdr";
 const PLAYBACK: &str = "playback";
 const SKIP_INTROS: &str = "skip-intros";
 const DIAGNOSTICS: &str = "show-diagnostics";
+const TELEMETRY: &str = "telemetry";
+const TELEMETRY_ENABLED: &str = "enabled";
+/// Only `http` (OTLP/HTTP with protobuf) is read; kept so a later
+/// transport is told apart, never guessed from the port.
+const TELEMETRY_PROTOCOL: &str = "protocol";
+const TELEMETRY_ENDPOINT: &str = "endpoint";
+const TELEMETRY_TRACES: &str = "traces";
+const TELEMETRY_METRICS: &str = "metrics";
+const TELEMETRY_LOGS: &str = "logs";
+const TELEMETRY_SAMPLE_RATIO: &str = "sample-ratio";
+const TELEMETRY_PLAINTEXT: &str = "allow-plaintext";
 
 pub struct Settings {
     /// `None` without a home directory: settings then last for this run.
@@ -186,6 +198,63 @@ impl Settings {
         self.save();
     }
 
+    /// Telemetry export's settings (Settings › This computer ›
+    /// Telemetry). What is kept and does not pass [`TelemetryConfig::check`]
+    /// (edited by hand, or from a later version) reads as off: export is
+    /// never sent anywhere the user did not set.
+    pub fn telemetry(&self) -> TelemetryConfig {
+        let default = TelemetryConfig::default();
+        let flag = |key, or| self.file.boolean(TELEMETRY, key).unwrap_or(or);
+        let protocol = self
+            .file
+            .string(TELEMETRY, TELEMETRY_PROTOCOL)
+            .map(|p| p.to_string())
+            .unwrap_or_else(|_| "http".into());
+        let config = TelemetryConfig {
+            enabled: flag(TELEMETRY_ENABLED, default.enabled) && protocol == "http",
+            endpoint: self
+                .file
+                .string(TELEMETRY, TELEMETRY_ENDPOINT)
+                .map(|e| e.to_string())
+                .unwrap_or_default(),
+            traces: flag(TELEMETRY_TRACES, default.traces),
+            metrics: flag(TELEMETRY_METRICS, default.metrics),
+            logs: flag(TELEMETRY_LOGS, default.logs),
+            sample_ratio: self
+                .file
+                .double(TELEMETRY, TELEMETRY_SAMPLE_RATIO)
+                .unwrap_or(default.sample_ratio),
+            allow_plaintext: flag(TELEMETRY_PLAINTEXT, default.allow_plaintext),
+        };
+        // The headers are checked where they are kept, in the keyring.
+        match config.check(&[]) {
+            Ok(()) => config,
+            Err(why) => {
+                tracing::warn!(path = ?self.path, %why, "telemetry settings unusable; export is off");
+                TelemetryConfig {
+                    enabled: false,
+                    ..config
+                }
+            }
+        }
+    }
+
+    /// Keeps `config`, checked first by the caller; the file is written
+    /// once, whatever changed. Whether it was written is said, so the
+    /// page can tell the user it applies for this run only.
+    pub fn set_telemetry(&mut self, config: &TelemetryConfig) -> anyhow::Result<()> {
+        let f = &self.file;
+        f.set_boolean(TELEMETRY, TELEMETRY_ENABLED, config.enabled);
+        f.set_string(TELEMETRY, TELEMETRY_PROTOCOL, "http");
+        f.set_string(TELEMETRY, TELEMETRY_ENDPOINT, config.endpoint.trim());
+        f.set_boolean(TELEMETRY, TELEMETRY_TRACES, config.traces);
+        f.set_boolean(TELEMETRY, TELEMETRY_METRICS, config.metrics);
+        f.set_boolean(TELEMETRY, TELEMETRY_LOGS, config.logs);
+        f.set_double(TELEMETRY, TELEMETRY_SAMPLE_RATIO, config.sample_ratio);
+        f.set_boolean(TELEMETRY, TELEMETRY_PLAINTEXT, config.allow_plaintext);
+        self.write()
+    }
+
     /// Writes the file. A failure is logged, not fatal: the setting
     /// still applies for this run.
     fn save(&self) {
@@ -258,6 +327,65 @@ mod tests {
             ),
             (PlaybackQuality::Bitrate(8_000_000), false)
         );
+    }
+
+    /// Telemetry stays off until turned on, and what was set is kept.
+    #[test]
+    fn telemetry_set_is_kept_for_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        assert!(!Settings::at(&path).telemetry().enabled);
+        let config = TelemetryConfig {
+            enabled: true,
+            endpoint: "https://otlp.example".into(),
+            logs: true,
+            sample_ratio: 1.0,
+            ..TelemetryConfig::default()
+        };
+        Settings::at(&path).set_telemetry(&config).unwrap();
+        assert_eq!(Settings::at(&path).telemetry(), config);
+    }
+
+    /// A file edited to send in the clear without asking reads as off.
+    #[test]
+    fn unusable_telemetry_settings_read_as_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        std::fs::write(
+            &path,
+            "[telemetry]\nenabled=true\nendpoint=http://collector.example\n",
+        )
+        .unwrap();
+        assert!(!Settings::at(&path).telemetry().enabled);
+    }
+
+    /// A transport this version does not have is not guessed at.
+    #[test]
+    fn telemetry_with_another_protocol_reads_as_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        std::fs::write(
+            &path,
+            "[telemetry]\nenabled=true\nprotocol=grpc\nendpoint=https://otlp.example\n",
+        )
+        .unwrap();
+        assert!(!Settings::at(&path).telemetry().enabled);
+    }
+
+    /// Headers can hold a token: they are never in the settings file.
+    #[test]
+    fn the_settings_file_has_no_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        Settings::at(&path)
+            .set_telemetry(&TelemetryConfig {
+                enabled: true,
+                endpoint: "https://otlp.example".into(),
+                ..TelemetryConfig::default()
+            })
+            .unwrap();
+        let kept = std::fs::read_to_string(&path).unwrap().to_lowercase();
+        assert!(!kept.contains("header") && !kept.contains("authorization"));
     }
 
     /// Spoolframe's own look until the user picks another: the system's

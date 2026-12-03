@@ -94,6 +94,14 @@ impl SavedChoices {
         }
     }
 
+    // Serialized here, on the main thread; the write itself is not.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "choices.save",
+        skip_all,
+        fields(choices = self.choices.len(), bytes = tracing::field::Empty)
+    )]
     fn save(&self) {
         let Some(store) = &self.store else {
             return;
@@ -102,7 +110,10 @@ impl SavedChoices {
             return write(store.clone(), CHOICES, None);
         }
         match serde_json::to_vec(&self.choices) {
-            Ok(bytes) => write(store.clone(), CHOICES, Some(bytes)),
+            Ok(bytes) => {
+                tracing::Span::current().record("bytes", bytes.len());
+                write(store.clone(), CHOICES, Some(bytes))
+            }
             Err(e) => tracing::warn!(error = %e, "cannot save the libraries' sort and filter"),
         }
     }

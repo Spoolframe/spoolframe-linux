@@ -12,6 +12,7 @@ use gtk::glib;
 use serde::{Deserialize, Serialize};
 use spoolframe_linux_core::backend::{Client, Profile, ProfileStore};
 use spoolframe_linux_core::storage::DataStore;
+use tracing::Instrument as _;
 
 use crate::queue::Queue;
 
@@ -132,17 +133,42 @@ thread_local! {
 
 /// Sets value `name` of `store` on the runtime, once the write before it
 /// is done: a later save never lands under an earlier one.
+// Its own root, linked to what saved: the write outlives the interaction
+// that asked for it, and as a child would hold its span open until the
+// store is done. `parent` and `follows_from` before `target`:
+// tracing-attributes 0.1.31 refuses either after a `target`.
+#[tracing::instrument(
+    parent = None,
+    follows_from = [tracing::Span::current().id()],
+    target = "spoolframe_perf",
+    level = "trace",
+    name = "profile.write",
+    skip_all,
+    fields(name, bytes = value.as_ref().map_or(0, Vec::len), behind = tracing::field::Empty)
+)]
 pub fn write(store: Arc<dyn ProfileStore>, name: &'static str, value: Option<Vec<u8>>) {
     WRITING.with(|writing| {
         let before = writing.borrow_mut().take();
-        let write = relm4::spawn(async move {
-            if let Some(before) = before {
-                let _ = before.await;
+        // Whether it waits for one still being written: the chain backs up.
+        tracing::Span::current()
+            .record("behind", before.as_ref().is_some_and(|b| !b.is_finished()));
+        let write = relm4::spawn(
+            async move {
+                if let Some(before) = before {
+                    let _ = before.await;
+                }
+                let started = std::time::Instant::now();
+                if let Err(e) = store.set(name, value).await {
+                    tracing::warn!(error = %e, name, "cannot save the profile's value");
+                }
+                tracing::trace!(
+                    target: "spoolframe_perf",
+                    store_us = crate::perf::micros(started.elapsed()),
+                    "profile.stored"
+                );
             }
-            if let Err(e) = store.set(name, value).await {
-                tracing::warn!(error = %e, name, "cannot save the profile's value");
-            }
-        });
+            .in_current_span(),
+        );
         *writing.borrow_mut() = Some(write);
     });
 }

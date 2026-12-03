@@ -25,6 +25,8 @@ pub const BACK_10: &str = "lucide-rotate-ccw-symbolic";
 pub const FORWARD_30: &str = "lucide-rotate-cw-symbolic";
 pub const TRACKS: &str = "lucide-captions-symbolic";
 pub const DIAGNOSTICS: &str = "lucide-activity-symbolic";
+/// Settings › Telemetry: the same pulse, for what the app measures.
+pub const TELEMETRY: &str = "lucide-activity-symbolic";
 pub const FULLSCREEN: &str = "lucide-maximize-symbolic";
 pub const LEAVE_FULLSCREEN: &str = "lucide-minimize-symbolic";
 pub const VOLUME: &str = "lucide-volume-2-symbolic";
@@ -181,6 +183,7 @@ const ALL: &[&str] = &[
     MENU,
     CONNECTION,
     DOWNLOADS,
+    TELEMETRY,
     SHARED,
     ABOUT,
     LICENSES,

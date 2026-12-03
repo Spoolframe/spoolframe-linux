@@ -35,11 +35,12 @@ pub struct Needs {
 }
 
 /// This computer's pages, in the sidebar's order: name, title, icon.
-const DEVICE_PAGES: [(&str, &str, &str); 7] = [
+const DEVICE_PAGES: [(&str, &str, &str); 8] = [
     ("appearance", "Appearance", crate::icons::APPEARANCE),
     ("playback", "Playback", crate::icons::PLAYBACK_PAGE),
     ("connection", "Connection", crate::icons::CONNECTION),
     ("downloads", "Downloads", crate::icons::DOWNLOADS),
+    ("telemetry", "Telemetry", crate::icons::TELEMETRY),
     ("identity", "Your identity", crate::icons::IDENTITY),
     ("shared", "Shared computer", crate::icons::SHARED),
     ("about", "About", crate::icons::ABOUT),
@@ -95,7 +96,7 @@ pub fn window(parent: &impl IsA<gtk::Window>, needs: Needs, open: Open) -> adw::
     let client = needs.servers.client.clone();
     // About opens Open source licenses and a license's text over itself.
     let about = crate::licenses_page::about_view();
-    let pages: [(&str, gtk::Widget); 7] = [
+    let pages: [(&str, gtk::Widget); 8] = [
         (
             "appearance",
             preferences::appearance(needs.theme, needs.set_theme).upcast(),
@@ -108,6 +109,10 @@ pub fn window(parent: &impl IsA<gtk::Window>, needs: Needs, open: Open) -> adw::
         (
             "downloads",
             preferences::downloads(client.clone(), crate::downloads_dir()).upcast(),
+        ),
+        (
+            "telemetry",
+            crate::telemetry_page::page(needs.device.telemetry.as_ref()).upcast(),
         ),
         (
             "identity",
@@ -541,6 +546,7 @@ mod tests {
                 set_skip_intros: off.clone(),
                 show_diagnostics: false,
                 set_show_diagnostics: off,
+                telemetry: None,
             },
             servers: Servers {
                 client,

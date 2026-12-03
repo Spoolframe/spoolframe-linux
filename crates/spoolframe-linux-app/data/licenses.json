@@ -1842,7 +1842,7 @@
 "Copyright (c) 2016 Alex Crichton",
 "Copyright (c) 2017 The Tokio Authors"
 ],
-"group": "app",
+"group": "sdk",
 "license": "MIT OR Apache-2.0",
 "name": "futures-executor",
 "texts": {
@@ -2048,7 +2048,7 @@
 "Copyright (c) 2018-2025 The rust-random Project Developers",
 "Copyright (c) 2014 The Rust Project Developers"
 ],
-"group": "app",
+"group": "sdk",
 "license": "MIT OR Apache-2.0",
 "name": "getrandom",
 "texts": {
@@ -3066,7 +3066,7 @@
 "copyright": [
 "Copyright (c) Marvin Löbel"
 ],
-"group": "app",
+"group": "sdk",
 "license": "MIT OR Apache-2.0",
 "name": "lazy_static",
 "texts": {
@@ -3315,7 +3315,7 @@
 "copyright": [
 "Copyright (c) 2019 Eliza Weisman"
 ],
-"group": "app",
+"group": "sdk",
 "license": "MIT",
 "name": "matchers",
 "texts": {
@@ -3616,7 +3616,7 @@
 "Copyright (c) 2014 Benjamin Sago",
 "Copyright (c) 2021-2022 The Nushell Project Developers"
 ],
-"group": "app",
+"group": "sdk",
 "license": "MIT",
 "name": "nu-ansi-term",
 "texts": {
@@ -3804,6 +3804,66 @@
 "MIT": 1
 },
 "version": "0.9.118"
+},
+{
+"copyright": [],
+"group": "sdk",
+"license": "Apache-2.0",
+"name": "opentelemetry",
+"texts": {
+"Apache-2.0": 0
+},
+"version": "0.33.1"
+},
+{
+"copyright": [],
+"group": "sdk",
+"license": "Apache-2.0",
+"name": "opentelemetry-appender-tracing",
+"texts": {
+"Apache-2.0": 0
+},
+"version": "0.33.1"
+},
+{
+"copyright": [],
+"group": "sdk",
+"license": "Apache-2.0",
+"name": "opentelemetry-http",
+"texts": {
+"Apache-2.0": 0
+},
+"version": "0.33.1"
+},
+{
+"copyright": [],
+"group": "sdk",
+"license": "Apache-2.0",
+"name": "opentelemetry-otlp",
+"texts": {
+"Apache-2.0": 0
+},
+"version": "0.33.1"
+},
+{
+"copyright": [],
+"group": "sdk",
+"license": "Apache-2.0",
+"name": "opentelemetry-proto",
+"texts": {
+"Apache-2.0": 0
+},
+"version": "0.33.1"
+},
+{
+"copyright": [],
+"group": "sdk",
+"license": "Apache-2.0",
+"name": "opentelemetry_sdk",
+"texts": {
+"Apache-2.0": 0
+},
+"version": "0.33.1"
 },
 {
 "copyright": [
@@ -4204,7 +4264,7 @@
 "Copyright 2019 The CryptoCorrosion Contributors",
 "Copyright (c) 2019 The CryptoCorrosion Contributors"
 ],
-"group": "app",
+"group": "sdk",
 "license": "MIT OR Apache-2.0",
 "name": "ppv-lite86",
 "texts": {
@@ -4267,6 +4327,18 @@
 },
 {
 "copyright": [
+"Copyright (c) Dan Burkert, Lucio Franco, Casper Meijn, Tokio Contributors"
+],
+"group": "sdk",
+"license": "Apache-2.0",
+"name": "prost",
+"texts": {
+"Apache-2.0": 6
+},
+"version": "0.14.6"
+},
+{
+"copyright": [
 "Copyright (c) 2016 kennytm"
 ],
 "group": "app",
@@ -4311,7 +4383,7 @@
 "Copyright 2018 Developers of the Rand project",
 "Copyright (c) 2014 The Rust Project Developers"
 ],
-"group": "app",
+"group": "sdk",
 "license": "MIT OR Apache-2.0",
 "name": "rand",
 "texts": {
@@ -4339,7 +4411,7 @@
 "Copyright 2018 Developers of the Rand project",
 "Copyright (c) 2014 The Rust Project Developers"
 ],
-"group": "app",
+"group": "sdk",
 "license": "MIT OR Apache-2.0",
 "name": "rand_chacha",
 "texts": {
@@ -4380,7 +4452,7 @@
 "Copyright 2018 Developers of the Rand project",
 "Copyright (c) 2014 The Rust Project Developers"
 ],
-"group": "app",
+"group": "sdk",
 "license": "MIT OR Apache-2.0",
 "name": "rand_core",
 "texts": {
@@ -4433,7 +4505,7 @@
 "copyright": [
 "Copyright (c) 2014 The Rust Project Developers"
 ],
-"group": "app",
+"group": "sdk",
 "license": "MIT OR Apache-2.0",
 "name": "regex-automata",
 "texts": {
@@ -4446,7 +4518,7 @@
 "copyright": [
 "Copyright (c) 2014 The Rust Project Developers"
 ],
-"group": "app",
+"group": "sdk",
 "license": "MIT OR Apache-2.0",
 "name": "regex-syntax",
 "texts": {
@@ -4837,6 +4909,19 @@
 },
 {
 "copyright": [
+"Copyright (c) 2016 Anthony Ramine"
+],
+"group": "sdk",
+"license": "MIT OR Apache-2.0",
+"name": "serde_urlencoded",
+"texts": {
+"Apache-2.0": 3,
+"MIT": 1
+},
+"version": "0.7.1"
+},
+{
+"copyright": [
 "Copyright (c) 2015"
 ],
 "group": "app",
@@ -4925,7 +5010,7 @@
 "copyright": [
 "Copyright (c) 2019 Eliza Weisman"
 ],
-"group": "app",
+"group": "sdk",
 "license": "MIT",
 "name": "sharded-slab",
 "texts": {
@@ -5159,7 +5244,7 @@
 "Apache-2.0": 8,
 "MIT": 125
 },
-"version": "0.18.2"
+"version": "0.18.2-gea54ad4"
 },
 {
 "copyright": [
@@ -5196,7 +5281,20 @@
 "Apache-2.0": 8,
 "MIT": 125
 },
-"version": "0.18.2"
+"version": "0.18.2-gea54ad4"
+},
+{
+"copyright": [
+"Copyright (c) Andrey Cherkashin"
+],
+"group": "sdk",
+"license": "MIT OR Apache-2.0",
+"name": "spoolframe-telemetry",
+"texts": {
+"Apache-2.0": 8,
+"MIT": 125
+},
+"version": "0.18.2-gea54ad4"
 },
 {
 "copyright": [
@@ -5209,7 +5307,7 @@
 "Apache-2.0": 8,
 "MIT": 125
 },
-"version": "0.18.2"
+"version": "0.18.2-gea54ad4"
 },
 {
 "copyright": [
@@ -5562,7 +5660,7 @@
 "copyright": [
 "Copyright (c) 2016 The Rust Project Developers"
 ],
-"group": "app",
+"group": "sdk",
 "license": "MIT OR Apache-2.0",
 "name": "thread_local",
 "texts": {
@@ -5798,7 +5896,7 @@
 "copyright": [
 "Copyright (c) 2019 Tokio Contributors"
 ],
-"group": "app",
+"group": "sdk",
 "license": "MIT",
 "name": "tracing-log",
 "texts": {
@@ -5810,7 +5908,19 @@
 "copyright": [
 "Copyright (c) 2019 Tokio Contributors"
 ],
-"group": "app",
+"group": "sdk",
+"license": "MIT",
+"name": "tracing-opentelemetry",
+"texts": {
+"MIT": 1
+},
+"version": "0.34.0"
+},
+{
+"copyright": [
+"Copyright (c) 2019 Tokio Contributors"
+],
+"group": "sdk",
 "license": "MIT",
 "name": "tracing-subscriber",
 "texts": {

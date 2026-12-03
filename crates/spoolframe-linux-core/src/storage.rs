@@ -362,7 +362,10 @@ mod keyring {
     }
 }
 
-/// Secrets in the desktop's keyring, and data in files.
+/// Secrets in the desktop's keyring, and data in files. Cloned, it is the
+/// same keyring and the same directory: the app keeps one beside the
+/// SDK's, for telemetry's collector headers.
+#[derive(Clone)]
 pub struct Storage {
     data: DataStore,
 }

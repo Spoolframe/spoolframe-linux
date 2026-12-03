@@ -21,6 +21,7 @@ use spoolframe_types::{
 };
 use tokio::runtime::Handle;
 use tokio::sync::watch;
+use tracing::Instrument as _;
 
 use crate::backend::Reachability;
 use crate::backend::{
@@ -433,10 +434,54 @@ where
     T: Send + 'static,
     F: Future<Output = Result<T, sdk::SdkError>> + Send + 'static,
 {
-    match handle.spawn(call).await {
+    match handle.spawn(timed(call).in_current_span()).await {
         Ok(result) => result.map_err(backend_error),
         Err(e) => Err(BackendError::Other(format!("the call did not finish: {e}"))),
     }
+}
+
+/// `call`, with how long it waited for the runtime (`queue_us`, from now
+/// to its first poll) as an event in the span it carries: the time spent
+/// before the SDK even starts, which the span's own timing cannot tell
+/// from the SDK's. Under the app's `spoolframe_perf` target, off unless
+/// asked for.
+fn timed<F: Future>(call: F) -> impl Future<Output = F::Output> {
+    let queued = std::time::Instant::now();
+    async move {
+        tracing::trace!(
+            target: "spoolframe_perf",
+            queue_us = u64::try_from(queued.elapsed().as_micros()).unwrap_or(u64::MAX),
+            "sdk.started"
+        );
+        call.await
+    }
+}
+
+/// Records a page's size in the span current now: the SDK operation's.
+fn record_page(page: &Result<LibraryPage, BackendError>) {
+    if let Ok(page) = page {
+        let span = tracing::Span::current();
+        span.record("returned", page.items.len());
+        span.record("total", page.total);
+    }
+}
+
+/// A call's outcome, for a span: its error's kind, never its text.
+fn outcome<T>(result: &Result<T, BackendError>) -> &'static str {
+    match result {
+        Ok(_) => "ok",
+        Err(BackendError::SignInRequired) => "sign_in_required",
+        Err(BackendError::InvalidInput(_)) => "invalid_input",
+        Err(_) => "error",
+    }
+}
+
+/// A span for SDK operation `name` (`sdk.items` and the like), under the
+/// app's `spoolframe_perf` target.
+macro_rules! sdk_span {
+    ($name:literal $(, $($field:tt)*)?) => {
+        tracing::trace_span!(target: "spoolframe_perf", $name $(, $($field)*)?)
+    };
 }
 
 /// [`on_runtime`] for a call that stops when its future is dropped: a
@@ -452,7 +497,7 @@ where
             self.0.abort();
         }
     }
-    let mut task = AbortOnDrop(handle.spawn(call));
+    let mut task = AbortOnDrop(handle.spawn(timed(call).in_current_span()));
     match (&mut task.0).await {
         Ok(result) => result.map_err(backend_error),
         Err(e) => Err(BackendError::Other(format!("the call did not finish: {e}"))),
@@ -1267,6 +1312,13 @@ pub struct SdkSession {
 impl SdkSession {
     /// Runs a call on the session; if the session turns out to be gone,
     /// forgets it, so "Who's watching" no longer offers it.
+    #[tracing::instrument(
+        target = "spoolframe_perf",
+        level = "trace",
+        name = "sdk.call",
+        skip_all,
+        fields(outcome = tracing::field::Empty)
+    )]
     async fn call<T, F, Fut>(&self, call: F) -> Result<T, BackendError>
     where
         T: Send + 'static,
@@ -1274,6 +1326,7 @@ impl SdkSession {
         Fut: Future<Output = Result<T, sdk::SdkError>> + Send + 'static,
     {
         let result = on_runtime(&self.handle, call(self.session.clone())).await;
+        tracing::Span::current().record("outcome", outcome(&result));
         if matches!(result, Err(BackendError::SignInRequired)) {
             self.sessions
                 .lock()
@@ -1295,7 +1348,10 @@ impl Session for SdkSession {
     }
 
     fn libraries(&self) -> BoxFuture<'_, Result<Vec<Library>, BackendError>> {
-        Box::pin(self.call(|s| async move { s.libraries().await }))
+        Box::pin(
+            self.call(|s| async move { s.libraries().await })
+                .instrument(sdk_span!("sdk.libraries")),
+        )
     }
 
     fn items<'a>(
@@ -1305,10 +1361,26 @@ impl Session for SdkSession {
         limit: u32,
     ) -> BoxFuture<'a, Result<LibraryPage, BackendError>> {
         let library = library.clone();
-        Box::pin(self.call(move |s| async move {
-            let page = s.items(&library, offset, limit).await?;
-            Ok(library_page(page))
-        }))
+        let span = sdk_span!(
+            "sdk.items",
+            offset,
+            limit,
+            returned = tracing::field::Empty,
+            total = tracing::field::Empty
+        );
+        Box::pin(
+            async move {
+                let page = self
+                    .call(move |s| async move {
+                        let page = s.items(&library, offset, limit).await?;
+                        Ok(library_page(page))
+                    })
+                    .await;
+                record_page(&page);
+                page
+            }
+            .instrument(span),
+        )
     }
 
     fn items_sorted<'a>(
@@ -1320,12 +1392,30 @@ impl Session for SdkSession {
         filter: Option<&'a ItemFilter>,
     ) -> BoxFuture<'a, Result<LibraryPage, BackendError>> {
         let (library, filter) = (library.clone(), filter.cloned());
-        Box::pin(self.call(move |s| async move {
-            let page = s
-                .items_sorted(&library, offset, limit, sort, filter)
-                .await?;
-            Ok(library_page(page))
-        }))
+        let span = sdk_span!(
+            "sdk.items_sorted",
+            offset,
+            limit,
+            sort = ?sort.map(|s| s.key),
+            filtered = filter.is_some(),
+            returned = tracing::field::Empty,
+            total = tracing::field::Empty,
+        );
+        Box::pin(
+            async move {
+                let page = self
+                    .call(move |s| async move {
+                        let page = s
+                            .items_sorted(&library, offset, limit, sort, filter)
+                            .await?;
+                        Ok(library_page(page))
+                    })
+                    .await;
+                record_page(&page);
+                page
+            }
+            .instrument(span),
+        )
     }
 
     fn item_filter_values<'a>(
@@ -1334,7 +1424,10 @@ impl Session for SdkSession {
         scope: Option<MetaScope>,
     ) -> BoxFuture<'a, Result<ItemFilterValues, BackendError>> {
         let library = library.clone();
-        Box::pin(self.call(move |s| async move { s.item_filter_values_in(&library, scope).await }))
+        Box::pin(
+            self.call(move |s| async move { s.item_filter_values_in(&library, scope).await })
+                .instrument(sdk_span!("sdk.item_filter_values", scope = ?scope)),
+        )
     }
 
     fn item<'a>(
