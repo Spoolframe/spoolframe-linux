@@ -236,10 +236,12 @@ async fn read_headers(storage: &Storage) -> Vec<(String, String)> {
     }
 }
 
-/// What every export carries: the app and its version, and an id for this
-/// run only (never one that follows the computer from run to run).
+/// What every export carries: the app and its version, the computer's
+/// name, so runs from two of them can be told apart, and an id for this
+/// run only.
 fn resource() -> Vec<(String, String)> {
     vec![
+        ("host.name".into(), gtk::glib::host_name().to_string()),
         ("service.name".into(), "spoolframe-linux".into()),
         ("service.version".into(), env!("CARGO_PKG_VERSION").into()),
         (
@@ -271,9 +273,14 @@ mod tests {
     /// An export with no keyring, its subscriber (local log off), and a
     /// runtime for both.
     fn export() -> (Export, Dispatch, tokio::runtime::Runtime) {
+        export_with_local_log("off")
+    }
+
+    /// As [`export`], the local log keeping what `directives` say.
+    fn export_with_local_log(directives: &str) -> (Export, Dispatch, tokio::runtime::Runtime) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let (subscriber, handle) =
-            telemetry::subscriber(tracing_subscriber::layer::Identity::new(), "off");
+            telemetry::subscriber(tracing_subscriber::layer::Identity::new(), directives);
         let export = Export::new(&handle, runtime.handle().clone(), None);
         (export, Dispatch::new(subscriber), runtime)
     }
@@ -326,6 +333,37 @@ mod tests {
             .resource()
             .contains(&("service.name".into(), "spoolframe-linux".into()));
         assert_eq!((names, app), (vec!["library.interaction".to_owned()], true));
+    }
+
+    /// Spans exported with logs off: the slot's filter is the one the
+    /// registry asks, and the log bridge's slot is empty then. The export
+    /// also names the computer, so runs from two of them can be told apart.
+    #[test]
+    fn with_logs_off_an_interaction_still_reaches_the_collector() {
+        // The local log at its default, as on a computer nobody set it on.
+        let (export, dispatch, runtime) = export_with_local_log("info");
+        let collector = runtime.block_on(Collector::http());
+        // Made once before export starts, as the app's first interactions
+        // are: its callsite is registered then.
+        interaction(&dispatch);
+        let config = Config {
+            logs: false,
+            ..to(&collector)
+        };
+        assert_eq!(
+            runtime.block_on(export.apply(config, Vec::new())),
+            Applied::On
+        );
+        interaction(&dispatch);
+        flush(&export, &runtime);
+        let names: Vec<_> = collector.spans().into_iter().map(|s| s.name).collect();
+        let host = collector
+            .resource()
+            .contains(&("host.name".into(), gtk::glib::host_name().to_string()));
+        assert_eq!(
+            (names, host),
+            (vec!["library.interaction".to_owned()], true)
+        );
     }
 
     /// An interaction lasts until the last of its work ends: work that
