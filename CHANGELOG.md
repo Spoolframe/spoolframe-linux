@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.8.1 — 2026-12-05
+
+Built with the Spoolframe SDK crates 0.19.0, for the server's 0.19.
+
+- Playback engines:
+  - **Clapper** is now the engine when Settings names none. Anyone who
+    chose an engine keeps it.
+  - **mpv** is a third choice, beside Clapper and SpoolframeGst (the
+    GStreamer engine of earlier releases). It opens a resume where it
+    left off and draws a subtitle from the first frame.
+  - **Settings › Playback › Playback engine** chooses one. The choice
+    applies when Spoolframe next starts. The diagnostics panel names the
+    engine that plays.
+  - All three engines are in every build: the Flatpak, the Nix package
+    and the default Cargo features.
+- Starting playback:
+  - **Waiting for subtitles:** after 20 s the player offers "Play without
+    subtitles". After 2 minutes it plays without them by itself and says
+    so. It waited without end before.
+  - **Stalled starts:** a film or song whose start stops moving is
+    started again once. A slow start that is still loading is left to
+    load.
+  - **A resume with an external subtitle** plays from where it was, and
+    reads its subtitle from there.
+- NVIDIA hardware decoding (NVDEC) through mpv, in the Nix package and
+  the Flatpak. On Intel and AMD, mpv hands VA-API's frames to the screen
+  as they are.
+- NixOS: `programs.spoolframe.engines.clapper.enable` and
+  `.mpv.enable` choose the engines the package builds.
+- Libraries: a **Server** filter in Federated and All picks every source
+  of a Spoolframe server at once.
+- Fixes:
+  - **Subtitles:** a subtitle switch no longer sends an episode back to
+    its start; the external subtitle shows beside a file's own
+    subtitles; a reload or the next film opens with its subtitle.
+  - **Hangs:** picking a subtitle or a track no longer freezes the app
+    or stalls the start.
+  - **Diagnostics:** the audio row names the track that plays; the
+    decoders listed are those of what plays.
+  - **Muted after Next:** leaving a resume while it waits for its
+    subtitle gives the sound back.
+  - **Track menu:** it goes with its item, so a pick never lands on a
+    track of the next one.
+  - **Nix:** the app loads only the GStreamer plugins it was built with,
+    not a second copy from the session.
+  - **Telemetry:** performance spans are exported with logs off, and
+    each export names the computer.
+
 ## 0.8.0 — 2026-12-03
 
 Built with the Spoolframe SDK crates 0.19.0, for the server's 0.19.
