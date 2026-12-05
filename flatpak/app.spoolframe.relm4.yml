@@ -65,8 +65,119 @@ modules:
       - type: archive
         url: https://developers.yubico.com/libfido2/Releases/libfido2-1.17.0.tar.gz
         sha256: c1012c8871d71b65872fd5ff1a9d6b0838a55683a03e85ba97479ce57129c736
+  # libclapper, the Clapper playback engine's library; the runtime has
+  # GStreamer but not it. The library alone: no Clapper app, no
+  # clapper-gtk widgets (the app's own player draws everything), no GIR
+  # (the Rust bindings are generated already), no GStreamer plugin, and
+  # none of its optional features or its enhancer loader (libpeas).
+  - name: clapper
+    buildsystem: meson
+    config-opts:
+      - -Dclapper=enabled
+      - -Dclapper-gtk=disabled
+      - -Dclapper-app=disabled
+      - -Dgst-plugin=disabled
+      - -Dintrospection=disabled
+      - -Dvapi=disabled
+      - -Denhancers-loader=disabled
+      - -Ddiscoverer=disabled
+      - -Dmpris=disabled
+      - -Dserver=disabled
+    sources:
+      - type: archive
+        url: https://github.com/Rafostar/clapper/archive/refs/tags/0.10.0.tar.gz
+        sha256: 344c0f20e540a63c6fb44cdd5de88c168ed145bb66c1307e79b2b08124780118
+  # libmpv, the mpv playback engine's library; the GNOME runtime has none.
+  # The library alone (no mpv program), as tsukimi builds it on the same
+  # runtime: FFmpeg is the runtime's (with codecs-extra, as gst-libav
+  # uses), so no codec is bundled here. No Lua or JavaScript (the app
+  # runs no mpv scripts), no ALSA (PipeWire and PulseAudio only), no
+  # rubberband (its pitch filter is for changed speeds, which the app
+  # never sets). The default GPL build: GPL-2.0-or-later, which a GPL-3.0
+  # app may link.
+  - name: libmpv
+    buildsystem: meson
+    config-opts:
+      - -Dlibmpv=true
+      - -Dcplayer=false
+      - -Dbuild-date=false
+      - -Dalsa=disabled
+      - -Dlua=disabled
+      - -Djavascript=disabled
+      - -Drubberband=disabled
+      - -Dmanpage-build=disabled
+      # NVDEC with its frames handed to GL. Both are on by themselves when
+      # the SDK has ffnvcodec (nv-codec-headers, which it does); asked for
+      # here so a build without them fails instead of quietly decoding on
+      # NVIDIA in software. libcuda.so.1 needs nothing else: it comes with
+      # the NVIDIA GL extension (org.freedesktop.Platform.GL.nvidia-*),
+      # whose lib/ the runtime puts on the loader's path (its GL extension
+      # point has add-ld-path: lib), and --device=all gives /dev/nvidia*.
+      # The runtime's FFmpeg (--enable-ffnvcodec) and GStreamer nvcodec
+      # load it the same way.
+      - -Dcuda-hwaccel=enabled
+      - -Dcuda-interop=enabled
+    cleanup:
+      - /include
+      - /lib/pkgconfig
+      - /share
+    sources:
+      - type: archive
+        url: https://github.com/mpv-player/mpv/archive/v0.42.0.tar.gz
+        sha256: bcfebbfa2b65a6d88dc97ea18117831072373e38b5785a2afb874ed4df5070dd
+    modules:
+      # Subtitles: libass draws text ones (ASS, SRT, WebVTT) into the
+      # frame; uchardet guesses a text subtitle's character set.
+      - name: libass
+        config-opts:
+          - --disable-static
+        cleanup:
+          - /include
+          - /lib/*.la
+          - /lib/pkgconfig
+        sources:
+          - type: archive
+            url: https://github.com/libass/libass/releases/download/0.17.5/libass-0.17.5.tar.xz
+            sha256: 2dca25c0e0c837ddf00b52011b3f82cac1e4ddd3ad018227806b0c2288864acc
+      - name: uchardet
+        buildsystem: cmake-ninja
+        config-opts:
+          - -DCMAKE_BUILD_TYPE=Release
+          - -DBUILD_STATIC=0
+          - -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+        cleanup:
+          - /bin
+          - /include
+          - /lib/cmake
+          - /lib/pkgconfig
+        sources:
+          - type: archive
+            url: https://www.freedesktop.org/software/uchardet/releases/uchardet-0.0.8.tar.xz
+            sha256: e97a60cfc00a1c147a674b097bb1422abd9fa78a2d9ce3f3fdcc2e78a34ac5f0
+      # mpv's renderer (scaling, colour, tone mapping). From git: its
+      # build takes the third-party sources from submodules.
+      - name: libplacebo
+        buildsystem: meson
+        config-opts:
+          - -Dglslang=enabled
+          - -Dvulkan=enabled
+          - -Dshaderc=enabled
+          - -Dd3d11=disabled
+          - -Ddemos=false
+        cleanup:
+          - /include
+          - /lib/pkgconfig
+        sources:
+          - type: git
+            url: https://github.com/haasn/libplacebo.git
+            tag: v7.387.0
+            commit: 275f7dea27924cdd34ab2e6c20e448b6bc4fab65
   - name: spoolframe-linux
     buildsystem: simple
+    build-options:
+      # The app links -lmpv by name: the linker finds it in /app/lib.
+      env:
+        LIBRARY_PATH: /app/lib
     build-commands:
       - cd spoolframe-linux && cargo build --release --locked --offline -p spoolframe-linux-app
       - install -Dm755 spoolframe-linux/target/release/spoolframe-linux /app/bin/spoolframe-linux

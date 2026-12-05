@@ -66,6 +66,18 @@ TARGETS = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 FLATPAK = {
     "libcbor": {"version": "0.13.0", "license": "MIT", "file": "libcbor.LICENSE.md"},
     "libfido2": {"version": "1.17.0", "license": "BSD-2-Clause", "file": "libfido2.LICENSE"},
+    # libclapper only (the library's sources say "version 2.1 ... or any
+    # later version"); the GPL in the same archive is the Clapper app's.
+    "clapper": {"version": "0.10.0", "license": "LGPL-2.1-or-later", "file": "clapper.COPYING-LGPL"},
+    # libmpv built as GPL (meson's default -Dgpl=true): GPL-2.0-or-later,
+    # per its Copyright file; the LGPL text in the archive is for builds
+    # with -Dgpl=false.
+    "libmpv": {"version": "0.42.0", "license": "GPL-2.0-or-later", "file": "mpv.LICENSE.GPL"},
+    "libass": {"version": "0.17.5", "license": "ISC", "file": "libass.COPYING"},
+    # Offered under the MPL 1.1, the GPL 2+ or the LGPL 2.1+: taken under
+    # the MPL, whose text its COPYING is.
+    "uchardet": {"version": "0.0.8", "license": "MPL-1.1", "file": "uchardet.COPYING"},
+    "libplacebo": {"version": "7.387.0", "license": "LGPL-2.1-or-later", "file": "libplacebo.LICENSE"},
 }
 
 # Fonts in the app's fonts/ folder: file name to the name shown. Each has
@@ -258,8 +270,11 @@ def flatpak_modules():
         manifest = f.read()
     modules = {}
     name = None
+    # Modules nest (libmpv's own libraries are its modules): every
+    # "- name:" is a module, at any depth. A release archive's version is
+    # in its URL; a git source's is its tag.
     for line in manifest.splitlines():
-        m = re.match(r"^  - name: (\S+)", line)
+        m = re.match(r"^\s+- name: (\S+)", line)
         if m:
             name = m.group(1)
             continue
@@ -267,6 +282,10 @@ def flatpak_modules():
         if m and name:
             version = re.search(r"(\d+(?:\.\d+)+)\.tar", m.group(1))
             modules[name] = version.group(1) if version else None
+            continue
+        m = re.match(r"^\s+tag: v?(\d+(?:\.\d+)+)$", line)
+        if m and name:
+            modules[name] = m.group(1)
     # The app's own module is the cargo build, listed from Cargo.lock.
     modules.pop("spoolframe-linux", None)
     return modules
