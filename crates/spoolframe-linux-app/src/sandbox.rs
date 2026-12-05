@@ -762,7 +762,8 @@ fn install(filters: &Filters) -> std::io::Result<()> {
 /// `--self-check PROBE`: after [`confine`], what the app can and cannot do,
 /// one line each. True when it is confined as it should be: `probe` (a file
 /// in the home directory) cannot be read, no program can start, the app's
-/// data directory can be written, GStreamer still starts and so does TLS.
+/// data directory can be written, GStreamer still starts (and Clapper and
+/// mpv, in a build with them) and so does TLS.
 pub fn self_check(confinement: Confinement, probe: &Path) -> bool {
     let mut ok = true;
     let mut say = |what: &str, good: bool| {
@@ -821,6 +822,22 @@ pub fn self_check(confinement: Confinement, probe: &Path) -> bool {
         }) {
         Ok(_) => say("gstreamer: ok", true),
         Err(e) => say(&format!("gstreamer: {e}"), false),
+    }
+    // The Clapper engine, whichever is chosen: its player runs a thread of
+    // its own and builds playbin3 there, under the same filter.
+    #[cfg(feature = "clapper")]
+    match crate::playback_backend::clapper::self_check() {
+        Ok(()) => say("clapper: ok", true),
+        Err(e) => say(&format!("clapper: {e}"), false),
+    }
+    // The mpv engine, whichever is chosen: a core runs threads of its own.
+    #[cfg(feature = "mpv")]
+    match crate::playback_backend::mpv::self_check() {
+        Ok(version) => {
+            tracing::info!(%version, "mpv under confinement");
+            say("mpv: ok", true)
+        }
+        Err(e) => say(&format!("mpv: {e}"), false),
     }
     match tls() {
         Ok(()) => say("tls: ok", true),

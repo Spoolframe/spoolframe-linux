@@ -51,8 +51,9 @@ pub struct MiniBar {
     /// Video ends here; music has none on the board, and Queue in its place.
     stop: gtk::Button,
     queue: gtk::Button,
-    /// The streams the menu was built for ([`crate::tracks::stream_ids`]).
-    tracks_built: RefCell<Option<Vec<String>>>,
+    /// The streams the menu was built for
+    /// ([`crate::playback_backend::MediaInfo::stream_ids`]).
+    tracks_built: RefCell<Option<Vec<crate::playback_backend::TrackId>>>,
     current: Current,
     /// Draws a music cover; set on attach.
     art: RefCell<Option<Rc<crate::artwork::Art>>>,
@@ -292,7 +293,7 @@ impl MiniBar {
         if video {
             // Wrapped: the video's own size would size the bar.
             let picture = gtk::Picture::builder()
-                .paintable(&crate::artwork::Unsized::new(playback.paintable()))
+                .paintable(&crate::artwork::Unsized::new(&playback.paintable()))
                 .content_fit(gtk::ContentFit::Fill)
                 .width_request(THUMB.0)
                 .height_request(THUMB.1)
@@ -401,6 +402,11 @@ impl MiniBar {
     fn update(&self, playback: &Playback, change: &Change) {
         match change {
             Change::Item(item) => {
+                // The last item's menu goes with it, as in the player: built
+                // again once this one's streams are listed, though their ids
+                // be the same.
+                self.tracks.set_popover(None::<&gtk::Popover>);
+                self.tracks_built.replace(None);
                 if !playback.is_video() {
                     self.show_cover(item, playback);
                 }
@@ -475,7 +481,7 @@ impl MiniBar {
             }
             Change::Volume(_) | Change::Muted(_) => self.volume.show(change),
             Change::MediaInfo(info) if playback.is_video() => {
-                let ids = crate::tracks::stream_ids(info);
+                let ids = info.stream_ids();
                 if !ids.is_empty() && self.tracks_built.borrow().as_ref() != Some(&ids) {
                     self.tracks_built.replace(Some(ids));
                     self.tracks.set_popover(Some(&playback.track_menu(info)));
@@ -493,7 +499,9 @@ impl MiniBar {
             | Change::Skipped(_)
             | Change::TrackFailed(_)
             | Change::Offer(_)
-            | Change::IntroSkipped => {}
+            | Change::FirstFrame
+            | Change::IntroSkipped
+            | Change::AudioPicked => {}
         }
     }
 }

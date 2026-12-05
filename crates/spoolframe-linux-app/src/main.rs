@@ -7,11 +7,9 @@ mod capabilities;
 mod closing;
 mod confirm;
 mod create_identity;
-mod denylist;
 mod dialog;
 mod download_dialog;
 mod downloads;
-mod external_subtitle;
 mod federation;
 mod federation_view;
 mod file_helper;
@@ -45,8 +43,8 @@ mod passkeys;
 mod password_change;
 mod perf;
 mod pin;
-mod pipeline;
 mod playback;
+mod playback_backend;
 mod player;
 mod playlist_edit;
 mod playlists;
@@ -70,11 +68,11 @@ mod settings_window;
 mod share_picker;
 mod show_order;
 mod sidebar;
-mod source;
 mod srt_markup;
 mod start;
 #[cfg(test)]
 mod stylesheet;
+mod subtitle_file;
 mod subtitle_search;
 mod subtitle_timing;
 mod telemetry;
@@ -128,6 +126,9 @@ struct Cli {
 }
 
 fn main() -> Result<()> {
+    // First, while the process has one thread: setlocale is not safe with
+    // another reading the locale.
+    set_locale();
     let cli = Cli::parse();
     let level = match cli.verbose {
         0 => "info",
@@ -197,6 +198,13 @@ fn main() -> Result<()> {
             app::opened::open(link.uri().to_string());
         }
     });
+    // The engine first: it is initialised before any playback, and the
+    // SDK's device below tells the server what it plays.
+    let engine = settings::Settings::load()
+        .engine()
+        .context("cannot choose the playback engine")?;
+    playback_backend::choose(engine);
+    tracing::info!(engine = engine.name(), "playback engine");
     playback::init()?;
     icons::register();
     // The app's icon, from the resource when not installed.
@@ -252,6 +260,18 @@ fn main() -> Result<()> {
         profiler.stop();
     }
     Ok(())
+}
+
+/// The user's locale, but numbers in "C", which libmpv requires, for the
+/// whole run; GTK is told not to set it again as it starts (it would set
+/// all of it from the environment). Nothing else sets it after this.
+fn set_locale() {
+    // SAFETY: two static strings; called before any thread starts.
+    unsafe {
+        libc::setlocale(libc::LC_ALL, c"".as_ptr());
+        libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr());
+    }
+    gtk::disable_setlocale();
 }
 
 /// SIGTERM (a logout, a service stop, `kill`) and SIGINT (Ctrl+C in a
@@ -314,6 +334,47 @@ mod within_tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let slow = async { tokio::time::sleep(Duration::from_secs(60)).await };
         assert!(within(&runtime, Duration::from_millis(10), slow).is_err());
+    }
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use std::ffi::CStr;
+
+    /// Run in a process of its own by the test below: GTK's start sets
+    /// the locale only once per process.
+    #[test]
+    #[ignore = "run in a process of its own by starting_keeps_numbers_in_c"]
+    fn numbers_are_c_after_gtk_starts() {
+        super::set_locale();
+        // No display: GTK sets the locale before it looks for one.
+        let _ = gtk::init();
+        // SAFETY: NULL only reads the locale's name.
+        let numeric =
+            unsafe { CStr::from_ptr(libc::setlocale(libc::LC_NUMERIC, std::ptr::null())) };
+        assert_eq!(numeric, c"C");
+    }
+
+    /// The app's start leaves numbers in "C" after GTK starts, in a
+    /// locale whose numbers are not: libmpv refuses any other, and
+    /// setting it later, with GTK's threads about, is not safe.
+    #[test]
+    fn starting_keeps_numbers_in_c() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "locale_tests::numbers_are_c_after_gtk_starts",
+                "--ignored",
+                "--quiet",
+            ])
+            .env("LC_ALL", "C.UTF-8")
+            .env("GDK_BACKEND", "x11")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 }
 
@@ -403,7 +464,7 @@ fn open_sdk(runtime: &tokio::runtime::Runtime) -> Result<(SdkClient, Storage)> {
         .context("no data directory (no home directory?), so there is nowhere to keep data")?;
     let storage = runtime.block_on(Storage::open(DataStore::new(data)))?;
     let settings = settings::Settings::load();
-    let capabilities = capabilities::capabilities(settings.show_hdr());
+    let capabilities = capabilities::capabilities(playback_backend::chosen(), settings.show_hdr());
     tracing::debug!(?capabilities, "decoders found");
     let device = sdk::Device {
         platform: sdk::types::Platform::Linux,

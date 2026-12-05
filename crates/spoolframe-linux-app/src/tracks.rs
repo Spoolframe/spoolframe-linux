@@ -1,94 +1,19 @@
-//! Picking the audio and subtitle streams GstPlay plays, by their place in
-//! the file's stream lists.
-//!
-//! GstPlay refuses to select the stream already selected ("stream
-//! selection did not change") and reports it as a failure. GstPlay selects
-//! the first subtitle stream by default with subtitles turned off, so
-//! choosing that subtitle failed, and the subtitles were never turned on.
-//! A stream already selected is therefore not selected again. Streams are
-//! chosen by stream ID; the index calls are deprecated since 1.26.
+//! The player's audio, subtitle and quality menu, and how the item's
+//! tracks map onto the streams that play. The menu is built from what the
+//! backend tells ([`MediaInfo`]) and picks through [`Picker`]: how an
+//! engine selects its own streams is the backend's.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use gst::glib;
-use gst_play::prelude::*;
+use std::rc::Weak;
+
 use gtk::prelude::*;
 use spoolframe_linux_core::format;
 use spoolframe_protocol::{PlaybackPlan, SubtitleAction, SubtitleDelivery};
 use spoolframe_types::MediaTracks;
 
-use crate::external_subtitle::ExternalSubtitle;
-
-/// Plays the `position`th audio stream of `info`.
-pub fn select_audio(
-    play: &gst_play::Play,
-    info: &gst_play::PlayMediaInfo,
-    position: usize,
-) -> Result<(), glib::BoolError> {
-    let stream = resolve(
-        &info.audio_streams(),
-        &now(play, info).audio_streams(),
-        position,
-    )
-    .ok_or_else(|| glib::bool_error!("no audio stream {position}"))?;
-    let id = PlayStreamInfoExt::stream_id(&stream);
-    if play
-        .current_audio_track()
-        .map(|t| PlayStreamInfoExt::stream_id(&t))
-        == Some(id.clone())
-    {
-        return Ok(());
-    }
-    play.set_audio_track_id(Some(&id))
-}
-
-/// What GstPlay plays now, else `info`. A pick is a position, and the
-/// position is looked up here: every load is a new URI to GstPlay, so new
-/// stream ids, and a list kept from before (the menu's, the first media
-/// info's) names streams that are gone, which GstPlay refuses ("Failed to
-/// set subtitle track", Vigil S2E05).
-fn now(play: &gst_play::Play, info: &gst_play::PlayMediaInfo) -> gst_play::PlayMediaInfo {
-    play.media_info().unwrap_or_else(|| info.clone())
-}
-
-/// The stream of `now` that the `position`th of `picked_from` is: the
-/// same stream id, where GstPlay still has it, else the same position.
-/// By id first: a subtitle file joining the media is a new stream
-/// collection, whose order need not be the one the menu showed, and a
-/// position alone then picked another subtitle than the one named
-/// (Banshee S3E9).
-fn resolve<T: IsA<gst_play::PlayStreamInfo>>(
-    picked_from: &[T],
-    now: &[T],
-    position: usize,
-) -> Option<T> {
-    let id = picked_from
-        .get(position)
-        .map(|s| PlayStreamInfoExt::stream_id(s));
-    id.and_then(|id| {
-        now.iter()
-            .find(|s| PlayStreamInfoExt::stream_id(*s) == id)
-            .cloned()
-    })
-    .or_else(|| now.get(position).cloned())
-}
-
-/// Every stream `info` lists, by id: the menu is built again when this
-/// changes, so its names and its picks are of the same streams.
-pub fn stream_ids(info: &gst_play::PlayMediaInfo) -> Vec<String> {
-    let audio = info.audio_streams();
-    let subtitles = info.subtitle_streams();
-    audio
-        .iter()
-        .map(|s| PlayStreamInfoExt::stream_id(s).to_string())
-        .chain(
-            subtitles
-                .iter()
-                .map(|s| PlayStreamInfoExt::stream_id(s).to_string()),
-        )
-        .collect()
-}
+use crate::playback_backend::{BackendError, MediaInfo, TrackId};
 
 /// The item's subtitle track each of the player's subtitle `streams` is,
 /// in their order, as `plan` sends them; `None` for a stream that is none
@@ -135,51 +60,6 @@ pub fn stream_tracks(
         .collect()
 }
 
-/// Shows the `position`th subtitle stream of `info`, or none.
-/// `external` is told first, so an external subtitle picked away from is
-/// not failed by it (see [`crate::external_subtitle`]).
-pub fn select_subtitle(
-    play: &gst_play::Play,
-    info: &gst_play::PlayMediaInfo,
-    position: Option<usize>,
-    external: &ExternalSubtitle,
-) -> Result<(), glib::BoolError> {
-    let Some(position) = position else {
-        if !external.picking(None) {
-            play.set_subtitle_track_enabled(false);
-        }
-        return Ok(());
-    };
-    let stream = resolve(
-        &info.subtitle_streams(),
-        &now(play, info).subtitle_streams(),
-        position,
-    )
-    .ok_or_else(|| glib::bool_error!("no subtitle stream {position}"))?;
-    let id = PlayStreamInfoExt::stream_id(&stream);
-    external.picking(Some(&id));
-    // On before the track is set: with subtitles off, as after an encode
-    // that had none, GstPlay refuses the track ("Failed to set subtitle
-    // track"), and a subtitle chosen mid-play did not show.
-    play.set_subtitle_track_enabled(true);
-    if play
-        .current_subtitle_track()
-        .map(|t| PlayStreamInfoExt::stream_id(&t))
-        != Some(id.clone())
-    {
-        play.set_subtitle_track_id(Some(&id))?;
-    }
-    // Its cues were dropped while it was not shown: they are read again
-    // from where playback is.
-    if external.picked(Some(&id))
-        && now(play, info).is_seekable()
-        && let Some(at) = play.position()
-    {
-        play.seek(at);
-    }
-    Ok(())
-}
-
 /// Subtitle lists longer than this get a search field.
 pub const SEARCH_FROM: usize = 3;
 
@@ -189,9 +69,9 @@ const MENU_WIDTH: i32 = 320;
 /// The player's audio and subtitle menu: lists to pick one from, with a
 /// check mark on what plays. `subtitles_on` is shared with the player,
 /// which also turns subtitles on and off (the item page's choice, an
-/// external subtitle); GstPlay has no call that says whether they are on.
-/// It holds GstPlay weakly: a menu outliving its playback must not hold
-/// the last reference (see [`crate::pipeline`]).
+/// external subtitle); an engine need not say whether they are on.
+/// It holds its picker weakly: a menu outliving its playback must not
+/// hold the last reference to it, nor to the engine under it.
 /// The quality section (P6-06): what is chosen now, with the height the
 /// server encodes to, and how to choose.
 /// Opens Search for subtitles over the widget the menu hangs from.
@@ -226,18 +106,31 @@ pub struct ServerSubtitles {
     pub pick: Rc<dyn Fn(u32)>,
 }
 
+/// What the menu picks through, the playback: by place in the list the
+/// menu was built from, which the backend resolves against what it plays
+/// now (see [`crate::playback_backend::resolve_track`]).
+pub trait Picker {
+    fn select_audio(&self, from: &MediaInfo, position: usize) -> Result<(), BackendError>;
+    fn select_subtitle(
+        &self,
+        from: &MediaInfo,
+        position: Option<usize>,
+    ) -> Result<(), BackendError>;
+    fn current_audio(&self) -> Option<TrackId>;
+    fn current_subtitle(&self) -> Option<TrackId>;
+}
+
 pub struct QualityMenu {
     pub current: Rc<dyn Fn() -> (spoolframe_client_sdk::PlaybackQuality, Option<u32>)>,
     pub choose: Rc<dyn Fn(spoolframe_client_sdk::PlaybackQuality)>,
 }
 
 pub fn menu(
-    play: &gst_play::Play,
-    info: &gst_play::PlayMediaInfo,
+    picker: Weak<dyn Picker>,
+    info: &MediaInfo,
     subtitles_on: &Rc<Cell<bool>>,
     failed: Rc<dyn Fn(&str)>,
     quality: Option<QualityMenu>,
-    external: ExternalSubtitle,
     SubtitleExtras {
         find,
         timing,
@@ -257,15 +150,13 @@ pub fn menu(
         .build();
 
     let audio_names: Vec<String> = info
-        .audio_streams()
+        .audio
         .iter()
         .map(|s| {
             stream_label(
-                s.language().as_deref(),
-                s.codec().as_deref(),
-                Some(s.channels())
-                    .filter(|c| *c > 0)
-                    .map(|c| format::channels(c as u32)),
+                s.language.as_deref(),
+                s.codec.as_deref(),
+                s.channels.map(format::channels),
             )
         })
         .collect();
@@ -274,18 +165,18 @@ pub fn menu(
     column.append(&audio.list);
 
     // Off, the streams, then the server's tracks the streams lack.
-    let streams = info.subtitle_streams().len();
+    let streams = info.subtitles.len();
     let subtitle_names: Vec<String> = std::iter::once("Off".to_owned())
         .chain(
             // The server's name where the stream is one of its tracks: a
             // subtitle file has no language tag, and its format alone
             // ("SubRip") said nothing of which it was.
-            info.subtitle_streams()
+            info.subtitles
                 .iter()
                 .enumerate()
                 .map(|(n, s)| match stream_names.get(n) {
                     Some(Some((_, name))) => name.clone(),
-                    _ => stream_label(s.language().as_deref(), s.codec().as_deref(), None),
+                    _ => stream_label(s.language.as_deref(), s.codec.as_deref(), None),
                 }),
         )
         .chain(
@@ -360,14 +251,15 @@ pub fn menu(
         draw
     });
 
-    let weak = play.downgrade();
     {
-        let (play, info, marks, failed) =
-            (weak.clone(), info.clone(), audio.clone(), failed.clone());
+        let (picker, info, marks, failed) =
+            (picker.clone(), info.clone(), audio.clone(), failed.clone());
         audio.list.connect_row_activated(move |_, row| {
-            let Some(play) = play.upgrade() else { return };
+            let Some(picker) = picker.upgrade() else {
+                return;
+            };
             let position = row.index() as usize;
-            match select_audio(&play, &info, position) {
+            match picker.select_audio(&info, position) {
                 Ok(()) => marks.mark(Some(position)),
                 Err(e) => {
                     tracing::warn!(error = %e, position, "cannot switch audio");
@@ -377,15 +269,17 @@ pub fn menu(
         });
     }
     {
-        let (play, info, marks, on, failed) = (
-            weak.clone(),
+        let (picker, info, marks, on, failed) = (
+            picker.clone(),
             info.clone(),
             subtitles.clone(),
             subtitles_on.clone(),
             failed.clone(),
         );
         subtitles.list.connect_row_activated(move |list, row| {
-            let Some(play) = play.upgrade() else { return };
+            let Some(picker) = picker.upgrade() else {
+                return;
+            };
             // Row 0 is "Off"; the streams follow, then the server's tracks.
             let position = (row.index() as usize).checked_sub(1);
             if let Some(elsewhere) = &elsewhere
@@ -401,7 +295,7 @@ pub fn menu(
                 (elsewhere.pick)(track);
                 return;
             }
-            match select_subtitle(&play, &info, position, &external) {
+            match picker.select_subtitle(&info, position) {
                 Ok(()) => {
                     on.set(position.is_some());
                     marks.mark(Some(row.index() as usize));
@@ -469,13 +363,22 @@ pub fn menu(
     }
     // What plays can change without the menu (the item page's choice, an
     // external subtitle arriving), so the marks are read on each opening.
-    let (play, info, on) = (weak, info.clone(), subtitles_on.clone());
+    let (info, on) = (info.clone(), subtitles_on.clone());
     popover.connect_show(move |_| {
-        let Some(play) = play.upgrade() else { return };
-        audio.mark(current_audio(&play, &info));
+        let Some(picker) = picker.upgrade() else {
+            return;
+        };
+        audio.mark(
+            picker
+                .current_audio()
+                .and_then(|id| info.audio_position(&id)),
+        );
         let subtitle = match on.get() {
             false => Some(0),
-            true => current_subtitle(&play, &info).map(|p| p + 1),
+            true => picker
+                .current_subtitle()
+                .and_then(|id| info.subtitle_position(&id))
+                .map(|p| p + 1),
         };
         subtitles.mark(subtitle);
         if let Some(draw) = &timing {
@@ -491,22 +394,6 @@ pub fn menu(
         }
     });
     popover
-}
-
-/// Where the playing audio stream is in `info`.
-fn current_audio(play: &gst_play::Play, info: &gst_play::PlayMediaInfo) -> Option<usize> {
-    let id = PlayStreamInfoExt::stream_id(&play.current_audio_track()?);
-    info.audio_streams()
-        .iter()
-        .position(|s| PlayStreamInfoExt::stream_id(s) == id)
-}
-
-/// Where the selected subtitle stream is in `info`.
-fn current_subtitle(play: &gst_play::Play, info: &gst_play::PlayMediaInfo) -> Option<usize> {
-    let id = PlayStreamInfoExt::stream_id(&play.current_subtitle_track()?);
-    info.subtitle_streams()
-        .iter()
-        .position(|s| PlayStreamInfoExt::stream_id(s) == id)
 }
 
 /// Whether a track's label matches what was typed: every word, anywhere,
@@ -622,160 +509,7 @@ pub fn stream_label(language: Option<&str>, codec: Option<&str>, extra: Option<S
 
 #[cfg(test)]
 mod tests {
-    use spoolframe_linux_core::testing::TestDir;
-    use std::path::Path;
-    use std::time::Duration;
-
     use super::*;
-
-    /// Two seconds of H.264 with two FLAC tracks and an SRT subtitle, in
-    /// Matroska, as many real files carry several of each.
-    fn clip(path: &Path) {
-        let srt = path.with_extension("srt");
-        std::fs::write(
-            &srt,
-            "1\n00:00:00,000 --> 00:00:01,500\nHello\n\n2\n00:00:01,500 --> 00:00:02,000\nAgain\n",
-        )
-        .unwrap();
-        let pipeline = gst::parse::launch(&format!(
-            "videotestsrc num-buffers=60 ! video/x-raw,width=320,height=240,framerate=30/1 \
-             ! videoconvert ! x264enc ! h264parse ! matroskamux name=m ! filesink location={} \
-             audiotestsrc num-buffers=90 ! audioconvert ! flacenc ! flacparse ! m. \
-             audiotestsrc num-buffers=90 freq=880 ! audioconvert ! flacenc ! flacparse ! m. \
-             filesrc location={} ! subparse ! m.",
-            path.display(),
-            srt.display()
-        ))
-        .unwrap();
-        let bus = pipeline.bus().unwrap();
-        pipeline.set_state(gst::State::Playing).unwrap();
-        let message = bus
-            .timed_pop_filtered(
-                gst::ClockTime::from_seconds(30),
-                &[gst::MessageType::Eos, gst::MessageType::Error],
-            )
-            .expect("the clip is written in time");
-        pipeline.set_state(gst::State::Null).unwrap();
-        if let gst::MessageView::Error(e) = message.view() {
-            panic!("{} ({:?})", e.error(), e.debug());
-        }
-    }
-
-    /// GstPlay on `path` with fakesinks, paused once its streams are known.
-    fn play(path: &Path) -> (gst_play::Play, gst_play::PlayMediaInfo) {
-        let play = gst_play::Play::new(None::<gst_play::PlayVideoRenderer>);
-        let pipeline = play.pipeline();
-        for sink in ["video-sink", "audio-sink"] {
-            pipeline.set_property(sink, gst::ElementFactory::make("fakesink").build().unwrap());
-        }
-        play_on(play, path)
-    }
-
-    /// `play` opened on `path`, paused once its streams are known.
-    fn play_on(play: gst_play::Play, path: &Path) -> (gst_play::Play, gst_play::PlayMediaInfo) {
-        let uri = gst::glib::filename_to_uri(path, None).unwrap();
-        play.set_uri(Some(&uri));
-        play.pause();
-        let bus = play.message_bus();
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while std::time::Instant::now() < deadline {
-            let Some(message) = bus.timed_pop(gst::ClockTime::from_mseconds(100)) else {
-                continue;
-            };
-            if let Ok(gst_play::PlayMessage::MediaInfoUpdated(m)) =
-                gst_play::PlayMessage::parse(&message)
-            {
-                let info = m.media_info().clone();
-                if info.uri() == uri
-                    && info.audio_streams().len() == 2
-                    && info.subtitle_streams().len() == 1
-                {
-                    return (play, info);
-                }
-            }
-        }
-        panic!("GstPlay never listed two audio streams and a subtitle");
-    }
-
-    /// Where a clip goes, in a directory of the test's own.
-    fn clip_path(name: &str) -> (TestDir, std::path::PathBuf) {
-        let dir = TestDir::new_blocking(&format!("spoolframe-tracks-{name}"));
-        let path = dir.join("clip.mkv");
-        (dir, path)
-    }
-
-    /// One clip on one Play, each pick made after the one before.
-    #[test]
-    fn the_streams_of_a_clip_can_be_chosen() {
-        gst::init().unwrap();
-        let (_dir, path) = clip_path("streams");
-        clip(&path);
-        let (play, info) = play(&path);
-        let audio = || {
-            play.current_audio_track()
-                .map(|t| PlayStreamInfoExt::stream_id(&t))
-        };
-        let subtitle = || {
-            play.current_subtitle_track()
-                .map(|t| PlayStreamInfoExt::stream_id(&t))
-        };
-        // The audio already playing.
-        let same = select_audio(&play, &info, 0);
-        // The second audio stream.
-        let second = select_audio(&play, &info, 1);
-        let playing_audio = audio();
-        // GstPlay selects the first subtitle by default, with subtitles off.
-        let shown = select_subtitle(&play, &info, Some(0), &Default::default());
-        let showing = subtitle();
-        play.stop();
-        assert!(same.is_ok(), "the audio already playing: {same:?}");
-        assert!(second.is_ok(), "the second audio: {second:?}");
-        assert_eq!(
-            playing_audio,
-            Some(PlayStreamInfoExt::stream_id(&info.audio_streams()[1])),
-            "the second audio plays"
-        );
-        assert!(shown.is_ok(), "the subtitle: {shown:?}");
-        assert_eq!(
-            showing,
-            Some(PlayStreamInfoExt::stream_id(&info.subtitle_streams()[0])),
-            "the subtitle shows"
-        );
-    }
-
-    /// Each load is a new URI to GstPlay, so new stream ids: the app gives
-    /// every playback its own spoolframe:// URI. A pick made with what the
-    /// last load listed still lands (Vigil S2E05's subtitles did not).
-    #[test]
-    fn a_pick_made_with_an_earlier_loads_list_still_lands() {
-        gst::init().unwrap();
-        let (_dir, path) = clip_path("reloaded");
-        clip(&path);
-        let (play, earlier) = play(&path);
-        play.stop();
-        let again = path.with_file_name("again.mkv");
-        std::fs::copy(&path, &again).unwrap();
-        let (play, now) = play_on(play, &again);
-        let picked = (
-            select_audio(&play, &earlier, 1),
-            select_subtitle(&play, &earlier, Some(0), &Default::default()),
-        );
-        let playing = (
-            play.current_audio_track()
-                .map(|t| PlayStreamInfoExt::stream_id(&t)),
-            play.current_subtitle_track()
-                .map(|t| PlayStreamInfoExt::stream_id(&t)),
-        );
-        play.stop();
-        assert!(picked.0.is_ok() && picked.1.is_ok(), "{picked:?}");
-        assert_eq!(
-            playing,
-            (
-                Some(PlayStreamInfoExt::stream_id(&now.audio_streams()[1])),
-                Some(PlayStreamInfoExt::stream_id(&now.subtitle_streams()[0]))
-            )
-        );
-    }
 
     #[test]
     fn a_search_matches_every_word_in_any_case() {
@@ -844,7 +578,7 @@ mod tests {
     }
 
     /// Banshee S3E9: a searched subtitle (the item's third track, after
-    /// two embedded ones) joined GstPlay's streams between the embedded
+    /// two embedded ones) joined the engine's streams between the embedded
     /// ones. It is the plan's track wherever it lands, and the embedded
     /// streams keep their order around it.
     #[test]

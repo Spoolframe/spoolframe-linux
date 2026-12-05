@@ -1,79 +1,14 @@
 //! Audio-reactive views. Streaming threads only publish measurements; GTK
-//! owns the artwork and paints on its frame clock.
-use gst::prelude::*;
+//! owns the artwork and paints on its frame clock. What measures the audio
+//! and what renders an effect is a backend's (the GStreamer engines' in
+//! [`crate::playback_backend::gst_common::visualization`]); the canvas, its
+//! modes and the rhythm read from the measurements are shared.
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene};
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-
-/// Keep the two waveform scopes; the other GStreamer effects are unreliable
-/// during live switches and are deliberately no longer exposed.
-pub fn plugins() -> Vec<(String, String)> {
-    [("wavescope", "Oscilloscope"), ("spacescope", "Vectorscope")]
-        .into_iter()
-        .filter(|(name, _)| gst::ElementFactory::find(name).is_some())
-        .map(|(name, label)| (name.to_owned(), label.to_owned()))
-        .collect()
-}
-
-fn visualization_caps() -> gst::Caps {
-    gst::Caps::builder("video/x-raw")
-        .field("width", 1920i32)
-        .field("height", 1080i32)
-        .field("framerate", gst::Fraction::new(60, 1))
-        .build()
-}
-
-/// Explicit output caps avoid playbin choosing tiny 320×240 visualization
-/// frames and stretching them across the application.
-pub fn gst_visualizer(name: &str) -> Result<gst::Bin, glib::BoolError> {
-    if !matches!(name, "wavescope" | "spacescope") {
-        return Err(glib::bool_error!("Unsupported visualizer"));
-    }
-    let visualizer = gst::ElementFactory::make(name).name("effect").build()?;
-    visualizer.set_property_from_str("style", "lines");
-    // Fade over roughly 16 frames (~0.27s at 60Hz), retaining continuity
-    // without the default's long, bright accumulation of old waveforms.
-    visualizer.set_property("shade-amount", 0x00101010u32);
-    let caps = visualization_caps();
-    let output = gst::ElementFactory::make("capsfilter")
-        .property("caps", &caps)
-        .build()?;
-    let bin = gst::Bin::new();
-    bin.add_many([&visualizer, &output])?;
-    visualizer.link(&output)?;
-    let sink = gst::GhostPad::with_target(
-        &visualizer
-            .static_pad("sink")
-            .ok_or_else(|| glib::bool_error!("Visualizer has no audio input"))?,
-    )?;
-    let src = gst::GhostPad::with_target(&output.static_pad("src").unwrap())?;
-    bin.add_pad(&sink)?;
-    bin.add_pad(&src)?;
-    Ok(bin)
-}
-
-/// Whether `message`, a GstPlay error ("Error from element <path>: …"),
-/// comes from the visualizer's branch: playsink's vis chain, which holds
-/// the effect, or, for `music`, the video sink the effect draws into
-/// (music has no other picture).
-pub fn caused(message: &str, music: bool) -> bool {
-    let Some(path) = crate::pipeline::error_element_path(message) else {
-        return false;
-    };
-    let names: Vec<_> = path
-        .split('/')
-        .map(|segment| segment.rsplit_once(':').map_or(segment, |(_, name)| name))
-        .collect();
-    names.windows(2).any(|pair| match pair {
-        [parent, chain] if parent.starts_with("playsink") => {
-            *chain == "visbin" || (music && *chain == "vbin")
-        }
-        _ => false,
-    })
-}
 
 pub const BANDS: usize = 64;
 #[derive(Clone)]
@@ -96,7 +31,7 @@ impl Default for Levels {
 pub type Measurements = Arc<Mutex<Levels>>;
 
 /// Keep malformed/non-finite values out of the renderer, and silence at zero.
-fn normalized(db: f64) -> f64 {
+pub(crate) fn normalized(db: f64) -> f64 {
     if db.is_finite() {
         ((db + 60.) / 60.).clamp(0., 1.)
     } else {
@@ -113,7 +48,7 @@ pub struct BeatClock {
     updated: Instant,
 }
 
-fn analyze_rhythm(frames: &[Vec<f32>], interval: f64) -> Option<(f64, f64)> {
+pub(crate) fn analyze_rhythm(frames: &[Vec<f32>], interval: f64) -> Option<(f64, f64)> {
     use stratum_dsp::features::{
         beat_tracking::generate_beat_grid, onset::spectral_flux::detect_spectral_flux_onsets,
         period::tempogram::estimate_bpm_tempogram,
@@ -145,30 +80,30 @@ fn analyze_rhythm(frames: &[Vec<f32>], interval: f64) -> Option<(f64, f64)> {
 /// or format, and each turn on or off), and whether it is on. Rhythm
 /// read in one epoch is stale in the next.
 #[derive(Clone, Default)]
-struct Epoch(Arc<std::sync::atomic::AtomicU64>);
+pub(crate) struct Epoch(Arc<std::sync::atomic::AtomicU64>);
 
 /// An [`Epoch`] as read at one moment.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Stamp(u64);
+pub(crate) struct Stamp(pub(crate) u64);
 
 impl Stamp {
-    fn is_on(self) -> bool {
+    pub(crate) fn is_on(self) -> bool {
         self.0 & 1 == 1
     }
 }
 
 impl Epoch {
-    fn now(&self) -> Stamp {
+    pub(crate) fn now(&self) -> Stamp {
         Stamp(self.0.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// A reset, on or off as it was.
-    fn bump(&self) {
+    pub(crate) fn bump(&self) {
         self.0.fetch_add(2, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// A reset that turns it `on` or off.
-    fn turn(&self, on: bool) {
+    pub(crate) fn turn(&self, on: bool) {
         use std::sync::atomic::Ordering;
         let _ = self
             .0
@@ -181,19 +116,19 @@ impl Epoch {
 /// How many frames the rhythm is read from at most: twelve seconds.
 const RHYTHM_FRAMES: usize = 360;
 
-struct RhythmWindow {
+pub(crate) struct RhythmWindow {
     /// The frames end to end, `width` values each, oldest first: one
     /// copy, split on the worker's thread.
     frames: Vec<f32>,
     width: usize,
-    interval: f64,
+    pub(crate) interval: f64,
     observed: Instant,
     generation: Stamp,
 }
 
 impl RhythmWindow {
     /// The frames one by one, as the rhythm analysis takes them.
-    fn split(&self) -> Vec<Vec<f32>> {
+    pub(crate) fn split(&self) -> Vec<Vec<f32>> {
         self.frames
             .chunks(self.width.max(1))
             .map(<[f32]>::to_vec)
@@ -201,7 +136,7 @@ impl RhythmWindow {
     }
 }
 
-struct RhythmInput {
+pub(crate) struct RhythmInput {
     /// The last [`RHYTHM_FRAMES`] frames, `width` values each, end to
     /// end, oldest first.
     frames: std::collections::VecDeque<f32>,
@@ -213,7 +148,7 @@ struct RhythmInput {
     sender: std::sync::mpsc::SyncSender<RhythmWindow>,
 }
 impl RhythmInput {
-    fn new(sender: std::sync::mpsc::SyncSender<RhythmWindow>) -> Self {
+    pub(crate) fn new(sender: std::sync::mpsc::SyncSender<RhythmWindow>) -> Self {
         Self {
             frames: Default::default(),
             width: 0,
@@ -227,7 +162,7 @@ impl RhythmInput {
 
     /// One spectrum's linear `power` (see [`power_spectrum`]), at
     /// `timestamp` for `duration`.
-    fn push(
+    pub(crate) fn push(
         &mut self,
         power: &[f64],
         timestamp: u64,
@@ -276,7 +211,7 @@ impl RhythmInput {
         }
     }
 }
-fn rhythm_worker(output: Measurements, epoch: Epoch) -> RhythmInput {
+pub(crate) fn rhythm_worker(output: Measurements, epoch: Epoch) -> RhythmInput {
     let (sender, receiver) = std::sync::mpsc::sync_channel::<RhythmWindow>(1);
     std::thread::spawn(move || {
         while let Ok(window) = receiver.recv() {
@@ -306,242 +241,6 @@ fn rhythm_worker(output: Measurements, epoch: Epoch) -> RhythmInput {
     RhythmInput::new(sender)
 }
 
-/// Spectrum messages arrive before the sink presents their audio. Use the
-/// pipeline clock to anchor the estimated grid to audible time, not bus arrival.
-fn spectrum_time(source: &gst::Element, structure: &gst::StructureRef, duration: u64) -> Instant {
-    let now = Instant::now();
-    let Some(clock) = source.clock() else {
-        return now;
-    };
-    let Some(base) = source.base_time() else {
-        return now;
-    };
-    let Ok(running) = structure.get::<u64>("running-time") else {
-        return now;
-    };
-    let target = base
-        .nseconds()
-        .saturating_add(running)
-        .saturating_add(duration);
-    let current = clock.time().nseconds();
-    // Reject invalid/uninitialized timestamps rather than overflowing Instant.
-    if target.abs_diff(current) > 5_000_000_000 {
-        return now;
-    }
-    let delta = std::time::Duration::from_nanos(target.abs_diff(current));
-    if target >= current {
-        now + delta
-    } else {
-        now - delta
-    }
-}
-
-/// The rhythm worker's input, while a visualizer is shown: the worker
-/// thread lives exactly as long as it.
-type Rhythm = Arc<Mutex<Option<RhythmInput>>>;
-
-pub struct Analyzer {
-    pub levels: Measurements,
-    /// Closed (dropping) while no visualizer is shown: the music passes
-    /// the analysis by, and nothing is converted or measured.
-    valve: gst::Element,
-    spectrum: gst::Element,
-    level: gst::Element,
-    epoch: Epoch,
-    rhythm: Rhythm,
-}
-impl Analyzer {
-    /// Puts the analysis in `playbin`'s audio filter, closed: the audio
-    /// goes through a tee to the sink as it is, and a second branch, a
-    /// valve that drops everything until [`Self::enable`], leads to the
-    /// measurements. The filter stays in place for good, so turning a
-    /// visualizer on or off never touches the audio's own path, and
-    /// video plays past a closed valve.
-    ///
-    /// The branch ends unlinked, not in a sink: a sink's EOS is waited
-    /// for, and a closed valve drops it, so the item would never end.
-    /// The tee takes the branch's "not linked" for fine.
-    pub fn attach(playbin: &gst::Element) -> anyhow::Result<Self> {
-        let filter = gst::Bin::with_name("visual-analysis");
-        let split = gst::ElementFactory::make("tee")
-            .property("allow-not-linked", true)
-            .build()?;
-        let valve = gst::ElementFactory::make("valve")
-            .property("drop", true)
-            .build()?;
-        let analysis = gst::parse::bin_from_description(
-            "audioconvert ! spectrum name=visual-spectrum bands=8193 threshold=-60 interval=33333333 post-messages=false ! level name=visual-level interval=33333333 post-messages=false",
-            true,
-        )?;
-        filter.add_many([&split, &valve, analysis.upcast_ref()])?;
-        // The audio's pad first: the tee pushes to it before the analysis.
-        let pad = || {
-            split
-                .request_pad_simple("src_%u")
-                .ok_or_else(|| anyhow::anyhow!("the tee gives no pad"))
-        };
-        let (audio, analysed) = (pad()?, pad()?);
-        analysed.link(&valve.static_pad("sink").unwrap())?;
-        valve.link(&analysis)?;
-        // Named as playsink looks for them.
-        let sink = split.static_pad("sink").unwrap();
-        filter.add_pad(
-            &gst::GhostPad::builder_with_target(&sink)?
-                .name("sink")
-                .build(),
-        )?;
-        filter.add_pad(
-            &gst::GhostPad::builder_with_target(&audio)?
-                .name("src")
-                .build(),
-        )?;
-        let spectrum = analysis.by_name("visual-spectrum").unwrap();
-        let level = analysis.by_name("visual-level").unwrap();
-        let levels = Measurements::default();
-        let output = levels.clone();
-        let epoch = Epoch::default();
-        let rhythm: Rhythm = Arc::default();
-        let input = rhythm.clone();
-        let reset = epoch.clone();
-        let reset_output = levels.clone();
-        // The audio's sample rate, from its caps as they come; 0 until
-        // known.
-        let rate = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let caps_rate = rate.clone();
-        spectrum.static_pad("sink").unwrap().add_probe(
-            gst::PadProbeType::EVENT_DOWNSTREAM,
-            move |_, info| {
-                let Some(event) = info.event() else {
-                    return gst::PadProbeReturn::Ok;
-                };
-                let reset_here = match event.view() {
-                    gst::EventView::Caps(caps) => {
-                        let known = caps
-                            .caps()
-                            .structure(0)
-                            .and_then(|s| s.get::<i32>("rate").ok());
-                        caps_rate.store(
-                            known.unwrap_or(0).max(0) as u32,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                        true
-                    }
-                    gst::EventView::Segment(_) | gst::EventView::StreamStart(_) => true,
-                    _ => false,
-                };
-                if reset_here {
-                    reset.bump();
-                    *reset_output.lock().unwrap() = Levels::default();
-                }
-                gst::PadProbeReturn::Ok
-            },
-        );
-        let stamp = epoch.clone();
-        let bus = playbin.bus().unwrap();
-        let spectrum_source = spectrum.clone();
-        let level_source = level.clone();
-        bus.enable_sync_message_emission();
-        // The spectrum's power, kept from message to message.
-        let scratch = Mutex::new(Vec::new());
-        // What a message measured goes out under the lock alone, and only
-        // in the epoch it was measured in: a reset or a turn meanwhile,
-        // which clears the levels, is not undone by it.
-        let store = move |since: Stamp, write: &dyn Fn(&mut Levels)| {
-            let mut values = output.lock().unwrap();
-            if stamp.now() == since {
-                write(&mut values);
-                values.updated = Instant::now();
-            }
-        };
-        let now = epoch.clone();
-        bus.connect_sync_message(Some("element"), move |_, message| {
-            let Some(s) = message.structure() else {
-                return;
-            };
-            let since = now.now();
-            if message.src() == Some(spectrum_source.upcast_ref()) {
-                let Ok(magnitudes) = s.get::<gst::List>("magnitude") else {
-                    return;
-                };
-                let mut power = scratch.lock().unwrap();
-                power_spectrum(
-                    magnitudes
-                        .iter()
-                        .map(|v| v.get::<f32>().unwrap_or(-60.) as f64),
-                    &mut power,
-                );
-                let rate = match rate.load(std::sync::atomic::Ordering::Relaxed) {
-                    0 => 44100.,
-                    known => known as f64,
-                };
-                let bands = logarithmic_bands(&power, rate);
-                if let (Ok(timestamp), Ok(duration)) =
-                    (s.get::<u64>("timestamp"), s.get::<u64>("duration"))
-                    && let Some(rhythm) = input.lock().unwrap().as_mut()
-                {
-                    rhythm.push(
-                        &power,
-                        timestamp,
-                        duration,
-                        since,
-                        spectrum_time(&spectrum_source, s, duration),
-                    );
-                }
-                store(since, &|values| values.bands = bands);
-            } else if message.src() == Some(level_source.upcast_ref())
-                && let Ok(channels) = s.get::<glib::ValueArray>("rms")
-            {
-                let first = channels
-                    .first()
-                    .and_then(|v| v.get::<f64>().ok())
-                    .unwrap_or(-60.);
-                let second = channels
-                    .get(1)
-                    .and_then(|v| v.get::<f64>().ok())
-                    .unwrap_or(first);
-                let rms = [normalized(first), normalized(second)];
-                store(since, &|values| values.rms = rms);
-            }
-        });
-        playbin.set_property("audio-filter", &filter);
-        Ok(Self {
-            levels,
-            valve,
-            spectrum,
-            level,
-            epoch,
-            rhythm,
-        })
-    }
-    /// Analyses the audio while a visualizer is shown, and starts the
-    /// rhythm worker for it; off, the valve drops the audio before any
-    /// analysis and the worker's thread ends.
-    pub fn enable(&self, enabled: bool) {
-        self.epoch.turn(enabled);
-        {
-            let mut rhythm = self.rhythm.lock().unwrap();
-            if !enabled {
-                // Its sender gone, the worker's thread ends.
-                *rhythm = None;
-            } else if rhythm.is_none() {
-                *rhythm = Some(rhythm_worker(self.levels.clone(), self.epoch.clone()));
-            }
-        }
-        self.spectrum.set_property("post-messages", enabled);
-        self.level.set_property("post-messages", enabled);
-        self.valve.set_property("drop", !enabled);
-        if !enabled {
-            *self.levels.lock().unwrap() = Levels::default();
-        }
-    }
-
-    /// Whether the rhythm worker runs.
-    #[cfg(test)]
-    fn rhythm_running(&self) -> bool {
-        self.rhythm.lock().unwrap().is_some()
-    }
-}
-
 /// What Now Playing shows over the music.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Choice {
@@ -549,7 +248,8 @@ pub enum Choice {
     Cover,
     /// One of the canvas's own modes, drawn from the measurements.
     Canvas(Mode),
-    /// A GStreamer effect from [`plugins`], by its element's name.
+    /// An effect the backend renders, by its id
+    /// ([`crate::playback_backend::VisualizationEffect`]).
     Effect(String),
 }
 
@@ -1124,7 +824,7 @@ impl Canvas {
 }
 /// The linear power of each of the spectrum's `levels` (dB, with -60
 /// its floor), into `out`: what the bands and the rhythm are read from.
-fn power_spectrum(levels: impl IntoIterator<Item = f64>, out: &mut Vec<f64>) {
+pub(crate) fn power_spectrum(levels: impl IntoIterator<Item = f64>, out: &mut Vec<f64>) {
     out.clear();
     out.extend(levels.into_iter().map(|db| {
         if db.is_finite() && db > -60. {
@@ -1139,7 +839,7 @@ fn power_spectrum(levels: impl IntoIterator<Item = f64>, out: &mut Vec<f64>) {
 /// This includes partial bins, so bands narrower than the FFT resolution do
 /// not become artificial black stripes. It does not invent extra resolution.
 /// The first bin, the DC offset, counts for nothing.
-fn logarithmic_bands(power: &[f64], rate: f64) -> [f64; BANDS] {
+pub(crate) fn logarithmic_bands(power: &[f64], rate: f64) -> [f64; BANDS] {
     if power.len() < 2 || !rate.is_finite() || rate <= 40. {
         return [0.; BANDS];
     }
@@ -1287,280 +987,6 @@ fn smooth(out: &mut f64, target: f64, dt: f64) {
 mod tests {
     use super::*;
     #[test]
-    fn gst_play_publishes_real_audio_measurements() {
-        gst::init().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        // Use a supported playback format: other tests apply the process-wide
-        // decoder denylist, which intentionally removes wavparse.
-        let path = dir.path().join("tone.flac");
-        let generator = gst::parse::launch(&format!(
-            "audiotestsrc num-buffers=600 freq=440 volume=0.5 ! audioconvert ! flacenc ! filesink location={}", path.display()
-        )).unwrap().downcast::<gst::Pipeline>().unwrap();
-        generator.set_state(gst::State::Playing).unwrap();
-        let done = generator.bus().unwrap().timed_pop_filtered(
-            gst::ClockTime::from_seconds(10),
-            &[gst::MessageType::Eos, gst::MessageType::Error],
-        );
-        generator.set_state(gst::State::Null).unwrap();
-        assert!(matches!(
-            done.as_ref().map(|m| m.view()),
-            Some(gst::MessageView::Eos(_))
-        ));
-        let video = gst::ElementFactory::make("fakesink")
-            .property("sync", true)
-            .property("signal-handoffs", true)
-            .build()
-            .unwrap();
-        let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let received_frames = frames.clone();
-        video.connect("handoff", false, move |_| {
-            received_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            None
-        });
-        let renderer = gst_play::PlayVideoOverlayVideoRenderer::with_sink(&video);
-        let play = gst_play::Play::new(Some(renderer));
-        let sink = gst::ElementFactory::make("fakesink")
-            .property("sync", true)
-            .build()
-            .unwrap();
-        play.pipeline().set_property("audio-sink", &sink);
-        let analyzer = Analyzer::attach(&play.pipeline()).unwrap();
-        analyzer.enable(true);
-        play.set_uri(Some(gtk::gio::File::for_path(&path).uri().as_str()));
-        play.play();
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        let mut received = false;
-        while Instant::now() < deadline {
-            let values = analyzer.levels.lock().unwrap().clone();
-            if values.rms[0] > 0.5 && values.bands.iter().any(|v| *v > 0.5) {
-                received = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(
-            received,
-            "GstPlay should deliver spectrum and RMS measurements"
-        );
-        for (name, _) in plugins() {
-            let before = frames.load(std::sync::atomic::Ordering::Relaxed);
-            let effect = gst_visualizer(&name).unwrap();
-            play.pipeline().set_property("vis-plugin", &effect);
-            play.set_visualization_enabled(true);
-            let deadline = Instant::now() + std::time::Duration::from_secs(2);
-            while frames.load(std::sync::atomic::Ordering::Relaxed) == before
-                && Instant::now() < deadline
-            {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            assert!(
-                frames.load(std::sync::atomic::Ordering::Relaxed) > before,
-                "{name} should render video while audio continues"
-            );
-            let caps = video.static_pad("sink").unwrap().current_caps().unwrap();
-            assert_eq!(
-                caps.structure(0).unwrap().get::<i32>("width").unwrap(),
-                1920
-            );
-            assert_eq!(
-                caps.structure(0).unwrap().get::<i32>("height").unwrap(),
-                1080
-            );
-            assert_eq!(
-                caps.structure(0)
-                    .unwrap()
-                    .get::<gst::Fraction>("framerate")
-                    .unwrap(),
-                gst::Fraction::new(60, 1)
-            );
-            assert_eq!(
-                effect
-                    .by_name("effect")
-                    .unwrap()
-                    .property::<u32>("shade-amount"),
-                0x00101010
-            );
-            play.set_visualization_enabled(false);
-        }
-        analyzer.enable(false);
-        assert_eq!(analyzer.levels.lock().unwrap().rms, [0., 0.]);
-        play.stop();
-        play.pipeline().set_state(gst::State::Null).unwrap();
-    }
-
-    /// With no visualizer shown, the music goes by the analysis: nothing
-    /// reaches the spectrum and no rhythm thread runs, while the audio
-    /// sink plays on through turning it on and off again.
-    #[test]
-    fn audio_is_analysed_only_while_a_visualizer_is_shown() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        gst::init().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tone.flac");
-        let generator = gst::parse::launch(&format!(
-            "audiotestsrc num-buffers=900 freq=440 volume=0.5 ! audioconvert ! flacenc ! filesink location={}",
-            path.display()
-        ))
-        .unwrap();
-        generator.set_state(gst::State::Playing).unwrap();
-        generator
-            .bus()
-            .unwrap()
-            .timed_pop_filtered(gst::ClockTime::from_seconds(10), &[gst::MessageType::Eos]);
-        generator.set_state(gst::State::Null).unwrap();
-        let video = gst::ElementFactory::make("fakesink").build().unwrap();
-        let renderer = gst_play::PlayVideoOverlayVideoRenderer::with_sink(&video);
-        let play = gst_play::Play::new(Some(renderer));
-        let sink = gst::ElementFactory::make("fakesink")
-            .property("sync", true)
-            .property("signal-handoffs", true)
-            .build()
-            .unwrap();
-        let played = Arc::new(AtomicUsize::new(0));
-        {
-            let played = played.clone();
-            sink.connect("handoff", false, move |_| {
-                played.fetch_add(1, Ordering::Relaxed);
-                None
-            });
-        }
-        play.pipeline().set_property("audio-sink", &sink);
-        let analyzer = Analyzer::attach(&play.pipeline()).unwrap();
-        let analysed = Arc::new(AtomicUsize::new(0));
-        {
-            let analysed = analysed.clone();
-            analyzer.spectrum.static_pad("sink").unwrap().add_probe(
-                gst::PadProbeType::BUFFER,
-                move |_, _| {
-                    analysed.fetch_add(1, Ordering::Relaxed);
-                    gst::PadProbeReturn::Ok
-                },
-            );
-        }
-        play.set_uri(Some(gtk::gio::File::for_path(&path).uri().as_str()));
-        play.play();
-        let plays_on = |within: u64| {
-            let before = played.load(Ordering::Relaxed);
-            let deadline = Instant::now() + std::time::Duration::from_secs(within);
-            while played.load(Ordering::Relaxed) < before + 10 && Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            played.load(Ordering::Relaxed) >= before + 10
-        };
-        assert!(plays_on(5), "the music does not play");
-        assert_eq!(analysed.load(Ordering::Relaxed), 0);
-        assert!(!analyzer.rhythm_running());
-        analyzer.enable(true);
-        assert!(analyzer.rhythm_running());
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while analyzer.levels.lock().unwrap().rms[0] < 0.5 && Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(analyzer.levels.lock().unwrap().rms[0] >= 0.5);
-        assert!(plays_on(2), "turning the analysis on stopped the music");
-        analyzer.enable(false);
-        assert!(!analyzer.rhythm_running());
-        assert!(plays_on(2), "turning the analysis off stopped the music");
-        let after = analysed.load(Ordering::Relaxed);
-        assert!(plays_on(2));
-        assert_eq!(analysed.load(Ordering::Relaxed), after);
-        play.stop();
-        play.pipeline().set_state(gst::State::Null).unwrap();
-    }
-
-    /// GstPlay's error from an element at `path`.
-    fn error_from(path: &str) -> String {
-        format!("Error from element {path}: Internal data stream error.")
-    }
-
-    const PLAYSINK: &str = "/GstPlayBin3:playbin3/GstPlaySink:playsink";
-
-    #[test]
-    fn an_error_is_the_visualizers_only_from_its_branch() {
-        let media = error_from(
-            "/GstPlayBin3:playbin3/GstURIDecodeBin3:uridecodebin3/GstDecodebin3:decodebin3-0",
-        );
-        let audio_sink = error_from(&format!("{PLAYSINK}/GstBin:abin/GstPulseSink:pulsesink0"));
-        let video_sink = error_from(&format!("{PLAYSINK}/GstBin:vbin/GstVideoConvert:vconv"));
-        let in_vis_chain = |element: &str| error_from(&format!("{PLAYSINK}{element}"));
-        // (label, message, caused for music, caused for a film)
-        let cases = [
-            (
-                "inside the vis chain, the queue",
-                in_vis_chain("/GstBin:visbin/GstQueue:visqueue"),
-                true,
-                true,
-            ),
-            (
-                "inside the vis chain, the effect",
-                in_vis_chain("/GstBin:visbin/GstBin:bin0/GstWaveScope:effect"),
-                true,
-                true,
-            ),
-            ("the audio sink", audio_sink, false, false),
-            ("the media", media, false, false),
-            // The video sink is the visualizer's only for music.
-            ("the video sink", video_sink, true, false),
-        ];
-        for (label, message, music, film) in cases {
-            assert_eq!(
-                [caused(&message, true), caused(&message, false)],
-                [music, film],
-                "{label}: [music, film]"
-            );
-        }
-    }
-
-    /// Where playbin really puts a visualizer, and the audio sink.
-    #[test]
-    fn playbins_own_paths_are_told_apart() {
-        gst::init().unwrap();
-        let video = gst::ElementFactory::make("fakesink").build().unwrap();
-        let renderer = gst_play::PlayVideoOverlayVideoRenderer::with_sink(&video);
-        let play = gst_play::Play::new(Some(renderer));
-        let sink = gst::ElementFactory::make("fakesink")
-            .property("sync", true)
-            .build()
-            .unwrap();
-        play.pipeline().set_property("audio-sink", &sink);
-        let effect = gst_visualizer("wavescope").unwrap();
-        play.pipeline().set_property("vis-plugin", &effect);
-        play.set_visualization_enabled(true);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tone.flac");
-        let generator = gst::parse::launch(&format!(
-            "audiotestsrc num-buffers=300 ! audioconvert ! flacenc ! filesink location={}",
-            path.display()
-        ))
-        .unwrap();
-        generator.set_state(gst::State::Playing).unwrap();
-        generator
-            .bus()
-            .unwrap()
-            .timed_pop_filtered(gst::ClockTime::from_seconds(10), &[gst::MessageType::Eos]);
-        generator.set_state(gst::State::Null).unwrap();
-        play.set_uri(Some(gtk::gio::File::for_path(&path).uri().as_str()));
-        play.pause();
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while effect.parent().is_none() && Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let inner = effect.by_name("effect").unwrap();
-        assert!(
-            caused(&error_from(&inner.path_string()), false),
-            "{}",
-            inner.path_string()
-        );
-        assert!(
-            !caused(&error_from(&sink.path_string()), true),
-            "{}",
-            sink.path_string()
-        );
-        play.stop();
-        play.pipeline().set_state(gst::State::Null).unwrap();
-    }
-
-    #[test]
     #[ignore = "needs a GTK display; writes the visualizer contact sheet to /tmp"]
     fn render_visualizer_modes() {
         gtk::init().unwrap();
@@ -1624,39 +1050,6 @@ mod tests {
     }
 
     #[test]
-    fn only_audio_visualizers_are_offered_and_both_scopes_are_named() {
-        gst::init().unwrap();
-        let modes = plugins();
-        assert!(!modes.iter().any(|(name, _)| name == "goom"));
-        assert!(
-            modes
-                .iter()
-                .all(|(name, _)| matches!(name.as_str(), "wavescope" | "spacescope"))
-        );
-        assert!(gst_visualizer("goom2k1").is_err());
-        assert!(gst_visualizer("goom").is_err());
-        assert!(
-            modes
-                .iter()
-                .any(|(name, label)| name == "wavescope" && label == "Oscilloscope")
-        );
-        assert!(
-            modes
-                .iter()
-                .any(|(name, label)| name == "spacescope" && label == "Vectorscope")
-        );
-        assert!(
-            !modes
-                .iter()
-                .any(|(name, _)| name.contains("detection") || name.contains("segmentation"))
-        );
-        assert!(
-            !modes.iter().any(|(name, _)| name == "monoscope"),
-            "fixed 256×128 visualizers must not be offered as HD modes"
-        );
-    }
-
-    #[test]
     fn stratum_tracks_click_spectra_and_rejects_silence() {
         let silent = vec![vec![0.; 256]; 360];
         assert!(analyze_rhythm(&silent, 1. / 30.).is_none());
@@ -1678,67 +1071,6 @@ mod tests {
                 "expected {bpm}, got {detected}"
             );
         }
-    }
-
-    #[test]
-    fn stratum_accepts_gstreamer_spectra_of_pcm_clicks() {
-        gst::init().unwrap();
-        let pipeline = gst::parse::launch("appsrc name=input format=time caps=audio/x-raw,format=F32LE,layout=interleaved,rate=44100,channels=1 ! spectrum bands=8193 threshold=-60 interval=33333333 ! fakesink sync=false")
-            .unwrap().downcast::<gst::Pipeline>().unwrap();
-        let input = pipeline.by_name("input").unwrap();
-        let samples: Vec<u8> = (0..44100 * 12)
-            .flat_map(|i| {
-                let phase = (i % 22050) as f32 / 44100.;
-                let value = if phase < 0.08 {
-                    (phase * 600. * std::f32::consts::TAU).sin() * (-phase * 60.).exp()
-                } else {
-                    0.
-                };
-                value.to_le_bytes()
-            })
-            .collect();
-        pipeline.set_state(gst::State::Playing).unwrap();
-        let _ = input.emit_by_name::<gst::FlowReturn>(
-            "push-buffer",
-            &[&gst::Buffer::from_mut_slice(samples)],
-        );
-        let _ = input.emit_by_name::<gst::FlowReturn>("end-of-stream", &[]);
-        let (sender, receiver) = std::sync::mpsc::sync_channel(10);
-        let mut collector = RhythmInput::new(sender);
-        let mut power = Vec::new();
-        let bus = pipeline.bus().unwrap();
-        loop {
-            let message = bus
-                .timed_pop(gst::ClockTime::from_seconds(10))
-                .expect("pipeline timeout");
-            match message.view() {
-                gst::MessageView::Eos(_) => break,
-                gst::MessageView::Error(e) => panic!("{}", e.error()),
-                gst::MessageView::Element(_) => {
-                    let structure = message.structure().unwrap();
-                    if let Ok(magnitudes) = structure.get::<gst::List>("magnitude") {
-                        power_spectrum(
-                            magnitudes.iter().map(|v| v.get::<f32>().unwrap() as f64),
-                            &mut power,
-                        );
-                        collector.push(
-                            &power,
-                            structure.get("timestamp").unwrap(),
-                            structure.get("duration").unwrap(),
-                            Stamp(1),
-                            Instant::now(),
-                        );
-                    }
-                }
-                _ => (),
-            }
-        }
-        pipeline.set_state(gst::State::Null).unwrap();
-        let window = receiver.try_iter().last().expect("analysis window");
-        let result = analyze_rhythm(&window.split(), window.interval);
-        eprintln!("PCM clicks through GStreamer: {result:?}");
-        let (bpm, _) = result.expect("beat grid");
-        assert!((bpm - 120.).abs() < 5.);
     }
 
     #[test]

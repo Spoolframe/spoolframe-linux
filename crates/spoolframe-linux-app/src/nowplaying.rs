@@ -8,7 +8,6 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gst_play::prelude::*;
 use spoolframe_linux_core::backend::ArtworkSize;
 use spoolframe_linux_core::format;
 use spoolframe_types::{ArtworkKind, Item};
@@ -261,7 +260,7 @@ fn visualizer_view(
         });
     }
     let picture = gtk::Picture::builder()
-        .paintable(playback.paintable())
+        .paintable(&playback.paintable())
         .content_fit(gtk::ContentFit::Fill)
         .can_shrink(true)
         .hexpand(true)
@@ -269,7 +268,7 @@ fn visualizer_view(
         .build();
     let visuals = gtk::Stack::new();
     visuals.add_named(&canvas, Some("custom"));
-    visuals.add_named(&picture, Some("gstreamer"));
+    visuals.add_named(&picture, Some("effect"));
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&visuals));
     let transport = Rc::new(Transport::new(playback, false));
@@ -310,7 +309,7 @@ fn visualizer_view(
         });
     }
 
-    let plugins = crate::visualizer::plugins();
+    let effects = playback.visualization().effects;
     let mut labels = vec!["Album & queue".to_owned()];
     let mut choices = vec![Choice::Cover];
     if measurements.is_some() {
@@ -326,9 +325,15 @@ fn visualizer_view(
             choices.push(Choice::Canvas(mode));
         }
     }
-    for (name, label) in plugins {
-        labels.push(label);
-        choices.push(Choice::Effect(name));
+    // Which effects leave trails, for the option over them.
+    let trailing: Vec<String> = effects
+        .iter()
+        .filter(|e| e.trails)
+        .map(|e| e.id.clone())
+        .collect();
+    for effect in effects {
+        labels.push(effect.label);
+        choices.push(Choice::Effect(effect.id));
     }
     let selector =
         gtk::DropDown::from_strings(&labels.iter().map(String::as_str).collect::<Vec<_>>());
@@ -353,10 +358,9 @@ fn visualizer_view(
             let Some(choice) = choices.get(selector.selected() as usize) else {
                 return;
             };
-            // Every effect offered is a scope (see `plugins`).
             let (spectrum, scope) = (
                 *choice == Choice::Canvas(Mode::Spectrum),
-                matches!(choice, Choice::Effect(_)),
+                matches!(choice, Choice::Effect(id) if trailing.contains(id)),
             );
             peaks.set_visible(spectrum);
             trails.set_visible(scope);
@@ -373,7 +377,7 @@ fn visualizer_view(
             }
             visuals.set_visible_child_name(match choice {
                 Choice::Canvas(_) => "custom",
-                _ => "gstreamer",
+                _ => "effect",
             });
             stack.set_visible_child_name(match choice {
                 Choice::Cover => "cover",
@@ -617,12 +621,11 @@ impl View {
                 ));
             }
             Change::MediaInfo(info) => {
-                if let Some(audio) = info.audio_streams().first() {
-                    let codec = audio.codec().map(|c| short_codec(&c)).unwrap_or_default();
-                    let rate = audio.sample_rate();
-                    let label = match rate {
-                        r if r > 0 => format!("{codec} · {} kHz", r as f64 / 1000.0),
-                        _ => codec,
+                if let Some(audio) = info.audio.first() {
+                    let codec = audio.codec.as_deref().map(short_codec).unwrap_or_default();
+                    let label = match audio.sample_rate {
+                        Some(r) => format!("{codec} · {} kHz", r as f64 / 1000.0),
+                        None => codec,
                     };
                     self.format_chip.set_label(&label);
                     self.format_chip.set_visible(!label.is_empty());
@@ -645,7 +648,9 @@ impl View {
             | Change::Skipped(_)
             | Change::TrackFailed(_)
             | Change::Offer(_)
-            | Change::IntroSkipped => {}
+            | Change::FirstFrame
+            | Change::IntroSkipped
+            | Change::AudioPicked => {}
         }
     }
 }

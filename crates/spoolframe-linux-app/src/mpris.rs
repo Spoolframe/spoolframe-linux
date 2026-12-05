@@ -537,7 +537,7 @@ impl Mpris {
             };
             let name = bus_name(std::process::id());
             match serve(&bus, &state, &name).await {
-                Ok(()) => tracing::debug!(bus_name = %name, "MPRIS registered"),
+                Ok(_) => tracing::debug!(bus_name = %name, "MPRIS registered"),
                 Err(e) => tracing::warn!(error = %e, "MPRIS is not available"),
             }
         });
@@ -634,7 +634,9 @@ impl Mpris {
             | Change::Skipped(_)
             | Change::TrackFailed(_)
             | Change::Offer(_)
-            | Change::IntroSkipped => {}
+            | Change::FirstFrame
+            | Change::IntroSkipped
+            | Change::AudioPicked => {}
         }
     }
 
@@ -711,8 +713,14 @@ fn bus_name(pid: u32) -> String {
 }
 
 /// Puts both interfaces on `bus` and owns `name`, returning once the bus
-/// has given it.
-async fn serve(bus: &gio::DBusConnection, state: &Rc<State>, name: &str) -> Result<(), String> {
+/// has given it. The app keeps the name for its life and drops the id; a
+/// test that closes the connection gives the name up first, as closing
+/// would otherwise call the name's handler with no connection.
+async fn serve(
+    bus: &gio::DBusConnection,
+    state: &Rc<State>,
+    name: &str,
+) -> Result<gio::OwnerId, String> {
     let node = gio::DBusNodeInfo::for_xml(INTROSPECTION).map_err(|e| e.to_string())?;
     for interface in [ROOT, PLAYER] {
         let info = node
@@ -748,7 +756,7 @@ async fn serve(bus: &gio::DBusConnection, state: &Rc<State>, name: &str) -> Resu
     let told = Rc::new(RefCell::new(Some(told)));
     let lost = told.clone();
     // Kept for the app's life, as the name is: never given up.
-    let _owner = gio::bus_own_name_on_connection(
+    let owner = gio::bus_own_name_on_connection(
         bus,
         name,
         gio::BusNameOwnerFlags::DO_NOT_QUEUE,
@@ -765,7 +773,7 @@ async fn serve(bus: &gio::DBusConnection, state: &Rc<State>, name: &str) -> Resu
         },
     );
     match owned.await {
-        Ok(true) => Ok(()),
+        Ok(true) => Ok(owner),
         _ => Err(format!("the bus refused the name {name}")),
     }
 }
@@ -1197,12 +1205,23 @@ mod tests {
         );
     }
 
+    /// Waits for `what`, and fails the test, rather than hanging it, when
+    /// it does not come: a test that never ends takes the whole run with it.
+    async fn within<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+        glib::future_with_timeout(std::time::Duration::from_secs(10), future)
+            .await
+            .unwrap_or_else(|_| panic!("no {what} in 10 s"))
+    }
+
     async fn connect(address: &str) -> gio::DBusConnection {
         let flags = gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
             | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION;
-        gio::DBusConnection::for_address_future(address, flags, None)
-            .await
-            .expect("the test bus takes connections")
+        within(
+            "connection to the test bus",
+            gio::DBusConnection::for_address_future(address, flags, None),
+        )
+        .await
+        .expect("the test bus takes connections")
     }
 
     async fn call(
@@ -1212,8 +1231,9 @@ mod tests {
         method: &str,
         args: Option<glib::Variant>,
     ) -> Result<glib::Variant, glib::Error> {
-        desktop
-            .call_future(
+        within(
+            method,
+            desktop.call_future(
                 Some(name),
                 OBJECT_PATH,
                 interface,
@@ -1222,8 +1242,9 @@ mod tests {
                 None,
                 gio::DBusCallFlags::NONE,
                 5000,
-            )
-            .await
+            ),
+        )
+        .await
     }
 
     /// What a desktop sees of the player on the bus.
@@ -1248,7 +1269,9 @@ mod tests {
         );
         let (app, desktop) = (connect(address).await, connect(address).await);
         let name = bus_name(1);
-        serve(&app, &state, &name).await.expect("the name is free");
+        let owner = within("bus name", serve(&app, &state, &name))
+            .await
+            .expect("the name is free");
 
         let all = |interface: &str| (interface.to_owned(),).to_variant();
         let root = call(&desktop, &name, PROPERTIES, "GetAll", Some(all(ROOT)));
@@ -1276,16 +1299,38 @@ mod tests {
                 }
             },
         );
-        // A call after subscribing: once it is answered, the bus has the
-        // match rule, which was sent first.
-        call(&desktop, &name, PROPERTIES, "GetAll", Some(all(ROOT)))
-            .await
-            .unwrap();
+        // The subscription's AddMatch is sent without being waited for. A
+        // call the bus itself answers is read after it, on the same
+        // connection: once it returns, the match rule is in effect, and the
+        // change below cannot be missed.
+        within(
+            "answer from the bus",
+            desktop.call_future(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetId",
+                None,
+                None,
+                gio::DBusCallFlags::NONE,
+                5000,
+            ),
+        )
+        .await
+        .unwrap();
         Mpris {
             state: state.clone(),
         }
         .detach();
-        let changed = heard.await.unwrap();
+        let changed = within("PropertiesChanged", heard).await.unwrap();
+
+        // The bus goes down with no connection of the test's left on it.
+        gio::bus_unown_name(owner);
+        for connection in [&desktop, &app] {
+            within("connection closed", connection.close_future())
+                .await
+                .expect("the connection closes");
+        }
 
         Seen {
             identity: root.lookup::<String>("Identity").unwrap(),

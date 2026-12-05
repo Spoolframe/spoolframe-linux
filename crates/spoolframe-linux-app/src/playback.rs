@@ -1,8 +1,8 @@
-//! What is playing, apart from any window onto it (P1-16). GstPlay
-//! (playbin3) reads the server's file through the spoolframe:// source, or
-//! a download's file on this computer (PX-38), and draws into
-//! gtk4paintablesink. The playlist, the track choices and the progress
-//! reports live here.
+//! What is playing, apart from any window onto it (P1-16). A backend
+//! ([`crate::playback_backend`]) reads the server's file through a reader,
+//! or a download's file on this computer (PX-38), and draws the picture.
+//! The playlist, the track choices and the progress reports live here:
+//! this is the controller, and it names no engine's own types.
 //!
 //! The app owns one [`Playback`] at a time, and views attach to it: the
 //! full player page, and the bar along the bottom of the window when the
@@ -18,7 +18,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gtk::glib;
-use gtk::glib::thread_guard::ThreadGuard;
 use spoolframe_client_sdk::queue::Previous;
 use spoolframe_client_sdk::tracks::{self, StreamPicks, SubtitleHandling};
 use spoolframe_client_sdk::{
@@ -40,29 +39,21 @@ use spoolframe_protocol::ConvertedVideo;
 use spoolframe_types::Delivery;
 use spoolframe_types::{Album, Item, MediaId, MediaTracks, SubtitleFormat};
 
-use crate::external_subtitle;
-use crate::pipeline::Pipeline;
-pub use crate::pipeline::VideoSink;
+use crate::playback_backend::{
+    self as engine, BackendEvent, BackendState, ErrorCategory, LoadRequest, MediaInfo, MediaKind,
+    MediaSource, PlaybackBackend, SourceNotice, SubtitleReadiness, TrackId,
+};
 use crate::queue::{Queue, Queued};
+use crate::subtitle_file as external_subtitle;
 pub use spoolframe_linux_core::backend::Repeat;
 
-/// Takes the demuxers and decoders the app never needs out of the
-/// registry, and registers the linked-in gtk4paintablesink and the
-/// spoolframe:// source. Call once, after GTK is up, before any pipeline
-/// is built or the capabilities are read.
+/// Readies the chosen engine ([`crate::playback_backend::chosen`]): call
+/// once, after GTK is up, before any playback is built or the
+/// capabilities are read. A GStreamer engine's takes the demuxers and
+/// decoders the app never needs out of the registry and registers its
+/// sink and the spoolframe:// source.
 pub fn init() -> anyhow::Result<()> {
-    gst::init()?;
-    crate::denylist::apply();
-    // A gst-plugin-gtk4 among the system's plugins (GNOME's Flatpak
-    // runtime has one) is used instead: the sink's GLib type can be
-    // registered once, and a scan in the process (as confined) already
-    // did. That one is built for the system's GTK, which is then the
-    // app's.
-    if gst::ElementFactory::find("gtk4paintablesink").is_none() {
-        gstgtk4::plugin_register_static()?;
-    }
-    crate::source::register()?;
-    Ok(())
+    engine::chosen().init()
 }
 
 /// What to play: items of one session, from one of them. A movie or an
@@ -150,8 +141,12 @@ pub enum Change<'a> {
         at: Duration,
         length: Duration,
     },
-    /// The file's streams, as GstPlay knows them so far.
-    MediaInfo(&'a gst_play::PlayMediaInfo),
+    /// The file's streams, as the backend knows them so far.
+    MediaInfo(&'a MediaInfo),
+    /// The current load's first picture is on screen: what ends a start's
+    /// wait. Once a load, and never a retired load's, so an old frame,
+    /// a cover or an empty surface does not end a new start.
+    FirstFrame,
     /// Under 100 while the read-ahead catches up after running dry.
     Buffering(i32),
     Failed(&'a str),
@@ -170,6 +165,9 @@ pub enum Change<'a> {
     /// An audio or subtitle track could not be picked, at the start or
     /// from the menu; what to tell the user.
     TrackFailed(&'a str),
+    /// An audio track was picked from the menu, and plays now: the
+    /// streams are the same, so no media info says so.
+    AudioPicked,
     /// The button over the video from the item's markers (P2-10), or
     /// none.
     Offer(Option<MarkerOffer>),
@@ -298,6 +296,100 @@ pub fn shutdown() {
 /// How long quitting waits for the last calls to the server.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 
+/// How long a resume waits for the overlay to draw its external subtitle
+/// before it seeks anyway (see `Playback::resume_waits_for_subtitle`).
+const SUBTITLE_DRAWN_WAIT: Duration = Duration::from_secs(3);
+
+/// How near its target a position says a seek has landed: the SDK's
+/// `SEEK_LANDED` (spoolframe-client-sdk `managed/seek_gate.rs`), which it
+/// does not export. A resume said to land short is read again once a
+/// position comes past its target, but no farther past than this (see
+/// `ShortLanding::landed_at`).
+const SEEK_LANDED: Duration = Duration::from_secs(2);
+
+/// How far past a seek's target a position must have played on to show
+/// the seek landed. Mid-seek, an engine reports the new segment's start,
+/// the target itself, before any data flows; a quarter second on, video
+/// has played, so no seek is still in flight (see `ShortLanding::landed_at`).
+const PLAYED_ON_PAST: Duration = Duration::from_millis(250);
+
+/// How long a video item may take to show its first picture, or a song
+/// to play on from where it started, before its start is taken as
+/// stalled and made again, once.
+const START_STALL_WAIT: Duration = Duration::from_secs(10);
+
+/// How many [`START_STALL_WAIT`]s more a start may wait on a fetch still
+/// out with no byte of it in: a reader's block is 8 MiB, which a slow
+/// link takes longer than one wait to bring, but a fetch that never comes
+/// back is a stall too.
+const START_STALL_FETCH_WAITS: u32 = 3;
+
+/// How many times a [`START_STALL_WAIT`] the stall's watch looks whether
+/// the start moved on: the wait runs from the last time it did.
+const START_STALL_LOOKS: u32 = 5;
+
+/// What shows a start still on its way, compared from one wait of the
+/// stall's watch to the next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StartProgress {
+    /// Readers the engine was given for the item: a re-plan's new one
+    /// starts over.
+    loads: u64,
+    /// The engine's buffering, as it last said.
+    buffering: Option<i32>,
+    /// The bytes the reader has ready.
+    ready_bytes: Option<u64>,
+}
+
+impl StartProgress {
+    /// Whether the start moved on since `before`. Its first reader, given
+    /// after the watch began, is no progress of its own.
+    fn moved_since(&self, before: &Self) -> bool {
+        (before.loads > 0 && self.loads != before.loads)
+            || self.buffering != before.buffering
+            || self.ready_bytes != before.ready_bytes
+    }
+}
+
+/// How long a start waits for a subtitle the server is still reading
+/// before it plays without it, and says so. Reading a bitmap track as
+/// text (OCR) can take the server a minute, so a minute is no sign of
+/// trouble; a film sat on "Waiting for subtitles" for two with no end in
+/// sight. The viewer can choose not to wait sooner: the player offers it
+/// (`player::OFFER_TO_SKIP_SUBTITLES_AFTER`).
+const SUBTITLE_GIVE_UP: Duration = Duration::from_secs(120);
+
+/// What a start that gave up waiting for its subtitle tells the user.
+pub const SUBTITLES_TOOK_TOO_LONG: &str = "Subtitles took too long; playing without them";
+
+/// How long the playback waits for what may never come; the constants,
+/// but for the tests, which cannot wait minutes.
+#[derive(Clone, Copy, Debug)]
+struct Waits {
+    /// [`SUBTITLE_GIVE_UP`].
+    subtitles: Duration,
+    /// [`START_STALL_WAIT`].
+    start_stall: Duration,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self {
+            subtitles: SUBTITLE_GIVE_UP,
+            start_stall: START_STALL_WAIT,
+        }
+    }
+}
+
+/// How a start's wait for its subtitle ended.
+enum SubtitleWait {
+    Arrived(Result<(SubtitleFormat, Vec<u8>), String>),
+    /// The viewer chose to play without it.
+    NotWanted,
+    /// [`Waits::subtitles`] passed.
+    TookTooLong,
+}
+
 /// What a failed pick tells the user.
 pub const SUBTITLES_FAILED: &str = "Couldn't turn on subtitles";
 pub const AUDIO_FAILED: &str = "Couldn't switch the audio track";
@@ -308,8 +400,8 @@ pub const QUALITY_FAILED: &str = "Couldn't change the quality";
 const PROGRESS_EVERY: u32 = 10;
 
 pub struct Playback {
-    /// GstPlay and what it plays through; nothing else touches them.
-    pipeline: Pipeline,
+    /// The engine and what it plays through; nothing else touches them.
+    backend: Box<dyn PlaybackBackend>,
     /// The server's session it plays from; `None` for a download, which
     /// plays with no server, and has none of what needs one (subtitle
     /// search and timing, quality, the show's next episode, playlists).
@@ -336,6 +428,10 @@ pub struct Playback {
     skip_intros: Cell<bool>,
     /// Whether subtitles show; see [`crate::tracks::menu`].
     subtitles_on: Rc<Cell<bool>>,
+    /// The item last started again after its start stalled: a second
+    /// stall of it fails it rather than looping.
+    restarted_for: RefCell<Option<MediaId>>,
+    waits: Cell<Waits>,
     /// The quality the viewer chose (P6-06): each item starts with it.
     quality: Cell<spoolframe_client_sdk::PlaybackQuality>,
     /// What the screen shows (PGPU-06): each item starts with it.
@@ -344,6 +440,12 @@ pub struct Playback {
     position: Cell<Duration>,
     length: Cell<Duration>,
     stopped: Cell<bool>,
+    /// The mute a resume waiting for its subtitle put on (see
+    /// [`Self::resume_waits_for_subtitle`]): the mute to give back, and the
+    /// load whose wait gives it. Kept here, not on the item, so leaving the
+    /// item before the wait ends still gives it back; the user's own mute
+    /// clears it.
+    muted_for_subtitle: Cell<Option<(bool, engine::LoadId)>>,
     listeners: RefCell<Vec<Listener>>,
     /// The server's playlist being played; `None` while what plays
     /// follows the queue and the context alone.
@@ -386,16 +488,31 @@ struct Current {
     asked: Instant,
     /// Whether the first picture has been logged.
     pictured: Cell<bool>,
+    /// The first position the engine told of the item, and whether one
+    /// since has moved from it: a song's start did not stall.
+    first_position: Cell<Option<Duration>>,
+    played_on: Cell<bool>,
+    /// The engine's buffering, as it last said, for the stall's watch.
+    buffering: Cell<Option<i32>>,
     /// The SDK's controller of the item, once it plays; `None` while the
     /// server is asked.
     control: RefCell<Option<Control>>,
-    /// Readers GstPlay was given for the item: the first, then one per
+    /// Readers the backend was given for the item: the first, then one per
     /// converted restart, re-plan or read anew.
     loads: Cell<u64>,
     /// A seek the app makes once the length is known: a download's
     /// resume, or a reader read anew. A server playback's own resume is
     /// its controller's.
     resume: Cell<Option<Duration>>,
+    /// A direct play's resume seek, the controller's, is still to go out
+    /// once the length is known.
+    resuming: Cell<bool>,
+    /// The load whose resume waits for the overlay to draw the external
+    /// subtitle (see [`Playback::resume_waits_for_subtitle`]). A new
+    /// reader of the item waits for its own.
+    waiting_for_subtitle: Cell<Option<engine::LoadId>>,
+    /// Whether the resume's subtitle is to be read again, and when.
+    reread: Cell<Reread>,
     /// The playback the server opened, for its subtitle.
     managed: RefCell<Option<ManagedPlayback>>,
     /// How the server plays the item, for the diagnostics.
@@ -406,7 +523,7 @@ struct Current {
     /// The tracks that play, as asked or as the server chose: what a
     /// change of subtitle track keeps the audio of.
     selected: Cell<Option<Selection>>,
-    media_info: RefCell<Option<gst_play::PlayMediaInfo>>,
+    media_info: RefCell<Option<MediaInfo>>,
     /// The markers' button, as the controller's tracker last said.
     marked: Cell<Option<MarkerOffer>>,
     /// Up next is due, as the tracker last said: the app has no card for
@@ -420,16 +537,60 @@ struct Current {
     /// The player has played or sought in it: its pauses are the
     /// viewer's, for the server's playback ([`Playback::tell_player`]).
     told: Cell<bool>,
-    /// An external subtitle, written where GstPlay can open it.
+    /// An external subtitle, written where the engine can open it.
     subtitle_file: RefCell<Option<PathBuf>>,
-    /// External subtitles handed to GstPlay as it played, not with its
-    /// file: each restarts it, and seeks back to where it was.
+    /// External subtitles handed to the engine as it played, not with its
+    /// file: on the GStreamer engines each restarts it, and seeks back to
+    /// where it was.
     subtitles_mid_play: Cell<u32>,
-    /// GstPlay's errors blamed on the external subtitle.
+    /// The engine's errors blamed on the external subtitle.
     subtitle_failures: Cell<u32>,
     /// "Subtitles not shown" was said: it is said once for an item.
     subtitle_told: Cell<bool>,
+    /// While the start waits for its subtitle: sent to, it plays without
+    /// it ([`Playback::play_without_subtitles`]).
+    subtitle_wait: RefCell<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// The engine's loads of this item, each reader's: a track pick is
+    /// made from one of their lists, or from another item's.
+    load_ids: RefCell<Vec<engine::LoadId>>,
     failure: RefCell<Option<String>>,
+}
+
+/// Whether the resume's subtitle is read again from where its seek went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reread {
+    No,
+    /// The resume's seek went out after the subtitle was picked from the
+    /// start: once it lands, the subtitle is read again from there. Picked
+    /// during the warm-up, playbin3 (the GStreamer engines') had read it
+    /// from its start, and the seek does not always reach its source: cues
+    /// came from 0:00.
+    AfterLanding,
+    /// The resume's seek, when the engine said it was done before it landed:
+    /// the read again waits for the player to play, or for a position
+    /// played on just past where it went.
+    OncePlayedOn(ShortLanding),
+}
+
+/// A resume's seek the engine said was done before it landed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShortLanding {
+    /// Where the seek went.
+    to: Duration,
+    /// Where the engine said it landed: where playback still was.
+    said: Duration,
+}
+
+impl ShortLanding {
+    /// Whether a position at `at` shows the seek landed: played on past
+    /// where it went ([`PLAYED_ON_PAST`]), but no farther than a seek's
+    /// landing may be off ([`SEEK_LANDED`]). A position at the target
+    /// does not: mid-seek, an engine reports the new segment's start
+    /// without moving. Nor does the position the engine said, where
+    /// playback still was.
+    fn landed_at(&self, at: Duration) -> bool {
+        at != self.said && at >= self.to + PLAYED_ON_PAST && at <= self.to + SEEK_LANDED
+    }
 }
 
 /// The SDK's controller of the item playing: of the server's playback,
@@ -438,11 +599,13 @@ struct Current {
 /// markers (P2-10) and holds a seek's target until it lands.
 ///
 /// A converted restart plays the new encode from its start with a new
-/// reader: matroskademux does not pass a time seek up to a source it
-/// cannot seek in bytes (checked with a spike), and each encode is a
-/// fresh live stream without an index. The output keeps the film's own
-/// time (the server's -copyts), but GstPlay's positions in it start at 0:
-/// the pipeline adds where it starts back (`Pipeline::film_time`).
+/// reader: on GStreamer, matroskademux does not pass a time seek up to
+/// a source it cannot seek in bytes (checked with a spike), and each
+/// encode is a fresh live stream without an index. The output keeps the
+/// film's own
+/// time (the server's -copyts), but the engine's positions in it start at
+/// 0: the backend adds where it starts back (see "Time" in
+/// [`crate::playback_backend`]).
 enum Control {
     Server(PlaybackController),
     /// Boxed: it holds its markers itself, the server's behind an `Rc`.
@@ -450,8 +613,8 @@ enum Control {
 }
 
 impl Control {
-    /// Whether a converted restart is under way: GstPlay's positions are
-    /// the old encode's.
+    /// Whether a converted restart is under way: the engine's positions
+    /// are the old encode's.
     fn restarting(&self) -> bool {
         matches!(self, Self::Server(c) if c.restarting())
     }
@@ -527,7 +690,7 @@ impl Control {
     }
 }
 
-/// GstPlay, as the controller of one server playback drives it: only
+/// The backend, as the controller of one server playback drives it: only
 /// while that item is the one playing.
 struct Driver {
     playback: Weak<Playback>,
@@ -540,7 +703,7 @@ impl Driver {
         playback.is_current(&current).then_some((playback, current))
     }
 
-    /// The same, once GstPlay has a reader of it.
+    /// The same, once the backend has a reader of it.
     fn loaded(&self) -> Option<(Rc<Playback>, Rc<Current>)> {
         self.playing()
             .filter(|(_, current)| current.loads.get() > 0)
@@ -556,13 +719,13 @@ impl PlaybackDriver for Driver {
 
     fn play(&self) {
         if let Some((playback, _)) = self.loaded() {
-            playback.pipeline.play_now();
+            playback.backend.play();
         }
     }
 
     fn pause(&self) {
         if let Some((playback, _)) = self.loaded() {
-            playback.pipeline.pause();
+            playback.backend.pause();
         }
     }
 
@@ -573,10 +736,17 @@ impl PlaybackDriver for Driver {
     }
 
     fn stop_and_wait(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
-        match self.playing() {
-            Some((playback, _)) => Box::pin(playback.pipeline.stop_and_wait()),
-            None => Box::pin(std::future::ready(())),
-        }
+        let Some((playback, _)) = self.playing() else {
+            return Box::pin(std::future::ready(()));
+        };
+        let stopped = playback.backend.stop_and_wait();
+        // The SDK goes on either way; a stop the engine never carried out
+        // is said, not taken for done.
+        Box::pin(async move {
+            if let Err(error) = stopped.await {
+                tracing::warn!(%error, "the engine did not say it had stopped");
+            }
+        })
     }
 
     fn failed(&self, error: SdkError) {
@@ -586,8 +756,8 @@ impl PlaybackDriver for Driver {
     }
 }
 
-/// The controller's own work runs on the main loop, beside GstPlay's
-/// signals. Its timers run on the playback's runtime.
+/// The controller's own work runs on the main loop, beside the backend's
+/// events. Its timers run on the playback's runtime.
 fn local_spawn() -> LocalSpawn {
     Rc::new(|future| {
         glib::spawn_future_local(future);
@@ -602,9 +772,15 @@ impl Current {
             requested,
             asked: Instant::now(),
             pictured: Cell::new(false),
+            first_position: Cell::new(None),
+            played_on: Cell::new(false),
+            buffering: Cell::new(None),
             control: RefCell::new(None),
             loads: Cell::new(0),
             resume: Cell::new(None),
+            resuming: Cell::new(false),
+            waiting_for_subtitle: Cell::new(None),
+            reread: Cell::new(Reread::No),
             managed: RefCell::new(None),
             plan: RefCell::new(None),
             track_list: RefCell::new(tracks),
@@ -620,6 +796,8 @@ impl Current {
             subtitles_mid_play: Cell::new(0),
             subtitle_failures: Cell::new(0),
             subtitle_told: Cell::new(false),
+            subtitle_wait: RefCell::new(None),
+            load_ids: RefCell::new(Vec::new()),
             failure: RefCell::new(None),
         }
     }
@@ -651,6 +829,17 @@ impl Current {
     /// Milliseconds since the item was asked for.
     fn since_asked(&self) -> u64 {
         self.asked.elapsed().as_millis() as u64
+    }
+
+    /// Another seek goes out (the viewer's, an intro skipped by itself):
+    /// a resume's read again that waited for the player to play waits for
+    /// this seek's own landing instead (see [`Playback::seek_done`]).
+    /// Read again on Play, it went back to the resume, and out while this
+    /// seek was still in flight.
+    fn seek_goes_out(&self) {
+        if let Reread::OncePlayedOn(_) = self.reread.get() {
+            self.reread.set(Reread::AfterLanding);
+        }
     }
 }
 
@@ -1177,7 +1366,42 @@ impl Playback {
         autoplay: bool,
         playlist: Option<crate::saved_queue::PlaylistResume>,
     ) -> anyhow::Result<Rc<Self>> {
-        let pipeline = Pipeline::new()?;
+        let backend = engine::chosen().create()?;
+        Ok(Self::build_on(
+            backend, session, local, queue, start, autoplay, playlist,
+        ))
+    }
+
+    /// [`Self::play_local`] on `backend`, for a test.
+    #[cfg(test)]
+    fn play_local_on(
+        backend: Box<dyn PlaybackBackend>,
+        item: LocalItem,
+        from: Option<Duration>,
+        selection: Option<Selection>,
+    ) -> Rc<Self> {
+        let queue = Queue::new(vec![item.item.clone()], 0, None, Vec::new());
+        let start = Start {
+            from,
+            selection,
+            tracks: Some(item.tracks.clone()),
+            quality: Default::default(),
+            display: None,
+        };
+        Self::build_on(backend, None, Some(item), queue, start, true, None)
+    }
+
+    /// The playback, playing through `backend`, which it owns: the views
+    /// come and go, the engine is the playback's.
+    fn build_on(
+        backend: Box<dyn PlaybackBackend>,
+        session: Option<Arc<dyn Session>>,
+        local: Option<LocalItem>,
+        queue: Queue,
+        start: Start,
+        autoplay: bool,
+        playlist: Option<crate::saved_queue::PlaylistResume>,
+    ) -> Rc<Self> {
         // Playing on from the server's playlist, with the settings it was
         // started (or last saved) with. They are taken as they are, not
         // written: saving them would ask the server to play from the entry
@@ -1192,7 +1416,7 @@ impl Playback {
         });
         let playback = Rc::new_cyclic(|me| Self {
             me: me.clone(),
-            pipeline,
+            backend,
             player: session.clone().map(|session| {
                 session
                     .player_session()
@@ -1206,12 +1430,15 @@ impl Playback {
             autoplay: Cell::new(autoplay),
             skip_intros: Cell::new(false),
             subtitles_on: Rc::new(Cell::new(false)),
+            restarted_for: RefCell::new(None),
+            waits: Cell::new(Waits::default()),
             quality: Cell::new(start.quality),
             display: RefCell::new(start.display.clone()),
             playing: Cell::new(false),
             position: Cell::new(Duration::ZERO),
             length: Cell::new(Duration::ZERO),
             stopped: Cell::new(false),
+            muted_for_subtitle: Cell::new(None),
             listeners: RefCell::new(Vec::new()),
             playlist: RefCell::new(playlist),
             asking_playlist: Cell::new(false),
@@ -1222,19 +1449,15 @@ impl Playback {
             server_name: RefCell::new("the server".to_owned()),
             servers: RefCell::new(None),
         });
-        connect(playback.pipeline.adapter(), &playback);
         {
             let weak = Rc::downgrade(&playback);
-            gtk::prelude::PaintableExt::connect_invalidate_contents(
-                playback.pipeline.paintable(),
-                move |_| {
-                    if let Some(current) = weak.upgrade().and_then(|p| p.now())
-                        && !current.pictured.replace(true)
-                    {
-                        tracing::debug!(ms = current.since_asked(), "first picture");
-                    }
-                },
-            );
+            playback.backend.subscribe(Box::new(move |event| {
+                let Some(playback) = weak.upgrade() else {
+                    return false;
+                };
+                playback.heard(event);
+                true
+            }));
         }
         LIVE.with(|live| {
             let mut live = live.borrow_mut();
@@ -1244,23 +1467,27 @@ impl Playback {
 
         // A server playback reports itself, from what the player does
         // (see `Playback::tell_player`).
+        // On the thread's own main loop, as the rest of its work is: the
+        // app's is the default one, and a test's is its own.
         if playback.is_local() {
             let weak = Rc::downgrade(&playback);
-            glib::timeout_add_seconds_local(PROGRESS_EVERY, move || {
-                let Some(playback) = weak.upgrade() else {
-                    return glib::ControlFlow::Break;
-                };
-                if playback.playing.get() {
-                    playback.keep_place();
+            glib::spawn_future_local(async move {
+                loop {
+                    glib::timeout_future_seconds(PROGRESS_EVERY).await;
+                    let Some(playback) = weak.upgrade() else {
+                        break;
+                    };
+                    if playback.playing.get() {
+                        playback.keep_place();
+                    }
                 }
-                glib::ControlFlow::Continue
             });
         }
         playback.begin(Some(start));
         if playback.in_playlist() {
             playback.follow_ahead();
         }
-        Ok(playback)
+        playback
     }
 
     /// The current item's own state.
@@ -1297,8 +1524,8 @@ impl Playback {
                 }
             }
             listener(&Change::Playing(self.playing.get()))
-                && listener(&Change::Volume(self.pipeline.volume()))
-                && listener(&Change::Muted(self.pipeline.is_muted()))
+                && listener(&Change::Volume(self.backend.volume()))
+                && listener(&Change::Muted(self.backend.is_muted()))
                 && listener(&Change::Modes {
                     shuffle: self.is_shuffled(),
                     repeat: self.repeat(),
@@ -1545,13 +1772,23 @@ impl Playback {
             .and_then(|m| m.snapshot().wan)
     }
 
-    /// The video frames, for any number of pictures.
-    pub fn paintable(&self) -> &gtk::gdk::Paintable {
-        self.pipeline.paintable()
+    /// Where the picture goes: the same for every view, so the player and
+    /// the bar show one playback without loading it twice. Views come and
+    /// go; the backend stays the playback's.
+    pub fn paintable(&self) -> gtk::gdk::Paintable {
+        self.backend.paintable()
+    }
+
+    /// What kind of item plays, for the backend.
+    fn media_kind(&self) -> MediaKind {
+        match self.is_video() {
+            true => MediaKind::Video,
+            false => MediaKind::Music,
+        }
     }
 
     /// Shows `choice` over the music: the audio analysed for one of the
-    /// canvas's modes, the GStreamer effect for one; neither for the
+    /// canvas's modes, the backend's effect for one; neither for the
     /// cover, or `None` while no visualizer can be seen. False, with
     /// nothing shown and the user told, when the effect cannot start.
     pub fn set_visualizer(&self, choice: Option<&crate::visualizer::Choice>) -> bool {
@@ -1561,12 +1798,12 @@ impl Playback {
             Some(Choice::Effect(name)) => (false, Some(name.as_str())),
             Some(Choice::Cover) | None => (false, None),
         };
-        self.pipeline.set_analysis(analysis);
+        self.backend.set_analysis(analysis);
         self.set_visualization(effect)
     }
 
     fn set_visualization(&self, name: Option<&str>) -> bool {
-        match self.pipeline.set_visualization(name) {
+        match self.backend.set_visualization(name) {
             Ok(()) => true,
             Err(error) => {
                 self.emit(&Change::TrackFailed(&format!(
@@ -1577,19 +1814,24 @@ impl Playback {
         }
     }
 
+    /// What the backend can show over music besides the cover.
+    pub fn visualization(&self) -> engine::VisualizationCapabilities {
+        self.backend.capabilities().visualization
+    }
+
     /// What the canvas draws from, where the audio can be analysed.
     pub fn measurements(&self) -> Option<crate::visualizer::Measurements> {
-        self.pipeline.measurements()
+        self.backend.measurements()
     }
 
     /// Whether a scope leaves fading trails, now and for each one shown.
     pub fn set_visualizer_trails(&self, enabled: bool) {
-        self.pipeline.visualization_trails(enabled);
+        self.backend.set_visualization_trails(enabled);
     }
 
     /// The audio and subtitle menu for `info`. A pick that fails says so
     /// as [`Change::TrackFailed`], as one at the start does.
-    pub fn track_menu(&self, info: &gst_play::PlayMediaInfo) -> gtk::Popover {
+    pub fn track_menu(&self, info: &MediaInfo) -> gtk::Popover {
         let weak = self.me.clone();
         let failed: Rc<dyn Fn(&str)> = Rc::new(move |message| {
             if let Some(this) = weak.upgrade() {
@@ -1616,7 +1858,9 @@ impl Playback {
                 }),
             }
         });
-        self.pipeline.track_menu(
+        let picker: Weak<dyn crate::tracks::Picker> = self.me.clone();
+        crate::tracks::menu(
+            picker,
             info,
             &self.subtitles_on,
             failed,
@@ -1634,7 +1878,7 @@ impl Playback {
     /// The item's track each of `info`'s subtitle streams is, with the
     /// server's name for it (see [`crate::tracks::stream_tracks`]). A
     /// download has no plan: its streams keep their own names.
-    fn subtitle_streams(&self, info: &gst_play::PlayMediaInfo) -> Vec<Option<(u32, String)>> {
+    fn subtitle_streams(&self, info: &MediaInfo) -> Vec<Option<(u32, String)>> {
         let Some(current) = self.now() else {
             return Vec::new();
         };
@@ -1642,12 +1886,8 @@ impl Playback {
         let (Some(plan), Some(tracks)) = (plan.as_ref(), tracks.as_ref()) else {
             return Vec::new();
         };
-        let ids: Vec<String> = info
-            .subtitle_streams()
-            .iter()
-            .map(|s| gst_play::prelude::PlayStreamInfoExt::stream_id(s).to_string())
-            .collect();
-        let external = self.pipeline.external_stream();
+        let ids: Vec<String> = info.subtitles.iter().map(|s| s.id.0.clone()).collect();
+        let external = self.backend.external_subtitle_track().map(|t| t.0);
         crate::tracks::stream_tracks(tracks, plan, &ids, external.as_deref())
             .into_iter()
             .map(|track| {
@@ -1965,7 +2205,7 @@ impl Playback {
         let control = current.as_ref().map(|c| c.control.borrow());
         match control.as_deref() {
             Some(Some(Control::Server(c))) => c.play(),
-            _ => self.pipeline.play_now(),
+            _ => self.backend.play(),
         }
     }
 
@@ -1975,7 +2215,7 @@ impl Playback {
         let control = current.as_ref().map(|c| c.control.borrow());
         match control.as_deref() {
             Some(Some(Control::Server(c))) => c.pause(),
-            _ => self.pipeline.pause(),
+            _ => self.backend.pause(),
         }
     }
 
@@ -2000,17 +2240,22 @@ impl Playback {
     /// The controller's seek in the file: views show the target, and the
     /// controller's position holds it until it lands.
     fn seek_file(&self, to: Duration) {
-        self.pipeline.seek(to);
+        if let Some(current) = self.now() {
+            current.seek_goes_out();
+        }
+        self.backend.seek(to);
         self.show_at(to);
     }
 
     /// A download's seek, as its controller makes it.
     fn seek_download(&self, to: Duration) {
-        // Back into a download played to its end: its place counts again.
         if let Some(current) = self.now() {
+            current.seek_goes_out();
+            // Back into a download played to its end: its place counts
+            // again.
             current.ended.set(false);
         }
-        self.pipeline.seek(to);
+        self.backend.seek(to);
         self.show_at(to);
     }
 
@@ -2023,12 +2268,22 @@ impl Playback {
         (self.subtitles_on.get(), from_file)
     }
 
+    /// The current item's streams, as the backend last told them.
+    pub fn media_info(&self) -> Option<MediaInfo> {
+        self.now()?.media_info.borrow().clone()
+    }
+
+    /// The audio stream the backend plays now.
+    pub fn current_audio(&self) -> Option<TrackId> {
+        self.backend.current_audio()
+    }
+
     /// How the server plays the current item, once it has said.
     pub fn plan(&self) -> Option<PlaybackPlan> {
         self.now()?.plan.borrow().clone()
     }
 
-    /// The controller's load: GstPlay gets a new reader of `next`, from
+    /// The controller's load: the backend gets a new reader of `next`, from
     /// its start, with the external subtitle beside it. `resume`: where a
     /// direct play will seek, for the reader to read ahead there. A new
     /// reader after the first (a converted restart, a re-plan) has the
@@ -2046,26 +2301,32 @@ impl Playback {
             Err(error) => return self.failed(&error),
         };
         let subtitle = current.subtitle_file.borrow().clone();
-        self.pipeline.load(reader, subtitle.as_deref());
+        let load = self.backend.load(LoadRequest {
+            source: MediaSource::Reader(reader),
+            kind: self.media_kind(),
+            external_subtitle: subtitle,
+            start: resume,
+        });
+        current.load_ids.borrow_mut().push(load);
         let first = current.loads.replace(current.loads.get() + 1) == 0;
         if first {
             return;
         }
+        // The last reader's resume is not this one's to read again: on
+        // this reader's Play it sought there before its own resume.
+        current.reread.set(Reread::No);
         // A restart was a seek: its positions are the viewer's place. A
         // file to resume prerolls at 0 first, which is not.
         current.told.set(resume.is_none());
         current.media_info.replace(None);
         let selected = match next.plan {
-            PlaybackPlan::Direct { .. } => current
-                .requested
-                .or(next.chosen.map(|c| c.selection))
-                .unwrap_or_default(),
+            PlaybackPlan::Direct { .. } => asked_or_chosen(current, &next),
             _ => Selection::default(),
         };
         current.pending.set(Some(selected));
     }
 
-    /// GstPlay stopped on an error of its own (the external subtitle's,
+    /// The engine stopped on an error of its own (the external subtitle's,
     /// the visualizer's): a new reader of the same playback plays on from
     /// `at`, paused or playing as the user left it. A converted encode is
     /// read again from its start; a file seeks back to `at` once its
@@ -2091,18 +2352,18 @@ impl Playback {
         if resume.is_none() && self.autoplay.get() && !self.held.get() {
             self.play_player();
         } else {
-            self.pipeline.pause();
+            self.backend.pause();
         }
         self.show_at(at);
         true
     }
 
-    /// Tells the server's playback what the player does and where, GstPlay
-    /// at `at`: the controller reports it, at a seek's target while the
+    /// Tells the server's playback what the player does and where, the
+    /// engine at `at`: the controller reports it, at a seek's target while the
     /// seek is in flight. The SDK reports from it: every 10 s playing, at
     /// once on a pause or a move back; it keeps a paused one alive, and
     /// reads a converted one whose full buffer reads nothing. Nothing
-    /// mid-restart: GstPlay's positions are the old encode's.
+    /// mid-restart: the engine's positions are the old encode's.
     ///
     /// The pause it prerolls in is not one: the item's place goes only
     /// once it has played or a seek has landed in it.
@@ -2152,19 +2413,21 @@ impl Playback {
     }
 
     pub fn volume(&self) -> f64 {
-        self.pipeline.volume()
+        self.backend.volume()
     }
 
     pub fn set_volume(&self, volume: f64) {
-        self.pipeline.set_volume(volume.clamp(0.0, 1.0));
+        self.backend.set_volume(volume.clamp(0.0, 1.0));
     }
 
     pub fn is_muted(&self) -> bool {
-        self.pipeline.is_muted()
+        self.backend.is_muted()
     }
 
     pub fn set_muted(&self, muted: bool) {
-        self.pipeline.set_muted(muted);
+        // The user's mute stands: a resume's wait does not undo it.
+        self.muted_for_subtitle.take();
+        self.backend.set_muted(muted);
     }
 
     /// Skips intros without asking from now on (P2-10).
@@ -2319,25 +2582,27 @@ impl Playback {
         let report = self.keep_place();
         // The item goes: answers still on their way find nothing.
         self.current.take();
-        // Down to NULL now, not whenever the last reference goes (see
-        // `shutdown`), and off the main thread (see `crate::pipeline`).
-        [report, self.end(), Some(self.pipeline.dismantle())]
+        // The engine lets go of its renderer and threads now, not whenever
+        // the last reference goes (see `shutdown`), off the main thread.
+        [report, self.end(), self.backend.dismantle()]
             .into_iter()
             .flatten()
             .collect()
     }
 
-    /// For the diagnostics panel.
-    pub fn pipeline(&self) -> gst::Element {
-        self.pipeline.element()
+    /// The decoders the engine runs, for the diagnostics panel: may walk
+    /// the engine, so only for an open panel.
+    pub fn decoders(&self) -> Vec<engine::Decoder> {
+        self.backend.decoders()
     }
 
-    pub fn video_sink(&self) -> &VideoSink {
-        self.pipeline.video()
+    /// The engine's side of the diagnostics panel.
+    pub fn diagnostics(&self) -> engine::PlaybackDiagnostics {
+        self.backend.diagnostics()
     }
 
     pub fn reader_status(&self) -> Option<reader::Status> {
-        self.pipeline.reader_status()
+        self.backend.reader_status()
     }
 
     /// Moves the queue with `step` and starts what it then points at; false,
@@ -2360,15 +2625,15 @@ impl Playback {
         // The next item's start ends the last one's playback first.
         self.current.take();
         // The next load takes the last item's subtitle away, while
-        // stopped (see `Pipeline::load`).
-        self.pipeline.stop();
+        // stopped (see `PlaybackBackend::load`).
+        self.backend.stop();
         self.begin(start);
         self.emit(&Change::Queue);
         true
     }
 
     /// Starts the item the queue points at: the server plans it and opens
-    /// a playback, then GstPlay reads it through the spoolframe:// source.
+    /// a playback, then the backend plays it through a reader of it.
     /// `first` is the playlist's start, for the first item only.
     fn begin(self: &Rc<Self>, first: Option<Start>) {
         let Some(item) = self.current() else {
@@ -2453,7 +2718,7 @@ impl Playback {
         });
     }
 
-    /// GstPlay opens the download's file (PX-38), with nothing to ask
+    /// The backend opens the download's file (PX-38), with nothing to ask
     /// first: its markers came with it, and its tracks are the file's.
     /// From `from` as a direct play resumes, once the length is known.
     fn open_local(self: &Rc<Self>, current: &Rc<Current>, from: Option<Duration>) {
@@ -2472,17 +2737,23 @@ impl Playback {
         let selection = current.requested.unwrap_or_default();
         current.pending.set(Some(selection));
         current.selected.set(Some(selection));
-        self.pipeline.load_uri(&local.file_url);
+        let load = self.backend.load(LoadRequest {
+            source: MediaSource::File(local.file_url.clone()),
+            kind: self.media_kind(),
+            external_subtitle: None,
+            start: from,
+        });
+        current.load_ids.borrow_mut().push(load);
         current.resume.set(from);
         if from.is_some() || !self.autoplay.get() {
-            self.pipeline.pause();
+            self.backend.pause();
         } else {
-            self.pipeline.play_now();
+            self.backend.play();
         }
     }
 
     /// The server's answer to starting an item: its controller gives
-    /// GstPlay the file. Resuming, a direct play prerolls paused, seeks
+    /// the backend the file. Resuming, a direct play prerolls paused, seeks
     /// there once the length is known, then plays: playing at once read
     /// and decoded the start of the file first, only to jump away from
     /// it. A restored queue prerolls and waits.
@@ -2514,11 +2785,7 @@ impl Playback {
         if tracks.is_some() {
             current.track_list.replace(tracks);
         }
-        // What plays: the tracks asked for, or the server's choice.
-        let selection = current
-            .requested
-            .or(start.chosen.map(|c| c.selection))
-            .unwrap_or_default();
+        let selection = asked_or_chosen(&current, &start);
         current.pending.set(Some(selection));
         current.selected.set(Some(selection));
         current.plan.replace(Some(start.plan.clone()));
@@ -2528,58 +2795,114 @@ impl Playback {
         self.follow_episode(&current);
         let external = tracks::subtitle_comes_as_file(&start.plan);
         current.managed.replace(Some(managed.clone()));
-        // A subtitle that comes as a file is waited for, however long the
-        // server takes to read it (OCR can take a minute), and the file is
-        // opened with it. Handed to GstPlay as it started, it restarted
-        // GstPlay mid-start: a VA-API decoder into a GL sink failed to
-        // negotiate, and the restart sought back to the last item's place.
-        // One already here (the same item started again after its handle
-        // idled out) goes with the file.
+        // A subtitle that comes as a file is waited for (OCR can take a
+        // minute), and the file is opened with it. Handed to SpoolframeGst
+        // as it started, it restarted GstPlay mid-start: a VA-API decoder
+        // into a GL sink failed to negotiate, and the restart sought back
+        // to the last item's place. The wait ends with the subtitle, when the
+        // viewer chooses to play without it, or after
+        // [`SUBTITLE_GIVE_UP`]: unbounded, a film sat on it for two
+        // minutes. One already here (the same item started again after
+        // its handle idled out) goes with the file.
         if external && current.subtitle_file.borrow().is_none() {
-            self.emit(&Change::WaitingForSubtitles);
-            let fetched = relm4::spawn({
-                let managed = managed.clone();
-                async move {
-                    managed
-                        .subtitle_file()
-                        .await
-                        .map(|file| (file.format, file.bytes))
-                        .map_err(spoolframe_linux_core::sdk::backend_error)
-                }
-            });
-            let (weak, waiting) = (Rc::downgrade(self), Rc::downgrade(&current));
-            glib::spawn_future_local(async move {
-                let answer = match fetched.await {
-                    Ok(answer) => answer.map_err(|e| e.to_string()),
-                    Err(e) => Err(format!("the subtitle task ended: {e}")),
-                };
-                let (Some(playback), Some(current)) = (weak.upgrade(), waiting.upgrade()) else {
-                    return;
-                };
-                if !playback.is_current(&current) {
-                    return;
-                }
-                match answer {
-                    Ok((format, bytes)) => {
-                        if let Some(path) = playback.write_subtitle(format, &bytes) {
-                            current.subtitle_file.replace(Some(path));
-                            playback.subtitles_on.set(true);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "no external subtitle; playing without it");
-                        playback.subtitle_not_shown(&current);
-                    }
-                }
-                playback.emit(&Change::Starting);
-                playback.open(&current, managed, from, markers);
-            });
-            return;
+            return self.wait_for_subtitle(&current, managed, from, markers);
         }
         self.open(&current, managed, from, markers);
     }
 
-    /// Gives GstPlay `current`'s file through the server's controller,
+    /// Opens `current`'s file once its subtitle is here, the viewer chose
+    /// to play without it, or [`Waits::subtitles`] passed. A subtitle
+    /// that comes after either is not asked for any more: dropping the
+    /// SDK's wait stops its asking, so it is never shown.
+    fn wait_for_subtitle(
+        self: &Rc<Self>,
+        current: &Rc<Current>,
+        managed: ManagedPlayback,
+        from: Option<Duration>,
+        markers: MarkerTracker,
+    ) {
+        self.emit(&Change::WaitingForSubtitles);
+        tracing::debug!(ms = current.since_asked(), "waiting for the subtitle");
+        let mut fetched = fetch_subtitle(managed.clone());
+        let (go_on, not_wanted) = tokio::sync::oneshot::channel();
+        current.subtitle_wait.replace(Some(go_on));
+        let give_up = glib::timeout_future(self.waits.get().subtitles);
+        let waited = Instant::now();
+        let (weak, waiting) = (Rc::downgrade(self), Rc::downgrade(current));
+        glib::spawn_future_local(async move {
+            // In order: the viewer's choice stands over a subtitle that
+            // arrived by the same turn of the loop.
+            let end = tokio::select! {
+                biased;
+                // Sent, or the item left (then nothing below goes on).
+                _ = not_wanted => SubtitleWait::NotWanted,
+                answer = &mut fetched => SubtitleWait::Arrived(match answer {
+                    Ok(answer) => answer.map_err(|e| e.to_string()),
+                    Err(e) => Err(format!("the subtitle task ended: {e}")),
+                }),
+                () = give_up => SubtitleWait::TookTooLong,
+            };
+            // Asked for no more: one that comes now is not shown.
+            fetched.abort();
+            let (Some(playback), Some(current)) = (weak.upgrade(), waiting.upgrade()) else {
+                return;
+            };
+            current.subtitle_wait.take();
+            if !playback.is_current(&current) {
+                return;
+            }
+            let ms = waited.elapsed().as_millis();
+            match end {
+                SubtitleWait::Arrived(Ok((format, bytes))) => {
+                    tracing::debug!(ms, "the wait for the subtitle ended: it arrived");
+                    if let Some(path) = playback.write_subtitle(format, &bytes) {
+                        current.subtitle_file.replace(Some(path));
+                        playback.subtitles_on.set(true);
+                    }
+                }
+                SubtitleWait::Arrived(Err(e)) => {
+                    tracing::warn!(ms, error = %e, "no external subtitle; playing without it");
+                    playback.subtitle_not_shown(&current);
+                }
+                SubtitleWait::NotWanted => {
+                    tracing::debug!(
+                        ms,
+                        "the wait for the subtitle ended: playing without it, as chosen"
+                    );
+                    playback.subtitle_off(&current);
+                }
+                SubtitleWait::TookTooLong => {
+                    tracing::warn!(
+                        ms,
+                        "the wait for the subtitle ended: too long; playing without it"
+                    );
+                    playback.subtitle_off(&current);
+                    playback.emit(&Change::TrackFailed(SUBTITLES_TOOK_TOO_LONG));
+                }
+            }
+            playback.emit(&Change::Starting);
+            playback.open(&current, managed, from, markers);
+        });
+    }
+
+    /// The viewer chose not to wait for the subtitle the start waits for:
+    /// the file opens without it. Nothing while no start waits.
+    pub fn play_without_subtitles(&self) {
+        if let Some(current) = self.now()
+            && let Some(go_on) = current.subtitle_wait.take()
+        {
+            let _ = go_on.send(());
+        }
+    }
+
+    /// The item plays without its subtitle, which is off: the menu says
+    /// so, and nothing more is said of it.
+    fn subtitle_off(&self, current: &Current) {
+        self.subtitles_on.set(false);
+        current.subtitle_told.set(true);
+    }
+
+    /// Gives the backend `current`'s file through the server's controller,
     /// from `from`, with its external subtitle if it has one.
     fn open(
         self: &Rc<Self>,
@@ -2589,6 +2912,9 @@ impl Playback {
         markers: MarkerTracker,
     ) {
         let converted = managed.is_converted();
+        // A direct play seeks to `from` once the length is known; a
+        // converted encode starts there.
+        current.resuming.set(!converted && from.is_some());
         // A converted encode begins at `from`: that is where playback is
         // until its positions arrive (a restart for a late subtitle goes
         // from here, not from 0).
@@ -2603,7 +2929,7 @@ impl Playback {
             PlaybackController::new(managed, driver, local_spawn(), from, self.autoplay.get())
                 .with_markers(markers);
         // A converted output being encoded has no length of its own yet,
-        // and GstPlay may say none at all: the catalog's stands in for the
+        // and the engine may say none at all: the catalog's stands in for the
         // markers and for the views.
         if converted && let Some(length) = current.catalog_length {
             controller.length_known(length);
@@ -2614,6 +2940,128 @@ impl Playback {
             });
         }
         current.control.replace(Some(Control::Server(controller)));
+        // A converted encode can take longer than that to begin.
+        if !converted {
+            self.watch_for_a_stalled_start(current, from);
+        }
+    }
+
+    /// Now and then a start never shows its first picture: GStreamer stops
+    /// before its preroll, with no error (seen resuming an episode with an
+    /// external subtitle, a second time in a row). The item is started
+    /// again from `from`, once, and said in the log; a second stall fails
+    /// it.
+    ///
+    /// A song has no picture: its start stalled if its position has not
+    /// moved by then. GStreamer 1.28.8's uridecodebin3 now and then lets
+    /// its source push into its decodebin3 before that leaves READY, and
+    /// the demuxer stops for good with no error, about one start in 300
+    /// (see the denylist tests). Only a song that should be playing: one
+    /// held, or restored to wait for Play, is not moving by choice. A film
+    /// playing on without a picture yet has started too.
+    ///
+    /// Only a start standing still for the whole wait is a stall: the
+    /// wait runs from the last time it moved on (the engine buffering on,
+    /// the reader bringing bytes in, a new reader for a re-plan), looked
+    /// at [`START_STALL_LOOKS`] times a wait. A direct play over a slow
+    /// link took longer than the wait, and was thrown away and asked of
+    /// the server again, as slowly. A fetch out with none of it in yet
+    /// gives it [`START_STALL_FETCH_WAITS`] waits more at most. Nor is a
+    /// converted encode watched, though re-planned to one since: it can
+    /// take longer to begin.
+    fn watch_for_a_stalled_start(self: &Rc<Self>, current: &Rc<Current>, from: Option<Duration>) {
+        let video = self.is_video();
+        let (weak, watched) = (Rc::downgrade(self), Rc::downgrade(current));
+        let wait = self.waits.get().start_stall;
+        let mut seen = self.start_progress(current);
+        glib::spawn_future_local(async move {
+            let (mut moved, mut said) = (Instant::now(), false);
+            let (playback, current) = loop {
+                glib::timeout_future(wait / START_STALL_LOOKS).await;
+                let (Some(playback), Some(current)) = (weak.upgrade(), watched.upgrade()) else {
+                    return;
+                };
+                let started = current.played_on.get()
+                    || match video {
+                        true => current.pictured.get(),
+                        false => playback.held.get() || !playback.autoplay.get(),
+                    };
+                if !playback.is_current(&current)
+                    || started
+                    || current.failure.borrow().is_some()
+                    || playback.stopped.get()
+                    || current.is_converted()
+                {
+                    return;
+                }
+                let now = playback.start_progress(&current);
+                if now.moved_since(&seen) {
+                    if !said && u128::from(current.since_asked()) >= wait.as_millis() {
+                        said = true;
+                        tracing::debug!(
+                            ?now,
+                            ms = current.since_asked(),
+                            "the start is slow, but on its way"
+                        );
+                    }
+                    (moved, seen) = (Instant::now(), now);
+                    continue;
+                }
+                let fetching = playback
+                    .backend
+                    .reader_status()
+                    .is_some_and(|status| status.in_flight > 0);
+                let patience = match fetching {
+                    true => wait * (START_STALL_FETCH_WAITS + 1),
+                    false => wait,
+                };
+                if moved.elapsed() >= patience {
+                    break (playback, current);
+                }
+            };
+            let item = current.item.id().clone();
+            let again = playback.restarted_for.borrow().as_ref() != Some(&item);
+            let ms = current.since_asked();
+            if video {
+                tracing::warn!(%item, ?from, ms, again, "the start stalled before its first picture");
+            } else {
+                tracing::warn!(%item, ?from, ms, again, "the song's start stalled: it never played on");
+            }
+            if !again {
+                return playback.failed("playback did not start");
+            }
+            playback.restarted_for.replace(Some(item));
+            // Stopped first, as a step to another item is: what the stalled
+            // load says while the server is asked again is not the new
+            // start's (a late error failed it, and its answer was dropped).
+            playback.backend.stop();
+            playback.begin(Some(Start {
+                from,
+                selection: current.requested,
+                tracks: current.track_list.borrow().clone(),
+                quality: playback.quality.get(),
+                display: playback.display.borrow().clone(),
+            }));
+        });
+    }
+
+    /// The item's start went on (its first picture, or its position
+    /// moved): a restart after a stall worked, and a later start of the
+    /// same item that stalls gets its one restart again.
+    fn start_went_on(&self) {
+        self.restarted_for.take();
+    }
+
+    /// Where `current`'s start is now, for the stall's watch.
+    fn start_progress(&self, current: &Current) -> StartProgress {
+        StartProgress {
+            loads: current.loads.get(),
+            buffering: current.buffering.get(),
+            ready_bytes: self
+                .backend
+                .reader_status()
+                .map(|status| status.ready_bytes),
+        }
     }
 
     /// Adds the show's next episode to the context when `current` is an
@@ -2671,13 +3119,14 @@ impl Playback {
     /// The player knows the item's length: the controller's resume seeks
     /// there and plays (a seek before that does not land), and so does
     /// the app's own ([`Current::resume`]). Told again on each preroll: a
-    /// new reader of a file whose length GstPlay does not say again still
+    /// new reader of a file whose length the engine does not say again still
     /// resumes.
-    fn length_known(self: &Rc<Self>, current: &Current) {
+    fn length_known(self: &Rc<Self>, current: &Rc<Current>) {
         let length = self.length.get();
-        if length.is_zero() {
+        if length.is_zero() || self.resume_waits_for_subtitle(current) {
             return;
         }
+        current.resuming.set(false);
         if let Some(control) = current.control.borrow().as_ref() {
             control.length_known(length);
         }
@@ -2685,7 +3134,7 @@ impl Playback {
             return;
         };
         tracing::debug!(?at, ms = current.since_asked(), "resume seek");
-        // The seek shows the position: paused, GstPlay reports none, and
+        // The seek shows the position: paused, an engine may report none, and
         // views would show the start until Play.
         if let Some(control) = current.control.borrow().as_ref() {
             control.seek(at);
@@ -2695,21 +3144,126 @@ impl Playback {
         }
     }
 
-    /// Fetches the playback's external subtitle; GstPlay takes subtitles
-    /// only by URI, so it is handed over as a file. The SDK asks again
-    /// while the server is still reading it as text (P2-07); it plays on
-    /// meanwhile.
+    /// Whether this is a direct play's resume with an external subtitle
+    /// that plays by itself, on an engine that takes a subtitle only while
+    /// video flows: it plays before its subtitle is picked, and seeks after
+    /// the overlay draws it. An engine that draws it wherever it starts
+    /// (mpv) is picked and sought paused, as a resume without a subtitle.
+    fn resume_plays_first(&self, current: &Current) -> bool {
+        current.resuming.get()
+            && current.subtitle_file.borrow().is_some()
+            && self.autoplay.get()
+            && !self.held.get()
+            && self.backend.capabilities().subtitle_needs_flow
+    }
+
+    /// Picks the external subtitle once the engine lists it. Not while a
+    /// resume that plays first (a GStreamer engine's) is still paused:
+    /// picked then, the overlay goes async for the subtitle (the pipeline
+    /// is PAUSED, pending PAUSED) and ends that only when video reaches
+    /// it, which the prerolled sink does not let through; GstPlay's play
+    /// is then put off until the pending change ends, which it never
+    /// does.
+    fn show_external_subtitle(&self, current: &Current, info: &MediaInfo) {
+        if self.resume_plays_first(current) && !self.playing.get() {
+            return;
+        }
+        if current.subtitle_file.borrow().is_some() && self.backend.show_external_subtitle(info) {
+            self.subtitles_on.set(true);
+        }
+    }
+
+    /// Whether a direct play's resume seek waits for the overlay to draw
+    /// the external subtitle; it goes out once it does, or after
+    /// [`SUBTITLE_DRAWN_WAIT`]. The overlay takes the subtitle, and
+    /// rebuilds itself for it, only while video flows (see
+    /// [`SubtitleReadiness`]): the resume plays muted from the start
+    /// until it draws it, as playing first and seeking after did on
+    /// nimble. Only when the resume plays by itself: a held one is left as
+    /// it was.
+    fn resume_waits_for_subtitle(self: &Rc<Self>, current: &Rc<Current>) -> bool {
+        if !self.resume_plays_first(current) {
+            return false;
+        }
+        let mut overlay = self.backend.subtitle_readiness();
+        if *overlay.borrow() == SubtitleReadiness::Rendering {
+            return false;
+        }
+        let load = self.backend.current_load();
+        if current.waiting_for_subtitle.replace(Some(load)) == Some(load) {
+            return true;
+        }
+        tracing::debug!(
+            ms = current.since_asked(),
+            "the resume waits for the subtitle"
+        );
+        let (weak, waiting) = (Rc::downgrade(self), Rc::downgrade(current));
+        // Video has to flow for the overlay to take the subtitle: muted
+        // from the start until it draws it, then the seek.
+        // A wait still pending for an item or a reader left keeps the mute
+        // from before it, not its own.
+        let muted = match self.muted_for_subtitle.take() {
+            Some((muted, _)) => muted,
+            None => self.backend.is_muted(),
+        };
+        self.muted_for_subtitle.set(Some((muted, load)));
+        self.backend.set_muted(true);
+        self.backend.play();
+        glib::spawn_future_local(async move {
+            let drawn = glib::future_with_timeout(SUBTITLE_DRAWN_WAIT, async {
+                let _ = overlay
+                    .wait_for(|o| *o == SubtitleReadiness::Rendering)
+                    .await;
+            })
+            .await
+            .is_ok();
+            let Some(playback) = weak.upgrade() else {
+                return;
+            };
+            // Given back before the item is looked at: left meanwhile, the
+            // next one would play muted.
+            playback.give_back_mute(load);
+            let Some(current) = waiting.upgrade() else {
+                return;
+            };
+            // A new reader of the item waits for its own subtitle: this
+            // wait has nothing more to do.
+            if current.waiting_for_subtitle.get() != Some(load) {
+                return;
+            }
+            current.waiting_for_subtitle.set(None);
+            if !playback.is_current(&current) {
+                return;
+            }
+            tracing::debug!(drawn, ms = current.since_asked(), "the resume goes on");
+            // Seeks now, drawn or not.
+            current.resuming.set(false);
+            if current.reread.get() == Reread::No {
+                current.reread.set(Reread::AfterLanding);
+            }
+            playback.length_known(&current);
+        });
+        true
+    }
+
+    /// Gives back the mute [`Self::resume_waits_for_subtitle`] put on for
+    /// `waited`'s wait, unless a later wait or the user has taken it over.
+    fn give_back_mute(&self, waited: engine::LoadId) {
+        match self.muted_for_subtitle.take() {
+            Some((muted, by)) if by == waited => self.backend.set_muted(muted),
+            other => self.muted_for_subtitle.set(other),
+        }
+    }
+
+    /// Fetches the playback's external subtitle; the engines take
+    /// subtitles by path or URI, so it is handed over as a file. The SDK
+    /// asks again while the server is still reading it as text (P2-07);
+    /// it plays on meanwhile.
     fn load_external_subtitle(self: &Rc<Self>, current: &Rc<Current>) {
         let Some(managed) = current.managed.borrow().clone() else {
             return;
         };
-        let fetched = relm4::spawn(async move {
-            managed
-                .subtitle_file()
-                .await
-                .map(|file| (file.format, file.bytes))
-                .map_err(spoolframe_linux_core::sdk::backend_error)
-        });
+        let fetched = fetch_subtitle(managed);
         let (weak, current) = (Rc::downgrade(self), Rc::downgrade(current));
         glib::spawn_future_local(async move {
             let Ok(answer) = fetched.await else { return };
@@ -2719,7 +3273,7 @@ impl Playback {
         });
     }
 
-    /// The external subtitle, `bytes` in `format`, written where GstPlay
+    /// The external subtitle, `bytes` in `format`, written where the engine
     /// can open it; none if it is no subtitle or cannot be written.
     fn write_subtitle(&self, format: SubtitleFormat, bytes: &[u8]) -> Option<PathBuf> {
         tracing::debug!(%format, bytes = bytes.len(), "the external subtitle arrived");
@@ -2757,8 +3311,9 @@ impl Playback {
     }
 
     /// The external subtitle arrived. Direct play takes it as it plays. A
-    /// converted stream cannot: GstPlay restarts and seeks back on a
-    /// subtitle change, and the stream cannot seek. So, as the server does
+    /// converted stream cannot: an engine may restart and seek back on a
+    /// subtitle change (the GStreamer engines do), and the stream cannot
+    /// seek. So, as the server does
     /// for a converted subtitle change, the encode restarts where it is
     /// and the subtitle goes with the new one.
     fn subtitle_arrived(
@@ -2777,7 +3332,7 @@ impl Playback {
             return self.subtitle_not_shown(&current);
         };
         // A file of its own each time: the one it replaces goes once
-        // GstPlay has the new one.
+        // the engine has the new one.
         let replaced = current.subtitle_file.replace(Some(path.clone()));
         self.subtitles_on.set(true);
         if current.is_converted() {
@@ -2786,18 +3341,18 @@ impl Playback {
             current
                 .subtitles_mid_play
                 .set(current.subtitles_mid_play.get() + 1);
-            self.pipeline.set_subtitle(Some(&path));
+            self.backend.set_external_subtitle(Some(&path));
         }
         if let Some(old) = replaced {
             let _ = std::fs::remove_file(old);
         }
     }
 
-    /// The external subtitle failed in GstPlay, which stopped: the item
+    /// The external subtitle failed in the engine, which stopped: the item
     /// plays on from where it was. The first time with the subtitle still,
     /// and nothing said: a start that failed with it (a VA-API decoder
     /// renegotiating as it was handed over) played with it when read
-    /// anew. Again: without it, taken from GstPlay too, and said once.
+    /// anew. Again: without it, taken from the engine too, and said once.
     fn subtitle_failed(self: &Rc<Self>, error: &str) {
         let Some(current) = self.now() else { return };
         let failures = current.subtitle_failures.get() + 1;
@@ -2819,12 +3374,12 @@ impl Playback {
         self.read_anew(self.position.get());
     }
 
-    /// The visualizer failed in GstPlay, which stopped: an otherwise
+    /// The visualizer failed in the engine, which stopped: an otherwise
     /// playable song must not be stranded, so the same reader plays on
     /// from where it was, once, without it.
     fn visualizer_failed(self: &Rc<Self>, error: &str) {
         tracing::warn!(error, "visualizer failed; resuming audio without it");
-        let _ = self.pipeline.set_visualization(None);
+        let _ = self.backend.set_visualization(None);
         self.emit(&Change::VisualizerStopped);
         if self.read_anew(self.position()) {
             self.emit(&Change::TrackFailed(
@@ -2860,7 +3415,7 @@ impl Playback {
     /// ([`Self::tell_player`]), and its end with it.
     fn keep_place(&self) -> Option<tokio::task::JoinHandle<()>> {
         let local = self.local.as_ref()?;
-        let position = self.pipeline.position()?;
+        let position = self.backend.position()?;
         let current = self.now()?;
         // Watched at its end: stopping there must not undo that.
         if current.ended.get() {
@@ -2875,18 +3430,20 @@ impl Playback {
     }
 
     fn buffering(&self, percent: i32) {
+        if let Some(current) = self.now() {
+            current.buffering.set(Some(percent));
+        }
         if !self.stopped.get() {
             self.emit(&Change::Buffering(percent));
         }
     }
 
-    fn duration_changed(self: &Rc<Self>, duration: Option<gst::ClockTime>) {
+    fn duration_changed(self: &Rc<Self>, duration: Option<Duration>) {
         let Some(current) = self.now() else { return };
         tracing::debug!(?duration, ms = current.since_asked(), "length known");
         // A converted output being encoded has no duration of its own yet:
         // the catalog's length stands in.
         let length = duration
-            .map(|d| Duration::from_nanos(d.nseconds()))
             .filter(|d| !d.is_zero())
             .or(current.catalog_length.filter(|_| current.is_converted()))
             .unwrap_or_default();
@@ -2898,12 +3455,19 @@ impl Playback {
         });
     }
 
-    /// A position from GstPlay. Views show where the controller says the
+    /// A position from the engine. Views show where the controller says the
     /// player is (a seek's target until it lands), the server's playback
     /// hears it, and the markers there are followed. Nothing mid-restart:
     /// the positions are the old encode's.
     fn position_updated(self: &Rc<Self>, at: Duration) {
         let Some(current) = self.now() else { return };
+        // Read anew, the reader is not where the viewer is until its
+        // resume seek goes out: its first positions are the file's start
+        // (Clapper tells one as each load starts). Shown, a second read
+        // anew went from there, and the episode went back to its start.
+        if current.resume.get().is_some() {
+            return;
+        }
         let actions = {
             let control = current.control.borrow();
             let shown = match control.as_ref() {
@@ -2924,14 +3488,85 @@ impl Playback {
         self.markers_said(&current, actions);
     }
 
-    /// GstPlay's seek landed, at `at`: its positions count again, and
+    /// The engine's seek landed, at `at`: its positions count again, and
     /// once one has (each is the controller's), its pauses are the
     /// viewer's.
     fn seek_done(self: &Rc<Self>, at: Duration) {
         let Some(current) = self.now() else { return };
+        // Where the seek went, while the controller still holds it: `at`
+        // once the controller takes `at` as landed (near its target).
+        let mut to = at;
         if let Some(control) = current.control.borrow().as_ref() {
+            to = control.position(at);
             current.told.set(true);
             control.seek_done();
+        }
+        // Once, so its own landing does not seek again. GstPlay (on
+        // SpoolframeGst) now and then says the seek is done as it goes
+        // out, at where playback still was (the overlay's rebuild for the
+        // subtitle ends a state change just then). Read again from `at`,
+        // the episode played from its start; read again at once, the
+        // second seek met the first in flight and GstPlay stayed buffering
+        // for good. A seek the
+        // controller does not take as landed is read again to where it
+        // went, once the player plays or a position just past there comes.
+        if current.reread.get() != Reread::No && self.subtitles_on.get() {
+            if to != at {
+                tracing::debug!(
+                    ?to,
+                    ?at,
+                    "the resume is said to land short; the read again waits"
+                );
+                current
+                    .reread
+                    .set(Reread::OncePlayedOn(ShortLanding { to, said: at }));
+            } else {
+                self.reread_subtitle(&current, to);
+            }
+        }
+        self.position_updated(at);
+    }
+
+    /// The resume's subtitle is read again from `to`, once.
+    fn reread_subtitle(&self, current: &Current, to: Duration) {
+        current.reread.set(Reread::No);
+        tracing::debug!(?to, "the subtitle is read again from the resume");
+        self.backend.seek(to);
+    }
+
+    /// A resume said to land short has landed: its subtitle is read again
+    /// from where it went, or, with the subtitle off by now, not at all.
+    fn short_landing_landed(&self, current: &Current, landing: ShortLanding) {
+        if self.subtitles_on.get() {
+            self.reread_subtitle(current, landing.to);
+        } else {
+            current.reread.set(Reread::No);
+        }
+    }
+
+    /// The engine reports a position. One played on just past where a resume
+    /// said to land short went shows it landed, though no Playing may
+    /// come (see [`ShortLanding::landed_at`]): a file
+    /// that never buffers plays on through the seek, and its subtitle
+    /// was read from 0:00 for the whole resume.
+    fn position_reported(self: &Rc<Self>, at: Duration) {
+        if let Some(current) = self.now() {
+            match current.first_position.get() {
+                None => current.first_position.set(Some(at)),
+                Some(first) if first != at && !current.played_on.replace(true) => {
+                    self.start_went_on();
+                }
+                Some(_) => {}
+            }
+            if let Reread::OncePlayedOn(landing) = current.reread.get()
+                && landing.landed_at(at)
+            {
+                tracing::debug!(
+                    ?at,
+                    "the resume said to land short played on past where it went"
+                );
+                self.short_landing_landed(&current, landing);
+            }
         }
         self.position_updated(at);
     }
@@ -2982,12 +3617,12 @@ impl Playback {
         }
     }
 
-    fn state_changed(self: &Rc<Self>, state: gst_play::PlayState) {
+    fn state_changed(self: &Rc<Self>, state: BackendState) {
         let current = self.now();
         tracing::debug!(?state, ms = ?current.as_ref().map(|c| c.since_asked()), "player state");
         // Prerolled for a resume: seek and play, or, with no length to
         // seek in, play from the start rather than stay paused.
-        if state == gst_play::PlayState::Paused
+        if state == BackendState::Paused
             && let Some(current) = &current
         {
             self.length_known(current);
@@ -2995,40 +3630,55 @@ impl Playback {
                 self.play_player();
             }
         }
-        let playing = state == gst_play::PlayState::Playing;
-        if playing {
-            self.pipeline.playing();
-        }
+        let playing = state == BackendState::Playing;
         let paused = self.playing.replace(playing) && !playing;
+        // A resume that plays first: its subtitle is picked now that
+        // video flows.
+        if playing
+            && let Some(current) = &current
+            && current.waiting_for_subtitle.get() == Some(self.backend.current_load())
+        {
+            let info = current.media_info.borrow().clone();
+            if let Some(info) = info {
+                self.show_external_subtitle(current, &info);
+            }
+        }
+        // A resume said to land before it did has landed now: on
+        // SpoolframeGst, GstPlay plays only with no seek pending.
+        if playing
+            && let Some(current) = &current
+            && let Reread::OncePlayedOn(landing) = current.reread.get()
+        {
+            self.short_landing_landed(current, landing);
+        }
         if paused && !self.stopped.get() {
             self.keep_place();
         }
         if let Some(current) = &current {
-            let at = self.pipeline.position().unwrap_or(self.position.get());
+            let at = self.backend.position().unwrap_or(self.position.get());
             self.tell_player(current, at);
         }
         self.emit(&Change::Playing(playing));
     }
 
-    fn media_info_updated(&self, info: &gst_play::PlayMediaInfo) {
+    fn media_info_updated(&self, info: &MediaInfo) {
         let Some(current) = self.now() else { return };
         current.media_info.replace(Some(info.clone()));
-        let has_streams = !info.audio_streams().is_empty() || !info.subtitle_streams().is_empty();
-        if has_streams && let Some(selection) = current.pending.take() {
+        if info.has_streams()
+            && let Some(selection) = current.pending.take()
+        {
             self.apply(&current, selection, info);
         }
-        // GstPlay does not pick an external subtitle by itself, and lists
-        // it only once its pipeline has it (on each restart for it).
-        if current.subtitle_file.borrow().is_some() && self.pipeline.show_external_subtitle(info) {
-            self.subtitles_on.set(true);
-        }
+        // An engine need not pick an external subtitle by itself (GstPlay
+        // does not), and may list it only once it reads it.
+        self.show_external_subtitle(&current, info);
         self.emit(&Change::MediaInfo(info));
     }
 
     /// Picks the streams that carry `selection`: the SDK's mapping for
     /// what the plan plays (`tracks::map_selection`). A converted output
     /// holds only what was picked; one burned in is in the picture.
-    fn apply(&self, current: &Current, selection: Selection, info: &gst_play::PlayMediaInfo) {
+    fn apply(&self, current: &Current, selection: Selection, info: &MediaInfo) {
         let picks = {
             let (plan, track_list) = (current.plan.borrow(), current.track_list.borrow());
             match (plan.as_ref(), track_list.as_ref()) {
@@ -3045,22 +3695,23 @@ impl Playback {
             SubtitleHandling::InOutput => Some(0),
             SubtitleHandling::Burned | SubtitleHandling::AsFile | SubtitleHandling::None => None,
         };
-        // A converted output holds the one audio picked, which GstPlay
+        // A converted output holds the one audio picked, which the engine
         // plays by itself. Picked by place, it could come after the first
-        // media info (GstPlay lists streams as they turn up) and "fail":
-        // "Couldn't switch the audio track" on every subtitle change.
+        // media info (the GStreamer engines list streams as they turn up)
+        // and "fail": "Couldn't switch the audio track" on every subtitle
+        // change.
         let audio = picks.audio_stream.filter(|_| !current.is_converted());
-        // Each waits until it is listed: GstPlay lists streams as they turn
-        // up, an external subtitle's (opened with the file) before the
+        // Each waits until it is listed: an engine may list streams as they
+        // turn up, an external subtitle's (opened with the file) before the
         // file's audio.
-        if stream.is_some_and(|s| s >= info.subtitle_streams().len())
-            || audio.is_some_and(|a| a >= info.audio_streams().len())
+        if stream.is_some_and(|s| s >= info.subtitles.len())
+            || audio.is_some_and(|a| a >= info.audio.len())
         {
             current.pending.set(Some(selection));
             return;
         }
         if let Some(audio) = audio
-            && let Err(e) = self.pipeline.select_audio(info, audio)
+            && let Err(e) = self.backend.select_audio(info, audio)
         {
             tracing::warn!(error = %e, audio, "cannot pick the audio track");
             self.emit(&Change::TrackFailed(AUDIO_FAILED));
@@ -3069,15 +3720,29 @@ impl Playback {
         if stream.is_none() && current.subtitle_file.borrow().is_some() {
             return;
         }
-        match self.pipeline.select_subtitle(info, stream) {
+        match self.backend.select_subtitle(info, stream) {
             Ok(()) => self.subtitles_on.set(stream.is_some()),
             Err(e) => {
                 tracing::warn!(error = %e, ?stream, "cannot pick the subtitle");
-                // An external subtitle's failures are told of where GstPlay
-                // reports them (`subtitle_failed`), once.
+                // An external subtitle's failures are told of where the
+                // engine reports them (`subtitle_failed`), once.
                 if stream.is_some() && current.subtitle_file.borrow().is_none() {
                     self.emit(&Change::TrackFailed(SUBTITLES_FAILED));
                 }
+            }
+        }
+    }
+
+    /// The engine refused a pick after it had taken it: it is told as a
+    /// pick refused at once is, and the menu shows whether a subtitle
+    /// shows, as the engine says.
+    fn pick_refused(&self, refused: engine::Refused) {
+        tracing::warn!(?refused, "the engine refused the track picked");
+        match refused {
+            engine::Refused::Audio => self.emit(&Change::TrackFailed(AUDIO_FAILED)),
+            engine::Refused::Subtitle { shown } => {
+                self.subtitles_on.set(shown);
+                self.emit(&Change::TrackFailed(SUBTITLES_FAILED));
             }
         }
     }
@@ -3096,7 +3761,7 @@ impl Playback {
                     tracing::warn!(error = %e, "the download was not marked watched");
                 }
             });
-        } else if let Some(length) = self.pipeline.duration() {
+        } else if let Some(length) = self.backend.duration() {
             self.report_end(length);
         }
         if self.repeat() == Repeat::One {
@@ -3134,7 +3799,7 @@ impl Playback {
         self.emit(&Change::Failed(error));
     }
 
-    /// New readers GstPlay was given after the item's first: a converted
+    /// New readers the backend was given after the item's first: a converted
     /// restart, a re-plan, or a reader read anew.
     #[cfg(test)]
     fn restarts(&self) -> u64 {
@@ -3165,6 +3830,27 @@ enum TimingCall {
 /// What the player says when a timing change is refused.
 pub const TIMING_FAILED: &str = "Couldn't change the subtitle's timing";
 
+/// What plays of `playback`: the tracks asked for, or the server's choice.
+fn asked_or_chosen(current: &Current, playback: &spoolframe_client_sdk::Playback) -> Selection {
+    current
+        .requested
+        .or(playback.chosen.as_ref().map(|c| c.selection))
+        .unwrap_or_default()
+}
+
+/// The playback's external subtitle, fetched off the main loop.
+fn fetch_subtitle(
+    managed: ManagedPlayback,
+) -> tokio::task::JoinHandle<Result<(SubtitleFormat, Vec<u8>), BackendError>> {
+    relm4::spawn(async move {
+        managed
+            .subtitle_file()
+            .await
+            .map(|file| (file.format, file.bytes))
+            .map_err(backend_error)
+    })
+}
+
 /// The source's video as the server judged it, an RFC 6381 string
 /// ("hvc1.2.4.L153.B0"), for the log: `None` with no video, or from a
 /// server before 0.15.0, or for a plan that plays nothing.
@@ -3194,56 +3880,15 @@ fn file_picks(tracks: Option<&MediaTracks>, selection: Selection) -> StreamPicks
     }
 }
 
-/// Whose a GstPlay error is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Blame {
-    /// The external subtitle's own source: the item plays on without it.
-    Subtitle,
-    /// The visualizer's branch: the item plays on without it.
-    Visualizer,
-    /// The media's, or anything else: the item fails.
-    Media,
-}
-
-/// Whose an error is, from whether it came from the external subtitle's
-/// source and whether from the visualizer's branch. The subtitle's comes
-/// first: its source is never in the visualizer's branch.
-fn blame(subtitle: bool, visualizer: bool) -> Blame {
-    match (subtitle, visualizer) {
-        (true, _) => Blame::Subtitle,
-        (false, true) => Blame::Visualizer,
-        (false, false) => Blame::Media,
-    }
-}
-
 /// The answer to starting an item, with its track list when asked for.
 type Started =
     Result<(Result<ManagedPlayback, SdkError>, Option<MediaTracks>), tokio::task::JoinError>;
 
-/// What happens to a playback from outside its own calls: GstPlay's
-/// signals and the server's answers. One entry point, [`Playback::on`];
-/// each handler checks the item is still the one playing before acting.
+/// What happens to a playback from outside its own calls: the server's
+/// answers. One entry point, [`Playback::on`]; each handler checks the
+/// item is still the one playing before acting. The backend's own events
+/// come to [`Playback::heard`].
 enum Event {
-    Duration(Option<gst::ClockTime>),
-    Position(gst::ClockTime),
-    State(gst_play::PlayState),
-    MediaInfo(gst_play::PlayMediaInfo),
-    Buffering(i32),
-    SeekDone(gst::ClockTime),
-    Ended,
-    Volume(f64),
-    Muted(bool),
-    Error(String, String),
-    /// A read was refused because the admin stopped the playback.
-    Stopped(String),
-    /// A read was refused because the session ended.
-    SignedOut(String),
-    /// The SDK started the playback again after the server ended it; the
-    /// new encode starts at the time given.
-    Resumed(String, Duration),
-    /// The playback was planned again under its reader (P6-06): a direct
-    /// play the link was too slow for became a conversion.
-    Replanned(String),
     Started {
         current: Weak<Current>,
         from: Option<Duration>,
@@ -3262,63 +3907,6 @@ enum Event {
 impl Playback {
     fn on(self: &Rc<Self>, event: Event) {
         match event {
-            Event::Duration(d) => self.duration_changed(d),
-            Event::Position(at) => {
-                let at = self.pipeline.film_time(Duration::from_nanos(at.nseconds()));
-                self.position_updated(at)
-            }
-            Event::State(state) => self.state_changed(state),
-            Event::MediaInfo(info) => self.media_info_updated(&info),
-            Event::Buffering(percent) => self.buffering(percent),
-            Event::SeekDone(at) => {
-                self.seek_done(self.pipeline.film_time(Duration::from_nanos(at.nseconds())))
-            }
-            Event::Ended => self.ended(),
-            Event::Volume(volume) => self.emit(&Change::Volume(volume)),
-            Event::Muted(muted) => self.emit(&Change::Muted(muted)),
-            Event::Error(uri, e) if self.pipeline.accepts_error(&uri) => {
-                let blame = blame(
-                    self.pipeline.subtitle_caused(&e),
-                    self.pipeline.visualization_caused(&e, !self.is_video()),
-                );
-                match blame {
-                    // The subtitle's own source failing need not end the item.
-                    Blame::Subtitle => self.subtitle_failed(&e),
-                    Blame::Visualizer => self.visualizer_failed(&e),
-                    Blame::Media => self.failed(&e),
-                }
-            }
-            Event::Error(..) => {}
-            Event::Stopped(uri) => {
-                if self.pipeline.accepts_error(&uri) {
-                    tracing::info!("the server's admin stopped the playback");
-                    self.emit(&Change::Stopped);
-                }
-            }
-            Event::SignedOut(uri) => {
-                if self.pipeline.accepts_error(&uri) {
-                    tracing::info!("the session ended under the playback");
-                    self.emit(&Change::SignedOut);
-                }
-            }
-            // The controller follows the playback's change with a new
-            // reader by itself; the old reader's error only says so.
-            Event::Resumed(uri, at) => {
-                if self.pipeline.accepts_error(&uri) {
-                    tracing::info!(
-                        at = at.as_secs(),
-                        "the server ended the playback; it was started again"
-                    );
-                }
-            }
-            Event::Replanned(uri) => {
-                if self.pipeline.accepts_error(&uri) {
-                    tracing::info!(
-                        at = self.position.get().as_secs(),
-                        "the playback was planned again for the link"
-                    );
-                }
-            }
             Event::Started {
                 current,
                 from,
@@ -3328,71 +3916,115 @@ impl Playback {
             Event::NextEpisode { current, answer } => self.next_episode_found(current, *answer),
         }
     }
+
+    /// What the backend told, on the main loop. Events about a load are
+    /// the current load's: the backend drops a retired one's.
+    fn heard(self: &Rc<Self>, event: &BackendEvent) {
+        // A backend drops what a retired load says; this holds it to that.
+        if let Some(load) = event.load()
+            && load != self.backend.current_load()
+        {
+            return tracing::debug!(?event, "a retired load's event");
+        }
+        match event {
+            BackendEvent::Duration(_, d) => self.duration_changed(*d),
+            BackendEvent::Position(_, at) => self.position_reported(*at),
+            BackendEvent::State(_, state) => self.state_changed(*state),
+            BackendEvent::MediaInfo(info) => self.media_info_updated(info),
+            BackendEvent::Buffering(_, percent) => self.buffering(*percent),
+            BackendEvent::SeekDone(_, at) => self.seek_done(*at),
+            BackendEvent::Ended(_) => self.ended(),
+            BackendEvent::Volume(volume) => self.emit(&Change::Volume(*volume)),
+            // Muted while a resume waits for its subtitle: the app's own.
+            BackendEvent::Muted(_)
+                if self
+                    .now()
+                    .is_some_and(|c| c.waiting_for_subtitle.get().is_some()) => {}
+            BackendEvent::Muted(muted) => self.emit(&Change::Muted(*muted)),
+            BackendEvent::FirstFrame(_) => {
+                if let Some(current) = self.now()
+                    && !current.pictured.replace(true)
+                {
+                    tracing::debug!(ms = current.since_asked(), "first picture");
+                    self.start_went_on();
+                }
+                self.emit(&Change::FirstFrame);
+            }
+            BackendEvent::Error(_, error) => match error.category {
+                // The subtitle's own source failing need not end the item.
+                ErrorCategory::Subtitle => self.subtitle_failed(&error.message),
+                ErrorCategory::Visualization => self.visualizer_failed(&error.message),
+                ErrorCategory::Media => self.failed(&error.message),
+            },
+            BackendEvent::Source(_, SourceNotice::Stopped) => {
+                tracing::info!("the server's admin stopped the playback");
+                self.emit(&Change::Stopped);
+            }
+            BackendEvent::Source(_, SourceNotice::SignedOut) => {
+                tracing::info!("the session ended under the playback");
+                self.emit(&Change::SignedOut);
+            }
+            // The controller follows the playback's change with a new
+            // reader by itself; the old reader's error only says so.
+            BackendEvent::Source(_, SourceNotice::Resumed(at)) => {
+                tracing::info!(
+                    at = at.as_secs(),
+                    "the server ended the playback; it was started again"
+                );
+            }
+            BackendEvent::Source(_, SourceNotice::Replanned) => {
+                tracing::info!(
+                    at = self.position.get().as_secs(),
+                    "the playback was planned again for the link"
+                );
+            }
+            BackendEvent::PickRefused(_, refused) => self.pick_refused(*refused),
+        }
+    }
 }
 
-/// GstPlay's signals, as [`Event`]s.
-fn connect(adapter: &gst_play::PlaySignalAdapter, playback: &Rc<Playback>) {
-    // GstPlay's adapter wants thread-safe callbacks, but it delivers them
-    // on the main loop it was made on. The guard satisfies the bound and
-    // panics if that ever changes. It holds the playback weakly: the
-    // playback owns the adapter.
-    let guard = || ThreadGuard::new(Rc::downgrade(playback));
-    let on = |g: &ThreadGuard<Weak<Playback>>, event: Event| {
-        if let Some(p) = g.get_ref().upgrade() {
-            p.on(event)
+impl Playback {
+    /// Refuses a pick made from `from` unless it lists one of the item
+    /// playing's loads: a menu left from the item before names another
+    /// file's tracks, whose ids or places may match this one's.
+    fn pick_from_this_item(&self, from: &MediaInfo) -> Result<(), engine::BackendError> {
+        let ours = self
+            .now()
+            .is_some_and(|c| c.load_ids.borrow().contains(&from.load));
+        if ours {
+            Ok(())
+        } else {
+            Err(engine::BackendError::media(
+                "the pick is from the menu of an item no longer playing",
+            ))
         }
-    };
-    let g = guard();
-    adapter.connect_duration_changed(move |_, d| on(&g, Event::Duration(d)));
-    let g = guard();
-    adapter.connect_position_updated(move |_, at| {
-        if let Some(at) = at {
-            on(&g, Event::Position(at))
-        }
-    });
-    let g = guard();
-    adapter.connect_state_changed(move |_, state| on(&g, Event::State(state)));
-    let g = guard();
-    adapter.connect_media_info_updated(move |_, info| on(&g, Event::MediaInfo(info.clone())));
-    let g = guard();
-    adapter.connect_buffering(move |_, percent| on(&g, Event::Buffering(percent)));
-    let g = guard();
-    adapter.connect_seek_done(move |_, at| on(&g, Event::SeekDone(at)));
-    let g = guard();
-    adapter.connect_end_of_stream(move |_| on(&g, Event::Ended));
-    let g = guard();
-    adapter.connect_volume_changed(move |_, volume| on(&g, Event::Volume(volume)));
-    let g = guard();
-    adapter.connect_mute_changed(move |_, muted| on(&g, Event::Muted(muted)));
-    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
-    playback
-        .pipeline
-        .message_bus()
-        .set_sync_handler(move |_, message| {
-            if let Ok(gst_play::PlayMessage::Error(error)) = gst_play::PlayMessage::parse(message) {
-                let marked = error.details().map(|d| {
-                    let at = d.get::<u64>(crate::source::RESUMED_AT).ok();
-                    (d.name().to_string(), at.map(Duration::from_millis))
-                });
-                let _ = send.send((error.uri().to_string(), error.error().to_string(), marked));
-            }
-            gst::BusSyncReply::Pass
-        });
-    let weak = Rc::downgrade(playback);
-    glib::spawn_future_local(async move {
-        while let Some((uri, error, marked)) = receive.recv().await {
-            let Some(playback) = weak.upgrade() else {
-                break;
-            };
-            playback.on(match marked {
-                Some((name, _)) if name == crate::source::STOPPED => Event::Stopped(uri),
-                Some((name, _)) if name == crate::source::SIGNED_OUT => Event::SignedOut(uri),
-                Some((name, Some(at))) if name == crate::source::RESUMED => Event::Resumed(uri, at),
-                Some((name, _)) if name == crate::source::REPLANNED => Event::Replanned(uri),
-                _ => Event::Error(uri, error),
-            });
-        }
-    });
+    }
+}
+
+impl crate::tracks::Picker for Playback {
+    fn select_audio(&self, from: &MediaInfo, position: usize) -> Result<(), engine::BackendError> {
+        self.pick_from_this_item(from)?;
+        self.backend.select_audio(from, position)?;
+        self.emit(&Change::AudioPicked);
+        Ok(())
+    }
+
+    fn select_subtitle(
+        &self,
+        from: &MediaInfo,
+        position: Option<usize>,
+    ) -> Result<(), engine::BackendError> {
+        self.pick_from_this_item(from)?;
+        self.backend.select_subtitle(from, position)
+    }
+
+    fn current_audio(&self) -> Option<TrackId> {
+        self.backend.current_audio()
+    }
+
+    fn current_subtitle(&self) -> Option<TrackId> {
+        self.backend.current_subtitle()
+    }
 }
 
 /// A reader of `playback` as it is planned now. `from`: where a direct
@@ -3452,6 +4084,14 @@ mod tests {
     use spoolframe_linux_core::mock::{self, playback::PlaylistCall};
 
     use super::*;
+    use crate::playback_backend::fake::{Call as FakeCall, FakeBackend, FakeEngine};
+    use crate::playback_backend::gst_common::source;
+
+    /// The engine under `playback`, for its native probes, whichever it
+    /// is.
+    fn probes(playback: &Playback) -> &dyn engine::EngineProbes {
+        engine::probes(&*playback.backend)
+    }
 
     /// Waits for `future` on a main loop of the test's own: tests run on
     /// threads of their own, and the default one is the first's.
@@ -3692,6 +4332,10 @@ mod tests {
     #[test]
     #[ignore = "needs a display for gtk4paintablesink"]
     fn a_visualizer_error_resumes_the_same_song_without_the_effect() {
+        // Visualizers are SpoolframeGst's alone; it is not the default
+        // where Clapper is built.
+        #[cfg(any(feature = "clapper", feature = "mpv"))]
+        engine::choose_for_this_test(engine::Engine::SpoolframeGst);
         gtk::init().unwrap();
         init().unwrap();
         let dir = TestDir::new_blocking("spoolframe-visualizer-recovery");
@@ -3718,14 +4362,14 @@ mod tests {
             > Duration::from_millis(500)));
         assert!(playback.set_visualization(Some("wavescope")));
         let at = playback.position();
-        let uri = playback.pipeline.playback_uri().unwrap();
-        playback.on(Event::Error(
-            uri,
+        let uri = probes(&playback).playback_uri().unwrap();
+        probes(&playback).native_error(
+            &uri,
             "Error from element /GstPlayBin3:playbin3/GstPlaySink:playsink/GstBin:visbin/\
-             GstQueue:visqueue: simulated visualizer negotiation error"
-                .into(),
-        ));
-        assert!(!playback.pipeline.visualization_active());
+             GstQueue:visqueue: simulated visualizer negotiation error",
+            None,
+        );
+        assert!(!probes(&playback).visualization_active());
         assert!(run_until(Duration::from_secs(8), || playback.is_playing()
             && playback.position() > at + Duration::from_millis(250)));
         assert_eq!(playback.current().unwrap().id(), &id);
@@ -3884,6 +4528,10 @@ mod tests {
     #[test]
     #[ignore = "needs a display for gtk4paintablesink"]
     fn a_media_error_under_a_visualizer_fails_the_song() {
+        // Visualizers are SpoolframeGst's alone; it is not the default
+        // where Clapper is built.
+        #[cfg(any(feature = "clapper", feature = "mpv"))]
+        engine::choose_for_this_test(engine::Engine::SpoolframeGst);
         gtk::init().unwrap();
         init().unwrap();
         let dir = TestDir::new_blocking("spoolframe-visualizer-media-error");
@@ -3908,37 +4556,19 @@ mod tests {
         assert!(run_until(Duration::from_secs(8), || playback.position()
             > Duration::from_millis(500)));
         assert!(playback.set_visualization(Some("wavescope")));
-        let uri = playback.pipeline.playback_uri().unwrap();
-        playback.on(Event::Error(
-            uri,
+        let uri = probes(&playback).playback_uri().unwrap();
+        probes(&playback).native_error(
+            &uri,
             "Error from element /GstPlayBin3:playbin3/GstURIDecodeBin3:uridecodebin3/\
-             GstDecodebin3:decodebin3-0: the file is damaged"
-                .into(),
-        ));
+             GstDecodebin3:decodebin3-0: the file is damaged",
+            None,
+        );
         assert!(playback.now().unwrap().failure.borrow().is_some());
         assert!(
-            playback.pipeline.visualization_active(),
+            probes(&playback).visualization_active(),
             "the visualizer was blamed"
         );
         playback.stop();
-    }
-
-    #[test]
-    fn an_error_is_the_subtitles_then_the_visualizers_then_the_medias() {
-        assert_eq!(
-            [
-                blame(true, true),
-                blame(true, false),
-                blame(false, true),
-                blame(false, false),
-            ],
-            [
-                Blame::Subtitle,
-                Blame::Subtitle,
-                Blame::Visualizer,
-                Blame::Media
-            ]
-        );
     }
 
     #[test]
@@ -4375,12 +5005,9 @@ mod tests {
             assert!(restored.has_next());
             assert_eq!(restored.playing_from().unwrap().id, page.playlist.id);
             assert_eq!(restored.up_next().queued.len(), 2);
-            assert!(run_until(Duration::from_secs(10), || restored
-                .pipeline
-                .element()
-                .current_state()
-                == gst::State::Paused
-                && restored.pipeline.duration().is_some()));
+            assert!(run_until(Duration::from_secs(10), || probes(&restored)
+                .paused()
+                && restored.backend.duration().is_some()));
             assert!(!restored.is_playing());
             restored
         } else {
@@ -4405,8 +5032,8 @@ mod tests {
             run_until(Duration::from_secs(60), || finished.get() == 1),
             "the playlist did not end (played {:?}, position {:?}, state {:?}, reader {:?})",
             played.borrow(),
-            playback.pipeline.position(),
-            playback.pipeline.element().current_state(),
+            playback.backend.position(),
+            probes(&playback).native_state(),
             playback.reader_status()
         );
         let mut seen = played.borrow().clone();
@@ -4750,7 +5377,7 @@ mod tests {
             playback.plan(),
             Some(PlaybackPlan::Converted { .. })
         ));
-        let old_uri = playback.pipeline.playback_uri().unwrap();
+        let old_uri = probes(&playback).playback_uri().unwrap();
         let restarts = playback.restarts();
         playback.seek(Duration::from_secs(3));
         assert!(
@@ -4761,15 +5388,11 @@ mod tests {
         // and the old reader is retired then: its read errors from there
         // on are the old epoch's.
         assert!(
-            run_until(Duration::from_secs(5), || !playback
-                .pipeline
+            run_until(Duration::from_secs(5), || !probes(&playback)
                 .accepts_error(&old_uri)),
             "the restart was never sent"
         );
-        playback.on(Event::Error(
-            old_uri.clone(),
-            "old epoch read failed".into(),
-        ));
+        probes(&playback).native_error(&old_uri, "old epoch read failed", None);
         assert!(!playback.has_failed(), "the old epoch's error failed it");
         // The mock's encode starts again from the file's start (it has no
         // -copyts), so the position drops back; playback must go on.
@@ -4782,7 +5405,7 @@ mod tests {
             playback.is_playing(),
             played.get()
         );
-        playback.on(Event::Error(old_uri, "late old-reader error".into()));
+        probes(&playback).native_error(&old_uri, "late old-reader error", None);
         assert!(!playback.has_failed());
         assert_eq!(server.seeks(), [Duration::from_secs(3)]);
         assert_eq!(server.open(), 1);
@@ -4909,6 +5532,50 @@ mod tests {
         playback.stop();
     }
 
+    /// A direct play resumed with its subtitle ready seeks only once the
+    /// overlay draws the subtitle, and plays from there. Paused after the
+    /// preroll, the overlay rebuilds itself for the subtitle only when
+    /// video flows again: the resume's seek met that rebuild, its flush
+    /// was lost ("vqueue: Failed to push event"), and GstPlay stayed
+    /// paused under the spinner (Banshee S04E04, on nimble).
+    #[test]
+    #[ignore = "needs a display for gtk4paintablesink"]
+    fn a_resume_seeks_once_its_subtitle_is_drawn() {
+        gtk::init().unwrap();
+        init().unwrap();
+        let dir = TestDir::new_blocking("spoolframe-resume-subtitle");
+        let path = dir.join("clip.mkv");
+        clip_lasting(&path, 6);
+        let server = films(path).reading_subtitle(0);
+        let from = Duration::from_secs(2);
+        let playback = start_film(&Arc::new(server), Some(from));
+        let failed = track_failures(&playback);
+        // The overlay's state as each seek leaves the video sink.
+        let seeks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let (seeks, overlay) = (seeks.clone(), playback.backend.subtitle_readiness());
+            probes(&playback).on_seek(Box::new(move || {
+                seeks.lock().unwrap().push(*overlay.borrow());
+            }));
+        }
+        assert!(
+            run_until(Duration::from_secs(20), || playback.is_playing()
+                && playback.position() > from + Duration::from_millis(200)),
+            "playing {} at {:?}",
+            playback.is_playing(),
+            playback.position()
+        );
+        assert_eq!(
+            (
+                seeks.lock().unwrap().first().copied(),
+                failed.borrow().clone()
+            ),
+            (Some(SubtitleReadiness::Rendering), Vec::<String>::new()),
+            "(the overlay as the resume's seek went out, failures)"
+        );
+        playback.stop();
+    }
+
     /// The next film starts at its own start, though its subtitle is
     /// ready at once. It started where the last one was: the subtitle,
     /// handed to GstPlay as the new file was opening, made GstPlay start
@@ -4960,6 +5627,129 @@ mod tests {
         playback.stop();
     }
 
+    /// `seconds` of H.264 in Matroska with two FLAC audio tracks and a
+    /// text subtitle stream of its own, a cue each second ("inside N"),
+    /// as an episode with tracks of its own has.
+    fn clip_with_tracks(path: &Path, seconds: u32) {
+        let pipeline = gst::parse::launch(&format!(
+            "videotestsrc num-buffers={} ! video/x-raw,width=320,height=240,framerate=30/1 \
+             ! videoconvert ! x264enc ! h264parse ! matroskamux name=mux ! filesink location={} \
+             audiotestsrc num-buffers={audio} ! audioconvert ! flacenc ! flacparse ! mux. \
+             audiotestsrc num-buffers={audio} freq=880 ! audioconvert ! flacenc ! flacparse ! mux. \
+             appsrc name=text format=time caps=text/x-raw,format=utf8 ! mux.subtitle_%u",
+            seconds * 30,
+            path.display(),
+            audio = seconds * 44_100 / 1024 + 1,
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let text = pipeline.by_name("text").unwrap();
+        let bus = pipeline.bus().unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        for n in 0..seconds {
+            let mut cue = gst::Buffer::from_slice(format!("inside {n}").into_bytes());
+            {
+                let cue = cue.get_mut().unwrap();
+                cue.set_pts(gst::ClockTime::from_seconds(n.into()));
+                cue.set_duration(gst::ClockTime::from_mseconds(900));
+            }
+            let _ = text.emit_by_name::<gst::FlowReturn>("push-buffer", &[&cue]);
+        }
+        let _ = text.emit_by_name::<gst::FlowReturn>("end-of-stream", &[]);
+        bus.timed_pop_filtered(
+            gst::ClockTime::from_seconds(60),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        )
+        .expect("the clip is written");
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
+
+    /// The server's subtitle as an SRT with a cue each second ("outside
+    /// N") for `seconds`.
+    fn srt_lasting(seconds: u32) -> String {
+        (0..seconds)
+            .map(|n| {
+                format!(
+                    "{}\n00:00:{n:02},000 --> 00:00:{n:02},900\noutside {n}\n\n",
+                    n + 1
+                )
+            })
+            .collect()
+    }
+
+    /// The text that reaches playbin3's subtitle overlays from now on.
+    fn cues_drawn(playbin: &gst::Element) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let cues = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = cues.clone();
+        playbin
+            .downcast_ref::<gst::Bin>()
+            .unwrap()
+            .connect_deep_element_added(move |_, _, element| {
+                if !element
+                    .factory()
+                    .is_some_and(|f| f.name() == "subtitleoverlay")
+                {
+                    return;
+                }
+                let kept = kept.clone();
+                let pad = element.static_pad("subtitle_sink").unwrap();
+                pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                    if let Some(gst::PadProbeData::Buffer(buffer)) = &info.data
+                        && let Ok(map) = buffer.map_readable()
+                    {
+                        kept.lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&map).into_owned());
+                    }
+                    gst::PadProbeReturn::Ok
+                });
+            });
+        cues
+    }
+
+    /// A direct play's external subtitle shows from the start beside the
+    /// file's own subtitles, which the engine would pick first. Through
+    /// Clapper it failed at once ("Couldn't show this subtitle"): Clapper
+    /// picks a stream on its own thread, later, so the subtitle's held
+    /// cues were let through before playbin3 had selected it, and met
+    /// not-linked.
+    #[test]
+    #[ignore = "needs a display for gtk4paintablesink"]
+    fn the_external_subtitle_shows_beside_the_files_own_subtitles() {
+        gtk::init().unwrap();
+        init().unwrap();
+        let dir = TestDir::new_blocking("spoolframe-beside-own-subtitles");
+        let path = dir.join("clip.mkv");
+        clip_with_tracks(&path, 12);
+        let server = films(path)
+            .reading_subtitle(0)
+            .with_subtitle_text(srt_lasting(12));
+        let playback = start_film(&Arc::new(server), None);
+        let playbin = probes(&playback)
+            .playbin3()
+            .expect("the test plays through a playbin3 engine");
+        let cues = cues_drawn(&playbin);
+        let failed = track_failures(&playback);
+        assert!(
+            run_until(Duration::from_secs(20), || playback.position()
+                > Duration::from_secs(3)
+                || !failed.borrow().is_empty()),
+            "the film never played past 3 s"
+        );
+        let shown = cues
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("outside"));
+        assert_eq!(
+            (shown, failed.borrow().clone()),
+            (true, Vec::<String>::new()),
+            "(the external subtitle drawn, failures)"
+        );
+        playback.stop();
+    }
+
     /// A subtitle error once: the item plays on from where it was with
     /// the subtitle still, as a second start with it worked, and nothing
     /// is said. Twice: the subtitle goes, from GstPlay too, and that is
@@ -4993,7 +5783,7 @@ mod tests {
         assert_eq!(
             (
                 current.subtitle_file.borrow().is_some(),
-                playback.pipeline.has_subtitle(),
+                probes(&playback).has_subtitle(),
                 failed.borrow().clone(),
             ),
             (false, false, vec![external_subtitle::NOT_SHOWN.to_owned()]),
@@ -5110,7 +5900,7 @@ mod tests {
         let info = || playback.now()?.media_info.borrow().clone();
         assert!(
             run_until(Duration::from_secs(20), || info()
-                .is_some_and(|i| !i.subtitle_streams().is_empty())),
+                .is_some_and(|i| !i.subtitles.is_empty())),
             "GstPlay never listed the carried subtitle"
         );
         let (current, info) = (playback.now().unwrap(), info().unwrap());
@@ -5167,7 +5957,7 @@ mod tests {
         }
         let subtitles = &lists[1];
         // Off, the stream's own, then the first track it lacks.
-        let row = 1 + info.subtitle_streams().len() as i32;
+        let row = 1 + info.subtitles.len() as i32;
         subtitles.row_at_index(row).unwrap().emit_activate();
         assert!(
             run_until(Duration::from_secs(20), || shows_the_copied_subtitle(
@@ -5378,8 +6168,8 @@ mod tests {
             .block_on(managed.limit(1_000_000))
             .unwrap();
         // What the direct reader's next read tells the player.
-        let uri = playback.pipeline.playback_uri().unwrap();
-        playback.on(Event::Replanned(uri));
+        let uri = probes(&playback).playback_uri().unwrap();
+        probes(&playback).native_error(&uri, "", Some((source::REPLANNED, None)));
         let failed = || playback.has_failed();
         assert!(
             run_until(Duration::from_secs(20), || failed()
@@ -5696,6 +6486,1229 @@ mod tests {
         );
     }
 
+    /// A download playing through the fake backend, on a main loop of the
+    /// test's own: `test` drives the fake's engine and reads the playback.
+    fn on_a_fake(test: impl FnOnce(&Rc<Playback>, &Rc<FakeEngine>)) {
+        on_a_fake_with(None, test)
+    }
+
+    /// [`on_a_fake`], the download's tracks `selection` asked for.
+    fn on_a_fake_with(
+        selection: Option<Selection>,
+        test: impl FnOnce(&Rc<Playback>, &Rc<FakeEngine>),
+    ) {
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                let path = std::env::temp_dir().join("spoolframe-fake.mkv");
+                let download = mock::playback::download("clip", film(), path);
+                let client = Arc::new(MockDownloads::new(download.clone()));
+                let item = LocalItem::of(&download, client).unwrap();
+                let backend = FakeBackend::new();
+                let engine = backend.engine();
+                let playback = Playback::play_local_on(Box::new(backend), item, None, selection);
+                test(&playback, &engine);
+                playback.stop();
+            })
+            .unwrap();
+    }
+
+    /// How many first frames `playback` tells its views from now on.
+    fn first_frames(playback: &Playback) -> Rc<Cell<u32>> {
+        let told = Rc::new(Cell::new(0));
+        let count = told.clone();
+        playback.subscribe(move |change| {
+            if let Change::FirstFrame = change {
+                count.set(count.get() + 1);
+            }
+            true
+        });
+        told
+    }
+
+    #[test]
+    fn a_loads_first_frame_ends_the_start() {
+        on_a_fake(|playback, engine| {
+            let told = first_frames(playback);
+            engine.tell(BackendEvent::FirstFrame(engine.load()));
+            assert_eq!(told.get(), 1);
+        });
+    }
+
+    /// A late frame of the load before a reload must not end the new
+    /// load's start: the player would show a black screen with no word.
+    #[test]
+    fn a_retired_loads_frame_does_not_end_a_new_start() {
+        on_a_fake(|playback, engine| {
+            let told = first_frames(playback);
+            let retired = engine.load();
+            playback.backend.load(LoadRequest {
+                source: MediaSource::File("file:///again.mkv".into()),
+                kind: MediaKind::Video,
+                external_subtitle: None,
+                start: None,
+            });
+            engine.tell(BackendEvent::FirstFrame(retired));
+            assert_eq!(told.get(), 0);
+        });
+    }
+
+    /// The download opens through the backend as a file, as video, with
+    /// no subtitle beside it: what a backend needs to open it is all in
+    /// the request, nothing of GstPlay's.
+    #[test]
+    fn a_download_opens_as_a_file_through_any_backend() {
+        on_a_fake(|_, engine| {
+            let path = std::env::temp_dir().join("spoolframe-fake.mkv");
+            let uri = gtk::gio::prelude::FileExt::uri(&gtk::gio::File::for_path(path));
+            assert_eq!(
+                engine.calls().first(),
+                Some(&FakeCall::Load(
+                    uri.to_string(),
+                    MediaKind::Video,
+                    None,
+                    None
+                ))
+            );
+        });
+    }
+
+    /// A canvas mode measures the audio and shows no effect; an effect is
+    /// the backend's own by its id, unmeasured; the cover is neither.
+    /// Nothing of it names an engine.
+    #[test]
+    fn a_visualizer_choice_reaches_the_backend_as_analysis_or_effect() {
+        use crate::visualizer::{Choice, Mode};
+        on_a_fake(|playback, engine| {
+            let before = engine.calls().len();
+            for choice in [
+                Choice::Canvas(Mode::Radial),
+                Choice::Effect("scope".into()),
+                Choice::Cover,
+            ] {
+                assert!(playback.set_visualizer(Some(&choice)));
+            }
+            assert_eq!(
+                engine.calls()[before..],
+                [
+                    FakeCall::Analysis(true),
+                    FakeCall::Visualization(None),
+                    FakeCall::Analysis(false),
+                    FakeCall::Visualization(Some("scope".into())),
+                    FakeCall::Analysis(false),
+                    FakeCall::Visualization(None),
+                ]
+            );
+        });
+    }
+
+    /// A resume from `from` with an external subtitle shown, on the fake,
+    /// whose seek has gone out once the overlay draws the subtitle. Gives
+    /// the seeks the fake was asked for so far.
+    fn resumed_with_a_subtitle(
+        playback: &Rc<Playback>,
+        engine: &Rc<FakeEngine>,
+        from: Duration,
+    ) -> impl Fn() -> Vec<Duration> {
+        // GstPlay's resume: it plays muted first and seeks once the overlay
+        // draws the subtitle, which is the path that reads it again.
+        engine.set_capabilities(engine::BackendCapabilities {
+            subtitle_needs_flow: true,
+            ..Default::default()
+        });
+        let current = playback.now().unwrap();
+        current.resume.set(Some(from));
+        current.resuming.set(true);
+        current
+            .subtitle_file
+            .replace(Some(std::env::temp_dir().join("spoolframe-fake.srt")));
+        playback.subtitles_on.set(true);
+        let seeks = {
+            let engine = engine.clone();
+            move || {
+                engine
+                    .calls()
+                    .into_iter()
+                    .filter_map(|c| match c {
+                        FakeCall::Seek(to) => Some(to),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+        // The length is known: the resume waits for the overlay to draw
+        // the subtitle, then seeks.
+        engine.tell(BackendEvent::Duration(
+            engine.load(),
+            Some(Duration::from_secs(600)),
+        ));
+        engine.set_readiness(SubtitleReadiness::Rendering);
+        let context = glib::MainContext::thread_default().unwrap();
+        let waited = std::time::Instant::now();
+        while seeks().is_empty() && waited.elapsed() < Duration::from_secs(2) {
+            context.iteration(false);
+        }
+        assert_eq!(seeks(), [from], "the resume's seek went out");
+        seeks
+    }
+
+    /// A resume said to land short on a file that never buffers: GstPlay
+    /// plays on through the seek and reports no Playing again. The first
+    /// position that has played on past where the resume went shows it
+    /// landed, and the subtitle is read again from there. Positions from
+    /// where playback still was do not, nor one at the resume itself:
+    /// mid-seek, an engine reports the new segment's start without
+    /// moving. Waiting only for Playing, the subtitle was read from 0:00
+    /// for the whole resume.
+    #[test]
+    fn a_resume_said_to_land_short_is_read_again_once_it_plays_on_past_it() {
+        on_a_fake(|playback, engine| {
+            let from = Duration::from_secs(120);
+            let seeks = resumed_with_a_subtitle(playback, engine, from);
+            engine.tell(BackendEvent::SeekDone(
+                engine.load(),
+                Duration::from_millis(38),
+            ));
+            engine.tell(BackendEvent::Position(
+                engine.load(),
+                Duration::from_millis(40),
+            ));
+            let early = seeks();
+            engine.tell(BackendEvent::Position(engine.load(), from));
+            let at_the_resume = seeks();
+            engine.tell(BackendEvent::Position(
+                engine.load(),
+                from + Duration::from_millis(500),
+            ));
+            assert_eq!(
+                (early, at_the_resume, seeks()),
+                (vec![from], vec![from], vec![from, from]),
+                "(at 0:00.04, at the resume, played on past it)"
+            );
+        });
+    }
+
+    /// The viewer seeks while a resume's read again waits for the player
+    /// to play: it is read again from where the viewer went, once that
+    /// seek lands. Read again on Play, it went back to the resume, and
+    /// out while the viewer's seek was still in flight.
+    #[test]
+    fn a_seek_before_the_resume_plays_takes_the_read_again_with_it() {
+        on_a_fake(|playback, engine| {
+            let (from, to) = (Duration::from_secs(120), Duration::from_secs(300));
+            let seeks = resumed_with_a_subtitle(playback, engine, from);
+            engine.tell(BackendEvent::SeekDone(
+                engine.load(),
+                Duration::from_millis(38),
+            ));
+            playback.seek(to);
+            engine.tell(BackendEvent::State(engine.load(), BackendState::Playing));
+            let playing = seeks();
+            engine.tell(BackendEvent::SeekDone(engine.load(), to));
+            assert_eq!(
+                (playing, seeks()),
+                (vec![from, to], vec![from, to, to]),
+                "(once it plays, once the viewer's seek lands)"
+            );
+        });
+    }
+
+    /// The subtitle fails for good while a resume's read again waits for
+    /// the player to play: it plays on without it, and nothing is read
+    /// again.
+    #[test]
+    fn a_resumes_subtitle_dropped_before_it_plays_is_not_read_again() {
+        on_a_fake(|playback, engine| {
+            let from = Duration::from_secs(120);
+            let seeks = resumed_with_a_subtitle(playback, engine, from);
+            engine.tell(BackendEvent::SeekDone(
+                engine.load(),
+                Duration::from_millis(38),
+            ));
+            playback.subtitle_failed("not-linked");
+            playback.subtitle_failed("not-linked");
+            engine.tell(BackendEvent::State(engine.load(), BackendState::Playing));
+            assert_eq!(seeks(), [from]);
+        });
+    }
+
+    /// A reader read anew (the subtitle failed) while a resume's read
+    /// again waits for the player to play: the new reader's Play does not
+    /// seek to the old reader's resume. The new reader seeks to its own
+    /// place once its length is known.
+    #[test]
+    fn a_reader_read_anew_drops_the_last_readers_read_again() {
+        on_a_fake_server(|playback, engine, _| {
+            let from = Duration::from_secs(120);
+            let current = playback.now().unwrap();
+            current
+                .subtitle_file
+                .replace(Some(std::env::temp_dir().join("spoolframe-fake.srt")));
+            playback.subtitles_on.set(true);
+            // The resume's seek was said done short (see
+            // `a_resumes_subtitle_said_to_land_short_is_read_again_from_the_resume_once_it_plays`).
+            current.reread.set(Reread::OncePlayedOn(ShortLanding {
+                to: from,
+                said: Duration::from_millis(38),
+            }));
+            playback.subtitle_failed("not-linked");
+            engine.tell(BackendEvent::State(engine.load(), BackendState::Playing));
+            let seeks: Vec<Duration> = engine
+                .calls()
+                .into_iter()
+                .filter_map(|c| match c {
+                    FakeCall::Seek(to) => Some(to),
+                    _ => None,
+                })
+                .collect();
+            assert!(seeks.is_empty(), "sought {seeks:?}");
+        });
+    }
+
+    /// GstPlay now and then says a resume's seek is done as it goes out,
+    /// at where playback still was: the overlay's rebuild for the subtitle
+    /// ends a state change just then. Read again there and then, the
+    /// subtitle was read from 0:00.04 and the episode played from its
+    /// start; read again to the resume, the second seek went out while
+    /// the first was still in flight, and GstPlay, with a seek pending
+    /// that no state change ended, stayed buffering for good. The read
+    /// again waits until the player plays, and goes to the resume.
+    #[test]
+    fn a_resumes_subtitle_said_to_land_short_is_read_again_from_the_resume_once_it_plays() {
+        on_a_fake(|playback, engine| {
+            let from = Duration::from_secs(120);
+            let seeks = resumed_with_a_subtitle(playback, engine, from);
+            engine.tell(BackendEvent::SeekDone(
+                engine.load(),
+                Duration::from_millis(38),
+            ));
+            let early = seeks();
+            engine.tell(BackendEvent::State(engine.load(), BackendState::Playing));
+            assert_eq!(
+                (early, seeks()),
+                (vec![from], vec![from, from]),
+                "(as it is said to land, once it plays)"
+            );
+        });
+    }
+
+    /// What the fake lists for a load: `audio` audio tracks, no subtitles.
+    fn listing(load: engine::LoadId, audio: usize) -> MediaInfo {
+        MediaInfo {
+            load,
+            seekable: true,
+            duration: None,
+            video: Vec::new(),
+            audio: (0..audio)
+                .map(|n| engine::AudioTrack {
+                    id: TrackId(format!("audio-{n}")),
+                    language: None,
+                    codec: None,
+                    channels: None,
+                    sample_rate: None,
+                })
+                .collect(),
+            subtitles: Vec::new(),
+        }
+    }
+
+    /// The film from the server, played through a fake backend on a main
+    /// loop of the test's own, once the backend was handed its reader.
+    fn on_a_fake_server(
+        test: impl FnOnce(&Rc<Playback>, &Rc<FakeEngine>, &dyn Fn(&dyn Fn() -> bool) -> bool),
+    ) {
+        on_a_fake_server_of(
+            films,
+            film(),
+            Waits::default(),
+            |playback, engine, until| {
+                assert!(
+                    until(&|| loads(engine) > 0),
+                    "the backend was never handed the film"
+                );
+                test(playback, engine, until);
+            },
+        );
+    }
+
+    /// Readers the fake backend was handed.
+    fn loads(engine: &FakeEngine) -> usize {
+        engine
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, FakeCall::Load(..)))
+            .count()
+    }
+
+    /// `item` from the server `serving` makes of a file, played through a
+    /// fake backend on a main loop of the test's own, waiting as `waits`
+    /// says; `test` gets it as soon as it is asked for.
+    fn on_a_fake_server_of(
+        serving: impl FnOnce(PathBuf) -> MockPlayback,
+        item: Item,
+        waits: Waits,
+        test: impl FnOnce(&Rc<Playback>, &Rc<FakeEngine>, &dyn Fn(&dyn Fn() -> bool) -> bool),
+    ) {
+        on_a_fake_server_queued(serving, vec![item], waits, test)
+    }
+
+    /// [`on_a_fake_server_of`], `items` queued from the first.
+    fn on_a_fake_server_queued(
+        serving: impl FnOnce(PathBuf) -> MockPlayback,
+        items: Vec<Item>,
+        waits: Waits,
+        test: impl FnOnce(&Rc<Playback>, &Rc<FakeEngine>, &dyn Fn(&dyn Fn() -> bool) -> bool),
+    ) {
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                let dir = TestDir::new_blocking("spoolframe-fake-server");
+                let path = dir.join("clip.mkv");
+                std::fs::write(&path, [0u8; 1024]).unwrap();
+                let backend = FakeBackend::new();
+                let engine = backend.engine();
+                let start = Start {
+                    from: None,
+                    selection: None,
+                    tracks: None,
+                    quality: Default::default(),
+                    display: None,
+                };
+                let queue = Queue::new(items, 0, None, Vec::new());
+                let playback = Playback::build_on(
+                    Box::new(backend),
+                    Some(Arc::new(serving(path))),
+                    None,
+                    queue,
+                    start,
+                    true,
+                    None,
+                );
+                // Before the server answers, which the loop below waits for.
+                playback.waits.set(waits);
+                let until = |done: &dyn Fn() -> bool| {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while !done() && std::time::Instant::now() < deadline {
+                        context.iteration(false);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    done()
+                };
+                test(&playback, &engine, &until);
+                playback.stop();
+            })
+            .unwrap();
+    }
+
+    /// The film's start waits for its subtitle, which the server reads as
+    /// text: from `serving`, waiting as `waits` says. `test` gets it once
+    /// it waits.
+    fn waiting_for_a_subtitle(
+        serving: impl FnOnce(PathBuf) -> MockPlayback,
+        waits: Waits,
+        test: impl FnOnce(&Rc<Playback>, &Rc<FakeEngine>, &dyn Fn(&dyn Fn() -> bool) -> bool),
+    ) {
+        on_a_fake_server_of(serving, film(), waits, |playback, engine, until| {
+            let waiting = || {
+                playback
+                    .now()
+                    .is_some_and(|c| c.subtitle_wait.borrow().is_some())
+            };
+            assert!(until(&waiting), "the start never waited for its subtitle");
+            test(playback, engine, until);
+        });
+    }
+
+    /// What the fake backend was handed as external subtitles: with each
+    /// load, and as it played.
+    fn subtitles_handed(engine: &FakeEngine) -> Vec<Option<PathBuf>> {
+        engine
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                FakeCall::Load(_, _, subtitle, _) | FakeCall::ExternalSubtitle(subtitle) => {
+                    Some(subtitle)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A subtitle the server never finishes reading.
+    fn never_read(path: PathBuf) -> MockPlayback {
+        films(path).reading_subtitle(u32::MAX)
+    }
+
+    /// A start's wait for a subtitle that does not come ends when the
+    /// viewer chooses to play without it: the file opens without one,
+    /// and the subtitle is off. A film sat on "Waiting for subtitles"
+    /// for two minutes, with no way on.
+    #[test]
+    fn playing_without_subtitles_opens_the_file_without_the_one_waited_for() {
+        waiting_for_a_subtitle(never_read, Waits::default(), |playback, engine, until| {
+            playback.play_without_subtitles();
+            until(&|| loads(engine) > 0);
+            assert_eq!(
+                (subtitles_handed(engine), playback.subtitles_on.get()),
+                (vec![None], false),
+                "(subtitles handed, subtitles on)"
+            );
+        });
+    }
+
+    /// The viewer chose to play without the subtitle as it arrived, both
+    /// before the wait looked again: the choice holds. Either one came
+    /// first by chance; tried often enough that chance cannot pass it.
+    #[test]
+    fn playing_without_subtitles_holds_when_the_subtitle_arrives_at_once() {
+        let mut handed = Vec::new();
+        for _ in 0..16 {
+            let at_once = |path| films(path).reading_subtitle(0);
+            waiting_for_a_subtitle(at_once, Waits::default(), |playback, engine, until| {
+                // The subtitle is read on the runtime meanwhile; the main
+                // loop, where the wait runs, is not turned.
+                std::thread::sleep(Duration::from_millis(200));
+                playback.play_without_subtitles();
+                until(&|| loads(engine) > 0);
+                handed.push((subtitles_handed(engine), playback.subtitles_on.get()));
+            });
+        }
+        assert_eq!(handed, vec![(vec![None], false); 16]);
+    }
+
+    /// Nobody chooses: after [`Waits::subtitles`] the file opens without
+    /// the subtitle, and the user is told why.
+    #[test]
+    fn a_subtitle_that_takes_too_long_is_given_up_and_said_so() {
+        let waits = Waits {
+            subtitles: Duration::from_millis(200),
+            ..Waits::default()
+        };
+        waiting_for_a_subtitle(never_read, waits, |playback, engine, until| {
+            let failures = track_failures(playback);
+            until(&|| loads(engine) > 0);
+            assert_eq!(
+                (subtitles_handed(engine), failures.borrow().clone()),
+                (vec![None], vec![SUBTITLES_TOOK_TOO_LONG.to_owned()]),
+                "(subtitles handed, said)"
+            );
+        });
+    }
+
+    /// The subtitle comes once the start went on without it (the SDK asks
+    /// again after [`ManagedPlayback::SUBTITLE_RETRY`]): it is not shown,
+    /// nor the file opened again for it, whether the viewer chose to go
+    /// on or the wait gave up.
+    #[test]
+    fn a_subtitle_that_comes_after_the_start_went_on_without_it_is_not_shown() {
+        let after_the_retry = ManagedPlayback::SUBTITLE_RETRY + Duration::from_secs(2);
+        let mut handed = Vec::new();
+        let ways = [
+            (Waits::default(), true),
+            (
+                Waits {
+                    subtitles: Duration::from_millis(200),
+                    ..Waits::default()
+                },
+                false,
+            ),
+        ];
+        for (waits, chose) in ways {
+            let late = |path| films(path).reading_subtitle(1);
+            waiting_for_a_subtitle(late, waits, |playback, engine, until| {
+                if chose {
+                    playback.play_without_subtitles();
+                }
+                until(&|| loads(engine) > 0);
+                let past = std::time::Instant::now() + after_the_retry;
+                until(&|| std::time::Instant::now() > past);
+                let written = playback
+                    .now()
+                    .is_some_and(|c| c.subtitle_file.borrow().is_some());
+                handed.push((subtitles_handed(engine), written));
+            });
+        }
+        assert_eq!(
+            handed,
+            [(vec![None], false), (vec![None], false)],
+            "(subtitles handed, written) when chosen, when given up"
+        );
+    }
+
+    /// How long the stall tests take a start to have stalled.
+    const STALL: Duration = Duration::from_millis(200);
+
+    /// `item` from the server `serving` makes of a file, played through a
+    /// fake engine that says what `told` tells it (given a way to let time
+    /// pass on the main loop), its start taken as stalled after
+    /// [`STALL`]: how many readers the engine was handed a second on.
+    fn started_on_a_fake(
+        serving: impl FnOnce(PathBuf) -> MockPlayback,
+        item: Item,
+        told: impl FnOnce(&Rc<Playback>, &FakeEngine, &dyn Fn(Duration)),
+    ) -> usize {
+        started_on_a_fake_stalled_after(STALL, serving, item, told)
+    }
+
+    /// [`started_on_a_fake`], its start taken as stalled after `stall`.
+    fn started_on_a_fake_stalled_after(
+        stall: Duration,
+        serving: impl FnOnce(PathBuf) -> MockPlayback,
+        item: Item,
+        told: impl FnOnce(&Rc<Playback>, &FakeEngine, &dyn Fn(Duration)),
+    ) -> usize {
+        let waits = Waits {
+            start_stall: stall,
+            ..Waits::default()
+        };
+        let mut handed = 0;
+        on_a_fake_server_of(serving, item, waits, |playback, engine, until| {
+            assert!(until(&|| loads(engine) > 0), "the item was never loaded");
+            let pass = |time: Duration| {
+                let past = std::time::Instant::now() + time;
+                until(&|| std::time::Instant::now() > past);
+            };
+            told(playback, engine, &pass);
+            pass(Duration::from_secs(1));
+            handed = loads(engine);
+        });
+        handed
+    }
+
+    /// [`started_on_a_fake`] for a song.
+    fn song_started_on_a_fake(told: impl FnOnce(&FakeEngine)) -> usize {
+        let songs = |path| MockPlayback::new(Some(path), [song()]);
+        started_on_a_fake(songs, song(), |_, engine, _| told(engine))
+    }
+
+    /// [`started_on_a_fake`] for a film.
+    fn film_started_on_a_fake(told: impl FnOnce(&FakeEngine, &dyn Fn(Duration))) -> usize {
+        started_on_a_fake(films, film(), |_, engine, pass| told(engine, pass))
+    }
+
+    /// A reader of the fake's that has `ready_bytes` ready and `in_flight`
+    /// fetches out.
+    fn reading(ready_bytes: u64, in_flight: usize) -> reader::Status {
+        reader::Status {
+            ready_bytes,
+            ready: None,
+            target: None,
+            in_flight,
+            throughput: None,
+        }
+    }
+
+    /// A start slower than the stall's wait, still buffering on, is left
+    /// to start: over a slow link a direct play's first picture can take
+    /// longer, and it was thrown away and asked of the server again, as
+    /// slowly, then failed.
+    #[test]
+    fn a_slow_start_still_buffering_is_not_started_again() {
+        let handed = film_started_on_a_fake(|engine, pass| {
+            for percent in (10..=90).step_by(10) {
+                engine.tell(BackendEvent::Buffering(engine.load(), percent));
+                pass(STALL / 2);
+            }
+            engine.tell(BackendEvent::FirstFrame(engine.load()));
+        });
+        assert_eq!(handed, 1, "readers handed");
+    }
+
+    /// A start slower than the stall's wait whose reader still brings in
+    /// bytes is left to start.
+    #[test]
+    fn a_slow_start_whose_reader_still_reads_is_not_started_again() {
+        let handed = film_started_on_a_fake(|engine, pass| {
+            for block in 1..=8 {
+                engine.set_reader_status(reading(block * reader::BLOCK, 1));
+                pass(STALL / 2);
+            }
+            engine.tell(BackendEvent::FirstFrame(engine.load()));
+        });
+        assert_eq!(handed, 1, "readers handed");
+    }
+
+    /// A block still on its way over a slow link, none in yet, is a start
+    /// moving too, for a few waits: a block is 8 MiB.
+    #[test]
+    fn a_slow_start_waiting_on_its_first_block_is_not_started_again() {
+        let handed = film_started_on_a_fake(|engine, pass| {
+            engine.set_reader_status(reading(0, 1));
+            pass(STALL * 2);
+            engine.tell(BackendEvent::FirstFrame(engine.load()));
+        });
+        assert_eq!(handed, 1, "readers handed");
+    }
+
+    /// A start that stops moving is still a stall: once its buffering
+    /// and its reader stand still, it is started again.
+    #[test]
+    fn a_start_that_stops_moving_is_started_again() {
+        let handed = film_started_on_a_fake(|engine, pass| {
+            for percent in [10, 20, 30, 40] {
+                engine.tell(BackendEvent::Buffering(engine.load(), percent));
+                engine.set_reader_status(reading(percent as u64, 0));
+                pass(STALL / 2);
+            }
+        });
+        assert_eq!(handed, 2, "readers handed");
+    }
+
+    /// A start whose reader read ahead once and then stood still is
+    /// restarted one wait after, not a wait later: its first bytes are
+    /// not a start still on its way once they are in. A long wait, so a
+    /// busy main loop has room on both sides: the restart is due at
+    /// 1.2 s (moved at the first poll, a fifth of the wait in), a wait
+    /// later at 2.2 s, and the readers are counted at 1.7 s.
+    #[test]
+    fn a_stall_is_restarted_a_wait_after_the_start_last_moved() {
+        const WAIT: Duration = Duration::from_secs(1);
+        let mut by_then = 0;
+        started_on_a_fake_stalled_after(WAIT, films, film(), |_, engine, pass| {
+            engine.set_reader_status(reading(reader::BLOCK, 0));
+            pass(WAIT * 17 / 10);
+            by_then = loads(engine);
+        });
+        assert_eq!(by_then, 2, "readers handed a wait and seven tenths on");
+    }
+
+    /// A fetch that never comes back is no progress for good.
+    #[test]
+    fn a_start_whose_fetch_never_comes_back_is_started_again() {
+        let handed = film_started_on_a_fake(|engine, pass| {
+            engine.set_reader_status(reading(0, 1));
+            pass(STALL * (START_STALL_FETCH_WAITS + 1));
+        });
+        assert_eq!(handed, 2, "readers handed");
+    }
+
+    /// A film whose sound plays on with no picture yet has started: it
+    /// was started again, then failed, though it played.
+    #[test]
+    fn a_film_playing_on_before_its_first_picture_is_not_started_again() {
+        let handed = film_started_on_a_fake(|engine, _| {
+            engine.tell(BackendEvent::State(engine.load(), BackendState::Playing));
+            engine.tell(BackendEvent::Position(engine.load(), Duration::ZERO));
+            engine.tell(BackendEvent::Position(
+                engine.load(),
+                Duration::from_millis(100),
+            ));
+        });
+        assert_eq!(handed, 1, "readers handed");
+    }
+
+    /// An item whose restart after a stall played gets its one restart
+    /// again the next time it is started: it failed at once with "playback
+    /// did not start" when its start stalled once more later on.
+    #[test]
+    fn an_item_restarted_once_that_played_may_be_restarted_again_later() {
+        let mut failed = true;
+        let handed = started_on_a_fake(films, film(), |playback, engine, pass| {
+            let until_loads = |n| {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while loads(engine) < n && std::time::Instant::now() < deadline {
+                    pass(Duration::from_millis(1));
+                }
+                assert!(
+                    loads(engine) >= n,
+                    "never {n} readers: {:?}",
+                    engine.calls()
+                );
+            };
+            until_loads(2);
+            engine.tell(BackendEvent::FirstFrame(engine.load()));
+            // The viewer starts it again by hand.
+            playback.play_context_at(0);
+            until_loads(3);
+            // It stalls again: started again, not failed.
+            until_loads(4);
+            failed = playback.has_failed();
+            engine.tell(BackendEvent::FirstFrame(engine.load()));
+        });
+        assert_eq!((handed, failed), (4, false), "(readers handed, failed)");
+    }
+
+    /// What the stalled load says while its item is asked of the server
+    /// again is not the new start's: the stall stops it first, as a step
+    /// to another item does. Its late error failed the new start, whose
+    /// answer was then dropped, and the one retry never opened.
+    #[test]
+    fn a_stalled_loads_late_error_does_not_fail_its_restart() {
+        let handed = started_on_a_fake(films, film(), |playback, engine, pass| {
+            let stalled = playback.now().expect("a film playing");
+            let restarted = || {
+                playback
+                    .now()
+                    .is_some_and(|now| !Rc::ptr_eq(&now, &stalled))
+            };
+            while !restarted() {
+                pass(Duration::from_millis(1));
+            }
+            engine.tell(BackendEvent::Error(
+                engine.load(),
+                engine::BackendError::media("the stalled pipeline gave up"),
+            ));
+        });
+        assert_eq!(handed, 2, "readers handed");
+    }
+
+    /// A song whose start stalls (GStreamer 1.28.8's uridecodebin3 race
+    /// now and then stops one before it plays, with no error) is started
+    /// again, once: it has no first picture to wait for, so its position
+    /// not moving is the sign.
+    #[test]
+    fn a_song_that_never_plays_on_is_started_again_once() {
+        let handed = song_started_on_a_fake(|engine| {
+            // Playing, says the engine, but at the start still.
+            engine.tell(BackendEvent::State(engine.load(), BackendState::Playing));
+            engine.tell(BackendEvent::Position(engine.load(), Duration::ZERO));
+        });
+        assert_eq!(handed, 2, "readers handed");
+    }
+
+    /// A song that plays on is left to play.
+    #[test]
+    fn a_song_that_plays_on_is_not_started_again() {
+        let handed = song_started_on_a_fake(|engine| {
+            engine.tell(BackendEvent::State(engine.load(), BackendState::Playing));
+            engine.tell(BackendEvent::Position(engine.load(), Duration::ZERO));
+            engine.tell(BackendEvent::Position(
+                engine.load(),
+                Duration::from_millis(100),
+            ));
+        });
+        assert_eq!(handed, 1, "readers handed");
+    }
+
+    /// A subtitle that fails again before the reload for its first failure
+    /// has sought back reloads from where the viewer was. It reloaded from
+    /// that reload's first positions, the start of the file: Clapper tells
+    /// a position as each load starts, and on nimble an episode went back
+    /// to its beginning as a subtitle was switched.
+    #[test]
+    fn a_subtitle_failing_again_before_the_resume_lands_keeps_the_place() {
+        on_a_fake_server(|playback, engine, until| {
+            let at = Duration::from_secs(5);
+            engine.tell(BackendEvent::State(engine.load(), BackendState::Playing));
+            engine.tell(BackendEvent::Position(engine.load(), at));
+            assert!(until(&|| playback.position() == at), "never at {at:?}");
+            playback.subtitle_failed("not-linked");
+            // The reload's own first position, before its resume seek.
+            engine.tell(BackendEvent::Position(engine.load(), Duration::ZERO));
+            playback.subtitle_failed("not-linked");
+            engine.tell(BackendEvent::Duration(
+                engine.load(),
+                Some(Duration::from_secs(60)),
+            ));
+            engine.tell(BackendEvent::State(engine.load(), BackendState::Paused));
+            let seeks: Vec<Duration> = engine
+                .calls()
+                .into_iter()
+                .filter_map(|c| match c {
+                    FakeCall::Seek(to) => Some(to),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(seeks.last(), Some(&at), "sought {seeks:?}");
+        });
+    }
+
+    /// An audio track picked from the menu is told to the views, which
+    /// name what plays: the streams stay the same, so no media info says
+    /// it, and the diagnostics kept naming the first audio track.
+    #[test]
+    fn an_audio_track_picked_from_the_menu_is_told() {
+        on_a_fake(|playback, engine| {
+            let info = listing(engine.load(), 2);
+            engine.tell(BackendEvent::MediaInfo(info.clone()));
+            let told = Rc::new(Cell::new(0));
+            {
+                let told = told.clone();
+                playback.subscribe(move |change| {
+                    if let Change::AudioPicked = change {
+                        told.set(told.get() + 1);
+                    }
+                    true
+                });
+            }
+            let picker: &dyn crate::tracks::Picker = &**playback;
+            picker.select_audio(&info, 1).unwrap();
+            assert_eq!(
+                (told.get(), playback.current_audio()),
+                (1, Some(info.audio[1].id.clone()))
+            );
+        });
+    }
+
+    /// A pick from the menu of the item before (still attached until the
+    /// next one's streams are listed) is refused: its positions are of
+    /// another file, and the engine is told nothing.
+    #[test]
+    fn a_pick_from_the_last_items_menu_is_refused() {
+        let items = vec![film(), second_film()];
+        on_a_fake_server_queued(films, items, Waits::default(), |playback, engine, until| {
+            assert!(until(&|| loads(engine) == 1), "the first film never loaded");
+            let before = listing(engine.load(), 2);
+            engine.tell(BackendEvent::MediaInfo(before.clone()));
+            playback.next();
+            assert!(until(&|| loads(engine) == 2), "the next film never loaded");
+            let picker: &dyn crate::tracks::Picker = &**playback;
+            let picked = picker.select_audio(&before, 1);
+            let told = engine.calls().contains(&FakeCall::Audio(1));
+            assert_eq!((picked.is_err(), told), (true, false));
+        });
+    }
+
+    /// A pick the engine refuses after it returned (SpoolframeGst's on its
+    /// commands' thread, mpv's in its reply) is told as a failed pick, and
+    /// the menu shows what shows: the subtitle said on stayed on, with
+    /// none drawn, and nothing was said.
+    #[test]
+    fn a_pick_refused_later_is_told_and_the_menu_follows() {
+        on_a_fake(|playback, engine| {
+            let failures = track_failures(playback);
+            playback.subtitles_on.set(true);
+            engine.tell(BackendEvent::PickRefused(
+                engine.load(),
+                engine::Refused::Subtitle { shown: false },
+            ));
+            engine.tell(BackendEvent::PickRefused(
+                engine.load(),
+                engine::Refused::Audio,
+            ));
+            assert_eq!(
+                (playback.subtitles_on.get(), failures.borrow().clone()),
+                (
+                    false,
+                    vec![SUBTITLES_FAILED.to_owned(), AUDIO_FAILED.to_owned()]
+                ),
+                "(subtitles shown, said)"
+            );
+        });
+    }
+
+    /// The tracks asked for are picked once the backend lists them, by
+    /// their place, and not before: an engine lists streams as they turn
+    /// up, and a pick before was refused ("Couldn't switch the audio
+    /// track").
+    #[test]
+    fn a_downloads_tracks_are_picked_once_the_backend_lists_them() {
+        let selection = Selection {
+            audio: Some(1),
+            subtitle: None,
+        };
+        on_a_fake_with(Some(selection), |_, engine| {
+            let picks = || {
+                engine
+                    .calls()
+                    .into_iter()
+                    .filter(|c| matches!(c, FakeCall::Audio(_) | FakeCall::Subtitle(_)))
+                    .collect::<Vec<_>>()
+            };
+            engine.tell(BackendEvent::MediaInfo(listing(engine.load(), 1)));
+            let early = picks();
+            engine.tell(BackendEvent::MediaInfo(listing(engine.load(), 2)));
+            assert_eq!(
+                (early, picks()),
+                (vec![], vec![FakeCall::Audio(1), FakeCall::Subtitle(None)])
+            );
+        });
+    }
+
+    /// The play button plays and pauses through the backend by what the
+    /// backend says it does, not by what was last asked.
+    #[test]
+    fn the_controls_drive_the_backend_by_its_state() {
+        on_a_fake(|playback, engine| {
+            engine.tell(BackendEvent::State(engine.load(), BackendState::Playing));
+            let playing = playback.is_playing();
+            playback.toggle();
+            engine.tell(BackendEvent::State(engine.load(), BackendState::Paused));
+            assert_eq!(
+                (
+                    playing,
+                    playback.is_playing(),
+                    engine.calls().last().cloned()
+                ),
+                (true, false, Some(FakeCall::Pause))
+            );
+        });
+    }
+
+    /// A view made mid-play hears the engine's volume and mute at once.
+    #[test]
+    fn a_late_view_hears_the_volume_and_the_mute() {
+        on_a_fake(|playback, _| {
+            playback.set_volume(0.4);
+            playback.set_muted(true);
+            let heard = Rc::new(RefCell::new((None, None)));
+            let kept = heard.clone();
+            playback.subscribe(move |change| {
+                match change {
+                    Change::Volume(v) => kept.borrow_mut().0 = Some(*v),
+                    Change::Muted(m) => kept.borrow_mut().1 = Some(*m),
+                    _ => {}
+                }
+                true
+            });
+            assert_eq!(*heard.borrow(), (Some(0.4), Some(true)));
+        });
+    }
+
+    /// The server's admin stopping the playback and the session ending
+    /// reach the views as themselves, from whichever engine reads.
+    #[test]
+    fn a_readers_notices_reach_the_views() {
+        on_a_fake(|playback, engine| {
+            let said = Rc::new(RefCell::new(Vec::new()));
+            let kept = said.clone();
+            playback.subscribe(move |change| {
+                match change {
+                    Change::Stopped => kept.borrow_mut().push("stopped"),
+                    Change::SignedOut => kept.borrow_mut().push("signed out"),
+                    _ => {}
+                }
+                true
+            });
+            engine.tell(BackendEvent::Source(engine.load(), SourceNotice::Stopped));
+            engine.tell(BackendEvent::Source(engine.load(), SourceNotice::SignedOut));
+            assert_eq!(*said.borrow(), ["stopped", "signed out"]);
+        });
+    }
+
+    /// The media's error fails the item; a retired load's does not.
+    #[test]
+    fn only_the_current_loads_error_fails_the_item() {
+        on_a_fake(|playback, engine| {
+            let error = |load| {
+                BackendEvent::Error(load, engine::BackendError::media("the file is damaged"))
+            };
+            engine.tell(error(engine::LoadId::default()));
+            let retired = playback.has_failed();
+            engine.tell(error(engine.load()));
+            assert_eq!((retired, playback.has_failed()), (false, true));
+        });
+    }
+
+    /// The film on a mock server that reads its subtitle as text (so it
+    /// comes as a file), resumed at 2 s on a fake that says whether its
+    /// subtitle needs video to flow: the fake's calls from its first load
+    /// on, once the length is told and the film has been listed.
+    fn resumed_with_a_subtitle_on_a_fake(subtitle_needs_flow: bool) -> Vec<FakeCall> {
+        resumed_with_a_subtitle_on_a_fake_then(subtitle_needs_flow, |_, _, _| {})
+    }
+
+    /// [`resumed_with_a_subtitle_on_a_fake`], with `then` called once the
+    /// film has been listed, before its calls are read.
+    fn resumed_with_a_subtitle_on_a_fake_then(
+        subtitle_needs_flow: bool,
+        then: impl FnOnce(&Rc<Playback>, &FakeEngine, &glib::MainContext),
+    ) -> Vec<FakeCall> {
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                // Never read: the fake opens nothing. The server sizes it.
+                let dir = TestDir::new_blocking("spoolframe-fake-resume");
+                let path = dir.join("film.mkv");
+                std::fs::write(&path, [0_u8; 4096]).unwrap();
+                let server: Arc<dyn Session> = Arc::new(films(path).reading_subtitle(0));
+                let backend = FakeBackend::new();
+                let engine = backend.engine();
+                engine.set_capabilities(engine::BackendCapabilities {
+                    subtitle_needs_flow,
+                    ..Default::default()
+                });
+                let queue = Queue::new(vec![film(), second_film()], 0, None, Vec::new());
+                let start = Start {
+                    from: Some(Duration::from_secs(2)),
+                    selection: None,
+                    tracks: None,
+                    quality: Default::default(),
+                    display: None,
+                };
+                let playback = Playback::build_on(
+                    Box::new(backend),
+                    Some(server),
+                    None,
+                    queue,
+                    start,
+                    true,
+                    None,
+                );
+                let loaded = || {
+                    engine
+                        .calls()
+                        .iter()
+                        .any(|c| matches!(c, FakeCall::Load(..)))
+                };
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !loaded() && std::time::Instant::now() < deadline {
+                    context.iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                tell_listed_with_a_subtitle(&engine);
+                while context.iteration(false) {}
+                then(&playback, &engine, &context);
+                let calls = engine.calls();
+                let first = calls
+                    .iter()
+                    .position(|c| matches!(c, FakeCall::Load(..)))
+                    .expect("the film was never loaded");
+                playback.stop();
+                calls[first..].to_vec()
+            })
+            .unwrap()
+    }
+
+    /// An engine that draws a subtitle wherever it starts opens the resume
+    /// there with its subtitle, and the resume seeks paused, then plays:
+    /// no muted play from the film's start first.
+    #[test]
+    fn a_resume_opens_where_it_resumes_with_its_subtitle_when_it_needs_no_flow() {
+        let calls = resumed_with_a_subtitle_on_a_fake(false);
+        let seek = calls
+            .iter()
+            .position(|c| *c == FakeCall::Seek(Duration::from_secs(2)));
+        let first_play = calls.iter().position(|c| *c == FakeCall::Play);
+        assert!(
+            matches!(
+                &calls[0],
+                FakeCall::Load(_, MediaKind::Video, Some(_), Some(at)) if *at == Duration::from_secs(2)
+            ) && !calls.contains(&FakeCall::Muted(true))
+                && seek.is_some()
+                && seek < first_play,
+            "{calls:?}"
+        );
+    }
+
+    /// On an engine that takes a subtitle only while video flows, the
+    /// resume still plays muted before it seeks (the GStreamer engines).
+    #[test]
+    fn a_resume_plays_muted_first_where_its_subtitle_needs_flow() {
+        let calls = resumed_with_a_subtitle_on_a_fake(true);
+        let muted = calls.iter().position(|c| *c == FakeCall::Muted(true));
+        let first_play = calls.iter().position(|c| *c == FakeCall::Play);
+        assert!(
+            muted.is_some()
+                && first_play.is_some()
+                && !calls.contains(&FakeCall::Seek(Duration::from_secs(2))),
+            "{calls:?}"
+        );
+    }
+
+    /// A resume that plays muted until its subtitle is drawn gives the
+    /// mute back when its item is left before that: the next item does
+    /// not play silent.
+    #[test]
+    fn a_resume_left_while_it_waits_for_its_subtitle_gives_the_mute_back() {
+        let calls = resumed_with_a_subtitle_on_a_fake_then(true, |playback, _, context| {
+            playback.next();
+            past_the_subtitle_wait(context);
+        });
+        assert_eq!(last_mute(&calls), Some(false), "{calls:?}");
+    }
+
+    /// The user's mute during a resume's wait for its subtitle stands once
+    /// the wait ends.
+    #[test]
+    fn a_mute_chosen_while_a_resume_waits_for_its_subtitle_stands() {
+        let calls = resumed_with_a_subtitle_on_a_fake_then(true, |playback, _, context| {
+            playback.set_muted(true);
+            past_the_subtitle_wait(context);
+        });
+        assert_eq!(last_mute(&calls), Some(true), "{calls:?}");
+    }
+
+    /// A new reader of the item while its resume waits for the subtitle
+    /// (the engine stopped on an error of its own) plays muted for its
+    /// own subtitle: it does not sit paused on the last reader's wait.
+    #[test]
+    fn a_new_reader_while_a_resume_waits_for_its_subtitle_waits_for_its_own() {
+        let calls = resumed_with_a_subtitle_on_a_fake_then(true, |playback, engine, context| {
+            assert!(playback.read_anew(Duration::from_secs(2)));
+            while context.iteration(false) {}
+            tell_listed_with_a_subtitle(engine);
+            while context.iteration(false) {}
+        });
+        let reload = calls
+            .iter()
+            .rposition(|c| matches!(c, FakeCall::Load(..)))
+            .unwrap();
+        assert!(
+            reload > 0 && calls[reload..].contains(&FakeCall::Play),
+            "{calls:?}"
+        );
+    }
+
+    /// The last reader's wait for the subtitle, ending while the new
+    /// reader's goes on, leaves the new one muted, and it does not seek.
+    #[test]
+    fn the_last_readers_subtitle_wait_leaves_the_new_ones_mute_and_place() {
+        let calls = resumed_with_a_subtitle_on_a_fake_then(true, |playback, engine, context| {
+            // Most of the first wait gone before the new reader comes.
+            let late = std::time::Instant::now() + SUBTITLE_DRAWN_WAIT - Duration::from_millis(500);
+            while std::time::Instant::now() < late {
+                context.iteration(false);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(playback.read_anew(Duration::from_secs(2)));
+            while context.iteration(false) {}
+            tell_listed_with_a_subtitle(engine);
+            // Past the first wait's end, not the second's.
+            let past = std::time::Instant::now() + Duration::from_millis(1500);
+            while std::time::Instant::now() < past {
+                context.iteration(false);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let reload = calls
+            .iter()
+            .rposition(|c| matches!(c, FakeCall::Load(..)))
+            .unwrap();
+        let after = &calls[reload..];
+        assert_eq!(
+            (
+                last_mute(&calls),
+                after.contains(&FakeCall::Seek(Duration::from_secs(2)))
+            ),
+            (Some(true), false),
+            "{calls:?}"
+        );
+    }
+
+    /// The fake engine lists the film with its external subtitle, and its
+    /// length, for its load now.
+    fn tell_listed_with_a_subtitle(engine: &FakeEngine) {
+        let mut info = listing(engine.load(), 1);
+        info.subtitles.push(engine::SubtitleTrack {
+            id: TrackId("file".into()),
+            language: None,
+            codec: None,
+        });
+        engine.tell(BackendEvent::MediaInfo(info));
+        engine.tell(BackendEvent::Duration(
+            engine.load(),
+            Some(Duration::from_secs(6)),
+        ));
+    }
+
+    /// Runs `context` until [`SUBTITLE_DRAWN_WAIT`] (and a little) passes.
+    fn past_the_subtitle_wait(context: &glib::MainContext) {
+        let past = std::time::Instant::now() + SUBTITLE_DRAWN_WAIT + Duration::from_millis(500);
+        while std::time::Instant::now() < past {
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The last mute the engine was told.
+    fn last_mute(calls: &[FakeCall]) -> Option<bool> {
+        calls.iter().rev().find_map(|c| match c {
+            FakeCall::Muted(m) => Some(*m),
+            _ => None,
+        })
+    }
+
     /// The film every film test plays, two hours long in the catalog.
     fn film() -> Item {
         let Item::Movie(movie) = mock::movie("1", "Arrival") else {
@@ -5739,4 +7752,91 @@ mod tests {
         })
         .unwrap()
     }
+
+    /// The controller's display tests that hold for any engine, again on
+    /// Clapper: the reader's spoolframe:// URI, the reader's notices, the
+    /// converted restarts, the external subtitle and the resume's wait for
+    /// it, the watchdog and music, through Clapper's player. Each runs on
+    /// a thread of its own, played through Clapper there only.
+    #[cfg(feature = "clapper")]
+    macro_rules! through_clapper {
+        ($($name:ident => $test:ident),* $(,)?) => {$(
+            #[test]
+            #[ignore = "needs a display for gtk4paintablesink"]
+            fn $name() {
+                engine::choose_for_this_test(engine::Engine::Clapper);
+                $test();
+            }
+        )*};
+    }
+
+    #[cfg(feature = "clapper")]
+    through_clapper!(
+        playback_on_a_mock_server_through_clapper => playback_on_a_mock_server,
+        a_music_playlist_ends_through_clapper => a_music_playlist_goes_on_to_the_servers_next_entry_then_ends,
+        a_subtitle_ready_at_the_start_through_clapper => a_subtitle_ready_at_the_start_is_in_the_first_load,
+        a_resume_seeks_once_its_subtitle_is_drawn_through_clapper => a_resume_seeks_once_its_subtitle_is_drawn,
+        the_next_film_starts_at_its_start_through_clapper => the_next_film_starts_at_its_start_though_its_subtitle_is_ready_at_once,
+        a_subtitle_failing_once_through_clapper => a_subtitle_failing_once_plays_on_with_it_and_twice_says_so_once,
+        a_subtitle_chosen_mid_play_through_clapper => a_subtitle_chosen_mid_play_shows_from_the_converted_output,
+        a_carried_subtitle_through_clapper => a_carried_subtitle_is_named_as_the_server_names_it_and_a_pick_shows_it,
+        the_menu_offers_a_track_the_stream_lacks_through_clapper => the_menu_offers_a_track_the_stream_lacks_and_shows_it,
+        the_external_subtitle_shows_beside_the_files_own_subtitles_through_clapper => the_external_subtitle_shows_beside_the_files_own_subtitles,
+    );
+
+    /// The external-subtitle display tests on SpoolframeGst, which is no
+    /// longer the default engine where Clapper is built: its loads after
+    /// the first (a reload for a failed subtitle, the next film) open
+    /// from a READY playbin3, where its subtitle once went missing.
+    #[cfg(any(feature = "clapper", feature = "mpv"))]
+    macro_rules! through_spoolframe_gst {
+        ($($name:ident => $test:ident),* $(,)?) => {$(
+            #[test]
+            #[ignore = "needs a display for gtk4paintablesink"]
+            fn $name() {
+                engine::choose_for_this_test(engine::Engine::SpoolframeGst);
+                $test();
+            }
+        )*};
+    }
+
+    #[cfg(any(feature = "clapper", feature = "mpv"))]
+    through_spoolframe_gst!(
+        a_subtitle_ready_at_the_start_through_spoolframe_gst => a_subtitle_ready_at_the_start_is_in_the_first_load,
+        a_resume_seeks_once_its_subtitle_is_drawn_through_spoolframe_gst => a_resume_seeks_once_its_subtitle_is_drawn,
+        the_next_film_starts_at_its_start_through_spoolframe_gst => the_next_film_starts_at_its_start_though_its_subtitle_is_ready_at_once,
+        a_subtitle_failing_once_through_spoolframe_gst => a_subtitle_failing_once_plays_on_with_it_and_twice_says_so_once,
+        the_external_subtitle_shows_beside_the_files_own_subtitles_through_spoolframe_gst => the_external_subtitle_shows_beside_the_files_own_subtitles,
+    );
+
+    /// The same display tests on mpv, which reads the reader through its
+    /// own stream protocol, takes the subtitle with the file and draws
+    /// it wherever it starts (no resume played first: see
+    /// `resume_plays_first`). GStreamer is started for the clips the
+    /// tests write; mpv plays them without it.
+    #[cfg(feature = "mpv")]
+    macro_rules! through_mpv {
+        ($($name:ident => $test:ident),* $(,)?) => {$(
+            #[test]
+            #[ignore = "needs a display for the paintable"]
+            fn $name() {
+                engine::choose_for_this_test(engine::Engine::Mpv);
+                gst::init().unwrap();
+                $test();
+            }
+        )*};
+    }
+
+    #[cfg(feature = "mpv")]
+    through_mpv!(
+        playback_on_a_mock_server_through_mpv => playback_on_a_mock_server,
+        a_music_playlist_ends_through_mpv => a_music_playlist_goes_on_to_the_servers_next_entry_then_ends,
+        a_subtitle_ready_at_the_start_through_mpv => a_subtitle_ready_at_the_start_is_in_the_first_load,
+        a_resume_seeks_once_its_subtitle_is_drawn_through_mpv => a_resume_seeks_once_its_subtitle_is_drawn,
+        the_next_film_starts_at_its_start_through_mpv => the_next_film_starts_at_its_start_though_its_subtitle_is_ready_at_once,
+        a_subtitle_failing_once_through_mpv => a_subtitle_failing_once_plays_on_with_it_and_twice_says_so_once,
+        a_subtitle_chosen_mid_play_through_mpv => a_subtitle_chosen_mid_play_shows_from_the_converted_output,
+        a_carried_subtitle_through_mpv => a_carried_subtitle_is_named_as_the_server_names_it_and_a_pick_shows_it,
+        the_menu_offers_a_track_the_stream_lacks_through_mpv => the_menu_offers_a_track_the_stream_lacks_and_shows_it,
+    );
 }

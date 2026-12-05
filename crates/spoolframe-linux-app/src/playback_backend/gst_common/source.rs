@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use gst::glib;
 use gst::prelude::*;
@@ -19,6 +20,8 @@ use gst::subclass::prelude::*;
 use gst_base::prelude::*;
 use gst_base::subclass::prelude::*;
 use spoolframe_linux_core::reader::{ByteSource, ReadError};
+
+use crate::playback_backend::SourceNotice;
 
 /// The details of the error a read posts when the server's admin stopped
 /// the playback (P3-15). GstPlay passes an element's error on in its own
@@ -42,6 +45,37 @@ pub const REPLANNED: &str = "spoolframe-playback-replanned";
 /// Where the resumed playback starts, in milliseconds (a `u64`).
 pub const RESUMED_AT: &str = "at-ms";
 
+/// The details a read's error carries for `notice`: its name, and for a
+/// resume where it starts.
+fn marked(notice: SourceNotice) -> gst::Structure {
+    let name = match notice {
+        SourceNotice::Stopped => STOPPED,
+        SourceNotice::SignedOut => SIGNED_OUT,
+        SourceNotice::Resumed(_) => RESUMED,
+        SourceNotice::Replanned => REPLANNED,
+    };
+    let mut details = gst::Structure::new_empty(name);
+    if let SourceNotice::Resumed(at) = notice {
+        details.set(
+            RESUMED_AT,
+            u64::try_from(at.as_millis()).unwrap_or(u64::MAX),
+        );
+    }
+    details
+}
+
+/// The notice an error's details named `name` (and, for a resume, where
+/// it starts) mark it as; `None` for any other error.
+pub fn notice(name: &str, at: Option<Duration>) -> Option<SourceNotice> {
+    match (name, at) {
+        (STOPPED, _) => Some(SourceNotice::Stopped),
+        (SIGNED_OUT, _) => Some(SourceNotice::SignedOut),
+        (RESUMED, Some(at)) => Some(SourceNotice::Resumed(at)),
+        (REPLANNED, _) => Some(SourceNotice::Replanned),
+        _ => None,
+    }
+}
+
 const SCHEME: &str = "spoolframe";
 
 /// Published readers, by the number in their URI.
@@ -53,6 +87,8 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 /// dropped; an element already reading keeps its own reference.
 pub struct Published {
     id: u64,
+    /// Its URI, formed once: compared on every message heard of it.
+    uri: String,
     reader: Arc<Retirable>,
 }
 
@@ -73,7 +109,11 @@ impl Published {
         });
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         readers().insert(id, reader.clone());
-        Self { id, reader }
+        Self {
+            id,
+            uri: format!("{SCHEME}://media/{id}"),
+            reader,
+        }
     }
 
     /// The reader, for its read-ahead status.
@@ -92,7 +132,12 @@ impl Published {
     }
 
     pub fn uri(&self) -> String {
-        format!("{SCHEME}://media/{}", self.id)
+        self.uri.clone()
+    }
+
+    /// Whether what came from `uri` is this reader's, not yet retired.
+    pub fn reads(&self, uri: &str) -> bool {
+        !self.retired() && self.uri == uri
     }
 }
 
@@ -134,6 +179,18 @@ impl Drop for Published {
     fn drop(&mut self) {
         readers().remove(&self.id);
     }
+}
+
+/// The reader published at `uri`, for an engine that reads it by itself
+/// (mpv's stream callbacks); none once it is unpublished.
+#[cfg(feature = "mpv")]
+pub fn find(uri: &str) -> Option<Arc<dyn ByteSource>> {
+    let id = uri
+        .strip_prefix(&format!("{SCHEME}://media/"))?
+        .parse::<u64>()
+        .ok()?;
+    let reader: Arc<dyn ByteSource> = readers().get(&id)?.clone();
+    Some(reader)
 }
 
 fn readers() -> std::sync::MutexGuard<'static, HashMap<u64, Arc<Retirable>>> {
@@ -275,54 +332,32 @@ mod imp {
             let bytes = match reader.read_reporting(offset, length.into(), &mut buffering) {
                 Ok(bytes) => bytes,
                 Err(ReadError::Flushing) => return Err(gst::FlowError::Flushing),
-                // An admin stopped it (P3-15): its own code, so the player
-                // closes instead of offering it again.
-                Err(ReadError::Backend(spoolframe_client_sdk::SdkError::PlaybackStopped)) => {
-                    gst::element_imp_error!(
-                        self,
-                        gst::ResourceError::NotAuthorized,
-                        ["the playback was stopped on the server"],
-                        details: gst::Structure::new_empty(STOPPED)
-                    );
-                    return Err(gst::FlowError::Error);
-                }
-                Err(ReadError::Backend(spoolframe_client_sdk::SdkError::SignInRequired)) => {
-                    gst::element_imp_error!(
-                        self,
-                        gst::ResourceError::NotAuthorized,
-                        ["the session ended; sign in again"],
-                        details: gst::Structure::new_empty(SIGNED_OUT)
-                    );
-                    return Err(gst::FlowError::Error);
-                }
-                Err(ReadError::Backend(spoolframe_client_sdk::SdkError::PlaybackResumed {
-                    at,
-                })) => {
-                    let at_ms = u64::try_from(at.as_millis()).unwrap_or(u64::MAX);
-                    gst::element_imp_error!(
-                        self,
-                        gst::ResourceError::Read,
-                        ["the playback was started again"],
-                        details: gst::Structure::builder(RESUMED)
-                            .field(RESUMED_AT, at_ms)
-                            .build()
-                    );
-                    return Err(gst::FlowError::Error);
-                }
-                Err(ReadError::Backend(
-                    spoolframe_client_sdk::SdkError::PlaybackRestarted { .. }
-                    | spoolframe_client_sdk::SdkError::Replanned,
-                )) => {
-                    gst::element_imp_error!(
-                        self,
-                        gst::ResourceError::Read,
-                        ["the playback was planned again"],
-                        details: gst::Structure::new_empty(REPLANNED)
-                    );
-                    return Err(gst::FlowError::Error);
-                }
                 Err(ReadError::Backend(e)) => {
-                    gst::element_imp_error!(self, gst::ResourceError::Read, ["{e}"]);
+                    match SourceNotice::of(&e) {
+                        // An admin stopped it (P3-15) or the session
+                        // ended: their own code, so the player closes
+                        // instead of offering it again.
+                        Some(notice) => {
+                            let (code, text) = match notice {
+                                SourceNotice::Stopped => (
+                                    gst::ResourceError::NotAuthorized,
+                                    "the playback was stopped on the server",
+                                ),
+                                SourceNotice::SignedOut => (
+                                    gst::ResourceError::NotAuthorized,
+                                    "the session ended; sign in again",
+                                ),
+                                SourceNotice::Resumed(_) => {
+                                    (gst::ResourceError::Read, "the playback was started again")
+                                }
+                                SourceNotice::Replanned => {
+                                    (gst::ResourceError::Read, "the playback was planned again")
+                                }
+                            };
+                            gst::element_imp_error!(self, code, ["{text}"], details: marked(notice));
+                        }
+                        None => gst::element_imp_error!(self, gst::ResourceError::Read, ["{e}"]),
+                    }
                     return Err(gst::FlowError::Error);
                 }
             };
@@ -447,6 +482,41 @@ pub(crate) mod tests {
         ));
     }
 
+    /// A reader reads its own URI until retired, and never another's.
+    #[test]
+    fn a_reader_reads_its_own_uri_until_retired() {
+        let dir = TestDir::new_blocking("spoolframe-reads-uri");
+        let path = dir.join("media");
+        std::fs::write(&path, [0_u8; 10]).unwrap();
+        let (one, other) = (published(path.clone()), published(path));
+        let before = (one.reads(&one.uri()), one.reads(&other.uri()));
+        one.retire();
+        assert_eq!(
+            (before, one.reads(&one.uri())),
+            ((true, false), false),
+            "((its own, another's), its own once retired)"
+        );
+    }
+
+    /// What the reader marks an error with reads back as the same notice,
+    /// as the engines read it off the bus.
+    #[test]
+    fn a_marked_notice_reads_back_as_itself() {
+        gst::init().unwrap();
+        let notices = [
+            SourceNotice::Stopped,
+            SourceNotice::SignedOut,
+            SourceNotice::Resumed(Duration::from_millis(7250)),
+            SourceNotice::Replanned,
+        ];
+        let read = notices.map(|n| {
+            let details = marked(n);
+            let at = details.get::<u64>(RESUMED_AT).ok();
+            notice(details.name(), at.map(Duration::from_millis))
+        });
+        assert_eq!(read, notices.map(Some));
+    }
+
     #[test]
     fn playbin_plays_a_spoolframe_uri_to_the_end() {
         gst::init().unwrap();
@@ -561,7 +631,10 @@ pub(crate) mod tests {
             name: "spoolframe-linux playbin test".into(),
             client_name: "spoolframe-linux".into(),
             client_version: env!("CARGO_PKG_VERSION").into(),
-            capabilities: crate::capabilities::capabilities(false),
+            capabilities: crate::capabilities::capabilities(
+                crate::playback_backend::Engine::SpoolframeGst,
+                false,
+            ),
         };
         let client = runtime
             .block_on(sdk::Client::open(

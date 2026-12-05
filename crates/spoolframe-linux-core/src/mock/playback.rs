@@ -92,6 +92,8 @@ pub struct MockPlayback {
     subtitle_asks: AtomicU32,
     /// A subtitle asked for is copied into the converted output.
     copying_subtitle: bool,
+    /// The SRT `read_subtitle` answers, if not the one cue it has.
+    subtitle_text: Option<String>,
     previews: PreviewsAnswer,
     preview_asks: AtomicU32,
     next_handle: AtomicU64,
@@ -142,6 +144,7 @@ impl MockPlayback {
             reading_subtitle: None,
             subtitle_asks: AtomicU32::new(0),
             copying_subtitle: false,
+            subtitle_text: None,
             previews: PreviewsAnswer::None,
             preview_asks: AtomicU32::new(0),
             next_handle: AtomicU64::new(1),
@@ -199,6 +202,13 @@ impl MockPlayback {
     /// A subtitle asked for is copied into the converted output.
     pub fn copying_subtitle(mut self) -> Self {
         self.copying_subtitle = true;
+        self
+    }
+
+    /// The subtitle read as text is `srt`, not the one cue from 1 s to
+    /// 5 s it otherwise has.
+    pub fn with_subtitle_text(mut self, srt: String) -> Self {
+        self.subtitle_text = Some(srt);
         self
     }
 
@@ -708,7 +718,10 @@ impl Session for MockPlayback {
             {
                 return Err(BackendError::SubtitleNotReady(50));
             }
-            let srt = "1\n00:00:01,000 --> 00:00:05,000\nA subtitle from the mock server.\n";
+            let srt = self
+                .subtitle_text
+                .as_deref()
+                .unwrap_or("1\n00:00:01,000 --> 00:00:05,000\nA subtitle from the mock server.\n");
             Ok((SubtitleFormat::Srt, srt.as_bytes().to_vec()))
         })
     }

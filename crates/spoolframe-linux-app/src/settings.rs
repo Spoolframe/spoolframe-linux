@@ -28,6 +28,8 @@ const QUALITY: &str = "quality";
 const SHOW_HDR: &str = "show-hdr";
 const PLAYBACK: &str = "playback";
 const SKIP_INTROS: &str = "skip-intros";
+/// The playback engine, by its name ([`crate::playback_backend::Engine`]).
+const ENGINE: &str = "engine";
 const DIAGNOSTICS: &str = "show-diagnostics";
 const LIBRARY: &str = "library";
 const PAGE_SIZE: &str = "page-size";
@@ -185,6 +187,18 @@ impl Settings {
     pub fn set_show_hdr(&mut self, on: bool) {
         self.file.set_boolean(STREAMING, SHOW_HDR, on);
         self.save();
+    }
+
+    /// The engine that plays music and video alike; the build's default
+    /// ([`crate::playback_backend::Engine::default`], Clapper when built
+    /// in) unless the file names another. One this build lacks is an
+    /// error to show, not another engine in its place. Read at startup: a
+    /// change takes a restart.
+    pub fn engine(&self) -> anyhow::Result<crate::playback_backend::Engine> {
+        match self.file.string(PLAYBACK, ENGINE) {
+            Ok(name) => crate::playback_backend::Engine::from_name(&name),
+            Err(_) => Ok(Default::default()),
+        }
     }
 
     /// Whether intros are skipped without asking (P2-10); off by default.
@@ -363,6 +377,65 @@ mod tests {
         assert_eq!(
             (defaults, (kept.page_size(), kept.texture_cache_mib())),
             ((100, 192), (250, 256))
+        );
+    }
+
+    /// Clapper plays when the file names no engine, in a build that has
+    /// it; one named is kept, SpoolframeGst included.
+    #[cfg(feature = "clapper")]
+    #[test]
+    fn the_engine_is_clapper_until_the_file_names_one() {
+        use crate::playback_backend::Engine;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        let unset = Settings::at(&path).engine().unwrap();
+        std::fs::write(&path, "[playback]\nengine=spoolframe-gst\n").unwrap();
+        let named = Settings::at(&path).engine().unwrap();
+        assert_eq!((unset, named), (Engine::Clapper, Engine::SpoolframeGst));
+    }
+
+    /// Without Clapper in the build, SpoolframeGst plays when the file
+    /// names no engine.
+    #[cfg(not(feature = "clapper"))]
+    #[test]
+    fn the_engine_is_spoolframe_gst_until_the_file_names_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        let unset = Settings::at(&path).engine().unwrap();
+        assert_eq!(unset, crate::playback_backend::Engine::SpoolframeGst);
+    }
+
+    /// An engine this build lacks fails the start with its name, rather
+    /// than playing through another one.
+    #[test]
+    fn an_engine_this_build_lacks_is_not_masked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        std::fs::write(&path, "[playback]\nengine=vlc\n").unwrap();
+        assert!(Settings::at(&path).engine().is_err());
+    }
+
+    #[cfg(feature = "clapper")]
+    #[test]
+    fn clapper_is_the_engine_where_the_file_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        std::fs::write(&path, "[playback]\nengine=clapper\n").unwrap();
+        assert_eq!(
+            Settings::at(&path).engine().unwrap(),
+            crate::playback_backend::Engine::Clapper
+        );
+    }
+
+    #[cfg(feature = "mpv")]
+    #[test]
+    fn mpv_is_the_engine_where_the_file_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        std::fs::write(&path, "[playback]\nengine=mpv\n").unwrap();
+        assert_eq!(
+            Settings::at(&path).engine().unwrap(),
+            crate::playback_backend::Engine::Mpv
         );
     }
 

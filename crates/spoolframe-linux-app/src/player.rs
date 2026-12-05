@@ -14,8 +14,6 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use adw::prelude::*;
-use gst::prelude::*;
-use gst_play::prelude::*;
 use gtk::glib;
 use spoolframe_client_sdk::{MarkerOffer, UNDO_WINDOW};
 use spoolframe_linux_core::backend::PlaybackPlan;
@@ -24,7 +22,10 @@ use spoolframe_linux_core::reader;
 use spoolframe_protocol::{AudioAction, ConvertedAudio, ConvertedVideo, SubtitleAction};
 use spoolframe_types::Item;
 
-use crate::playback::{Change, Playback, VideoSink};
+use crate::playback::{Change, Playback};
+use crate::playback_backend::{
+    Decoder, DecoderKind, DynamicRange, MediaInfo, PlaybackDiagnostics, TrackId,
+};
 
 use crate::transport;
 use crate::volume::Volume;
@@ -45,10 +46,23 @@ const STARTING: &str = "Starting playback…";
 const WAITING_FOR_SUBTITLES: &str =
     "Waiting for subtitles…\nThe server is reading them from the video. This can take a minute.";
 
+/// How long the item waits for its subtitle before the holdup offers to
+/// play without it. Reading a bitmap track as text can take the server a
+/// minute, so the offer does not come at once, but a viewer should not
+/// sit on a spinner with no way on for long either: a film sat on it for
+/// two minutes. The playback gives up by itself later
+/// (`playback::SUBTITLE_GIVE_UP`).
+const OFFER_TO_SKIP_SUBTITLES_AFTER: Duration = Duration::from_secs(20);
+
+/// The holdup's way on from a wait for subtitles.
+const PLAY_WITHOUT_SUBTITLES: &str = "Play without subtitles";
+
 /// The player page for `playback`.
 pub fn page(playback: &Rc<Playback>, actions: Actions) -> adw::NavigationPage {
+    // The backend's picture under the app's own overlays: the HUD, the
+    // holdup and the diagnostics are the page's, never the engine's.
     let picture = gtk::Picture::builder()
-        .paintable(playback.paintable())
+        .paintable(&playback.paintable())
         .content_fit(gtk::ContentFit::Contain)
         .hexpand(true)
         .vexpand(true)
@@ -58,7 +72,14 @@ pub fn page(playback: &Rc<Playback>, actions: Actions) -> adw::NavigationPage {
         .css_classes(["player"])
         .build();
 
-    let holdup = Rc::new(Holdup::new());
+    let holdup = Rc::new(Holdup::new(OFFER_TO_SKIP_SUBTITLES_AFTER, {
+        let weak = Rc::downgrade(playback);
+        move || {
+            if let Some(playback) = weak.upgrade() {
+                playback.play_without_subtitles();
+            }
+        }
+    }));
     video.add_overlay(&holdup.panel);
     let error = adw::StatusPage::builder()
         .icon_name(crate::icons::ERROR)
@@ -110,7 +131,7 @@ pub fn page(playback: &Rc<Playback>, actions: Actions) -> adw::NavigationPage {
             if let Some(playback) = weak.upgrade()
                 && button.is_active()
             {
-                panel.show_decoders(&playback.pipeline());
+                panel.show_decoders(&playback.decoders());
             }
         });
     }
@@ -199,9 +220,8 @@ pub fn page(playback: &Rc<Playback>, actions: Actions) -> adw::NavigationPage {
             }
             if view.diagnostics.panel.is_visible() {
                 view.diagnostics.show_subtitles(&playback);
-                view.diagnostics.show_video(playback.video_sink());
                 view.diagnostics
-                    .show_range(playback.video_sink(), playback.plan().as_ref());
+                    .show_engine(&playback.diagnostics(), playback.plan().as_ref());
                 let connection = match (&remote, &session) {
                     (Some((mode, server, home)), _) => {
                         crate::federation::path_detail(*mode, server, home)
@@ -216,18 +236,6 @@ pub fn page(playback: &Rc<Playback>, actions: Actions) -> adw::NavigationPage {
     }
 
     // Leaving the page keeps playing, in the bar.
-    // "Starting playback…" stays until a picture arrives: from opening, or
-    // a resume seek, the screen is black until the first frame.
-    let frames = {
-        let holdup = Rc::downgrade(&holdup);
-        playback.paintable().connect_invalidate_contents(move |_| {
-            if let Some(holdup) = holdup.upgrade() {
-                holdup.frame();
-            }
-        })
-    };
-    let paintable = playback.paintable().clone();
-    let frames = std::cell::Cell::new(Some(frames));
     // The player's keys (Space, the arrows, f, Esc) reach it only when
     // something in it has the focus; nothing did until the first click.
     video.set_focusable(true);
@@ -241,9 +249,6 @@ pub fn page(playback: &Rc<Playback>, actions: Actions) -> adw::NavigationPage {
     page.connect_hidden(move |page| {
         // The page owns its view.
         let _ = &view;
-        if let Some(frames) = frames.take() {
-            paintable.disconnect(frames);
-        }
         if let Some(window) = page.root().and_downcast::<gtk::Window>() {
             window.unfullscreen();
         }
@@ -262,8 +267,8 @@ struct View {
     /// Skip Intro, Skip Credits or Next Episode (P2-10).
     offer: gtk::Button,
     undo: UndoSkip,
-    /// The streams the menu was built for ([`crate::tracks::stream_ids`]).
-    tracks_built: RefCell<Option<Vec<String>>>,
+    /// The streams the menu was built for ([`MediaInfo::stream_ids`]).
+    tracks_built: RefCell<Option<Vec<TrackId>>>,
 }
 
 impl View {
@@ -287,11 +292,20 @@ impl View {
                 // A walk of the whole pipeline: only for an open panel
                 // (opening it walks it too).
                 if *playing && self.diagnostics.panel.is_visible() {
-                    self.diagnostics.show_decoders(&playback.pipeline());
+                    self.diagnostics.show_decoders(&playback.decoders());
                 }
             }
             Change::Position { at, length } => self.controls.show_position(*at, *length),
             Change::MediaInfo(info) => self.media_info(playback, info),
+            Change::AudioPicked => {
+                if let Some(info) = playback.media_info() {
+                    self.diagnostics
+                        .show_media(&info, playback.current_audio().as_ref());
+                }
+            }
+            // "Starting playback…" stays until a picture arrives: from
+            // opening, or a resume seek, the screen is black until then.
+            Change::FirstFrame => self.holdup.frame(),
             Change::Buffering(percent) => {
                 // The picture freezes or stays black meanwhile: say why.
                 if *percent < 100 {
@@ -346,16 +360,20 @@ impl View {
             .detail
             .set_label(detail.as_deref().unwrap_or_default());
         self.top.detail.set_visible(detail.is_some());
+        // The last item's menu goes with it: its picks name another
+        // file's tracks. The next is built once this one's are listed.
         self.tracks_built.replace(None);
+        self.controls.tracks.set_popover(None::<&gtk::Popover>);
     }
 
-    fn media_info(&self, playback: &Playback, info: &gst_play::PlayMediaInfo) {
+    fn media_info(&self, playback: &Playback, info: &MediaInfo) {
         self.diagnostics.show_plan(playback.plan().as_ref());
-        self.diagnostics.show_media(info);
-        // GstPlay updates the media info as streams turn up; the menu is
+        self.diagnostics
+            .show_media(info, playback.current_audio().as_ref());
+        // The engine updates the media info as streams turn up; the menu is
         // built again whenever the streams change, not only their number:
         // a subtitle file joining is a new collection of as many streams.
-        let ids = crate::tracks::stream_ids(info);
+        let ids = info.stream_ids();
         if ids.is_empty() || self.tracks_built.borrow().as_ref() == Some(&ids) {
             return;
         }
@@ -919,7 +937,9 @@ struct Diagnostics {
 }
 
 impl Diagnostics {
-    const ROWS: [&'static str; 14] = [
+    const ROWS: [&'static str; 16] = [
+        "engine",
+        "engine state",
         "connection",
         "path",
         "conversion",
@@ -1005,6 +1025,16 @@ impl Diagnostics {
         );
     }
 
+    /// What row `name` says now.
+    #[cfg(test)]
+    fn says(&self, name: &str) -> Option<String> {
+        self.rows
+            .borrow()
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, label)| label.label().to_string())
+    }
+
     fn set(&self, name: &str, value: &str) {
         if let Some((_, label)) = self.rows.borrow().iter().find(|(n, _)| *n == name) {
             label.set_label(value);
@@ -1028,48 +1058,18 @@ impl Diagnostics {
         self.set("throughput", &throughput);
     }
 
-    /// The memory frames arrive in at the sink and at GTK (DMABuf and
-    /// GLMemory stay on the GPU; plain memory was copied out), and the
-    /// frames shown and dropped so far.
-    fn show_video(&self, video: &VideoSink) {
-        let memory = |element: &gst::Element| {
-            let caps = element.static_pad("sink")?.current_caps()?;
-            let features = caps.features(0)?;
-            Some(
-                ["memory:DMABuf", "memory:GLMemory", "memory:VAMemory"]
-                    .into_iter()
-                    .find(|f| features.contains(*f))
-                    .map_or("system memory", |f| f.trim_start_matches("memory:"))
-                    .to_owned(),
-            )
-        };
-        let path = match (memory(&video.outer), memory(&video.gtk)) {
-            (Some(input), Some(shown)) if video.outer != video.gtk => {
-                format!("{input} → GL → {shown}")
-            }
-            (_, Some(shown)) => shown,
-            _ => "—".to_owned(),
-        };
-        self.set("video path", &path);
-        let stats = video.gtk.property::<gst::Structure>("stats");
-        let count = |name| stats.get::<u64>(name).unwrap_or(0);
-        self.set(
-            "frames",
-            &format!("{} shown · {} dropped", count("rendered"), count("dropped")),
-        );
-    }
-
-    /// Whether the picture is HDR as decoded, and whether anyone mapped it
-    /// to SDR: the server, or nobody (the client has no tone mapping).
-    fn show_range(&self, video: &VideoSink, plan: Option<&PlaybackPlan>) {
-        let colorimetry = video
-            .outer
-            .static_pad("sink")
-            .and_then(|pad| pad.current_caps())
-            .and_then(|caps| {
-                caps.structure(0)
-                    .and_then(|s| s.get::<String>("colorimetry").ok())
-            });
+    /// What the engine says of its picture: how frames reach GTK, the
+    /// frames shown and dropped so far, and whether the picture is HDR as
+    /// decoded and whether anyone mapped it to SDR: the server, or nobody
+    /// (the client has no tone mapping).
+    fn show_engine(&self, engine: &PlaybackDiagnostics, plan: Option<&PlaybackPlan>) {
+        self.set("engine", engine.engine.unwrap_or("—"));
+        self.set("engine state", engine.state.as_deref().unwrap_or("—"));
+        self.set("video path", engine.video_path.as_deref().unwrap_or("—"));
+        let frames = engine.frames.map_or("—".to_owned(), |f| {
+            format!("{} shown · {} dropped", f.shown, f.dropped)
+        });
+        self.set("frames", &frames);
         let tone_mapped = matches!(
             plan,
             Some(PlaybackPlan::Converted {
@@ -1077,10 +1077,7 @@ impl Diagnostics {
                 ..
             })
         );
-        self.set(
-            "range",
-            &dynamic_range(colorimetry.as_deref().and_then(hdr_of), tone_mapped),
-        );
+        self.set("range", &dynamic_range(engine.range, tone_mapped));
     }
 
     /// How the server plays the item (P2-06): directly, or what it copies
@@ -1105,96 +1102,67 @@ impl Diagnostics {
         self.show_row("why", converted && shown.why != "—");
     }
 
-    fn show_media(&self, info: &gst_play::PlayMediaInfo) {
-        if let Some(video) = info.video_streams().first() {
-            let codec = video.codec().map(|c| c.to_string()).unwrap_or_default();
+    /// The video, and the audio `playing` (by its stream), else the
+    /// first: the row named the first audio whatever played (DTS, on an
+    /// episode switched to its second English track).
+    fn show_media(&self, info: &MediaInfo, playing: Option<&TrackId>) {
+        if let Some(video) = info.video.first() {
+            let codec = video.codec.clone().unwrap_or_default();
             self.set(
                 "video",
-                &format!("{codec} · {}×{}", video.width(), video.height()),
+                &format!(
+                    "{codec} · {}×{}",
+                    video.width.unwrap_or(0),
+                    video.height.unwrap_or(0)
+                ),
             );
         }
-        if let Some(audio) = info.audio_streams().first() {
-            let codec = audio.codec().map(|c| c.to_string()).unwrap_or_default();
+        let audio = playing
+            .and_then(|id| info.audio.iter().find(|a| a.id == *id))
+            .or(info.audio.first());
+        if let Some(audio) = audio {
+            let codec = audio.codec.clone().unwrap_or_default();
             self.set(
                 "audio",
                 &format!(
                     "{codec} · {}",
-                    format::channels(audio.channels().max(0) as u32)
+                    format::channels(audio.channels.unwrap_or(0))
                 ),
             );
         }
     }
 
-    /// Finds the decoders playbin3 picked. VA-API (`va…`), NVIDIA
-    /// (`nv…`) and V4L2 decoders run in hardware.
-    fn show_decoders(&self, pipeline: &gst::Element) {
-        let Some(bin) = pipeline.downcast_ref::<gst::Bin>() else {
-            return;
-        };
-        let mut decoders = Vec::new();
-        for element in bin.iterate_recurse().into_iter().flatten() {
-            let Some(factory) = element.factory() else {
-                continue;
-            };
-            let klass = factory
-                .metadata(gst::ELEMENT_METADATA_KLASS)
-                .unwrap_or_default();
-            if !klass.contains("Decoder") {
-                continue;
-            }
-            let name = factory.name();
-            if klass.contains("Video") {
-                let hardware = ["va", "nv", "v4l2"].iter().any(|p| name.starts_with(p));
-                decoders.insert(
-                    0,
-                    format!(
-                        "{name} · {}",
-                        if hardware { "hardware" } else { "software" }
-                    ),
-                );
-            } else if klass.contains("Audio") {
-                decoders.push(name.to_string());
-            }
-        }
-        if !decoders.is_empty() {
-            self.set("decoder", &decoders.join(", "));
+    /// The decoders the engine runs, video first, each video one with
+    /// whether it runs in hardware.
+    fn show_decoders(&self, decoders: &[Decoder]) {
+        let named: Vec<String> = decoders
+            .iter()
+            .map(|d| match (d.kind, d.hardware) {
+                (DecoderKind::Video, Some(hardware)) => format!(
+                    "{} · {}",
+                    d.name,
+                    if hardware { "hardware" } else { "software" }
+                ),
+                _ => d.name.clone(),
+            })
+            .collect();
+        if !named.is_empty() {
+            self.set("decoder", &named.join(", "));
         }
     }
 }
 
-/// An HDR transfer as decoded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Hdr {
-    Pq,
-    Hlg,
-}
-
-/// The HDR transfer in a caps colorimetry: GStreamer's name for the
-/// whole set ("bt2100-pq"), or "range:matrix:transfer:primaries" where
-/// it has none, the transfer 14 for SMPTE 2084 (PQ) and 15 for ARIB
-/// STD-B67 (HLG).
-fn hdr_of(colorimetry: &str) -> Option<Hdr> {
-    match colorimetry {
-        "bt2100-pq" => return Some(Hdr::Pq),
-        "bt2100-hlg" => return Some(Hdr::Hlg),
-        _ => {}
-    }
-    match colorimetry.split(':').nth(2)?.parse::<u32>().ok()? {
-        14 => Some(Hdr::Pq),
-        15 => Some(Hdr::Hlg),
-        _ => None,
-    }
-}
-
-/// The range row. An HDR picture's frames carry their colour state to
+/// The range row, `None` while the engine does not know the picture's
+/// (shown as unknown, not as SDR). An HDR picture's frames carry their colour state to
 /// GTK, which hands them on to the compositor as HDR (or converts them for
 /// an SDR window); the server tone-maps only when HDR is off.
-fn dynamic_range(hdr: Option<Hdr>, tone_mapped: bool) -> String {
-    match (hdr, tone_mapped) {
+fn dynamic_range(range: Option<DynamicRange>, tone_mapped: bool) -> String {
+    match (range, tone_mapped) {
         (_, true) => "SDR · tone-mapped from HDR by the server".to_owned(),
-        (Some(Hdr::Pq), false) => "HDR10 (PQ) · to the compositor as HDR".to_owned(),
-        (Some(Hdr::Hlg), false) => "HLG · to the compositor as HDR".to_owned(),
-        (None, false) => "SDR".to_owned(),
+        (Some(DynamicRange::Pq), false) => "HDR10 (PQ) · to the compositor as HDR".to_owned(),
+        (Some(DynamicRange::Hlg), false) => "HLG · to the compositor as HDR".to_owned(),
+        (Some(DynamicRange::Sdr), false) => "SDR".to_owned(),
+        (None, false) => "—".to_owned(),
     }
 }
 
@@ -1388,15 +1356,25 @@ enum Wait {
     Buffering,
 }
 
-/// The spinner, with what it waits for under it, over the video.
+/// The spinner, with what it waits for under it, over the video; waiting
+/// for subtitles, after a while, a button to play without them.
 struct Holdup {
     panel: gtk::Box,
     label: gtk::Label,
+    /// Play without subtitles.
+    skip: gtk::Button,
+    /// How long a wait for subtitles goes before [`Self::skip`] shows.
+    offer_after: Duration,
     wait: Cell<Option<Wait>>,
+    /// Counts the waits shown: an offer due for one that has ended since
+    /// is not made.
+    shown: Rc<Cell<u64>>,
 }
 
 impl Holdup {
-    fn new() -> Self {
+    /// `skip` is called when the viewer chooses to play without the
+    /// subtitles, offered `offer_after` into a wait for them.
+    fn new(offer_after: Duration, skip: impl Fn() + 'static) -> Self {
         let spinner = gtk::Spinner::builder()
             .spinning(true)
             .width_request(48)
@@ -1417,12 +1395,23 @@ impl Holdup {
             .valign(gtk::Align::Center)
             .visible(false)
             .build();
+        let button = gtk::Button::builder()
+            .label(PLAY_WITHOUT_SUBTITLES)
+            .halign(gtk::Align::Center)
+            .visible(false)
+            .css_classes(["pill"])
+            .build();
+        button.connect_clicked(move |_| skip());
         panel.append(&spinner);
         panel.append(&label);
+        panel.append(&button);
         Self {
             panel,
             label,
+            skip: button,
+            offer_after,
             wait: Cell::new(None),
+            shown: Rc::new(Cell::new(0)),
         }
     }
 
@@ -1430,11 +1419,26 @@ impl Holdup {
         self.label.set_label(text);
         self.panel.set_visible(true);
         self.wait.set(Some(wait));
+        let shown = self.shown.get() + 1;
+        self.shown.set(shown);
+        self.skip.set_visible(false);
+        if wait == Wait::Subtitles {
+            let (count, button) = (self.shown.clone(), self.skip.downgrade());
+            glib::timeout_add_local_once(self.offer_after, move || {
+                if let Some(button) = button.upgrade()
+                    && count.get() == shown
+                {
+                    button.set_visible(true);
+                }
+            });
+        }
     }
 
     fn hide(&self) {
         self.panel.set_visible(false);
+        self.skip.set_visible(false);
         self.wait.set(None);
+        self.shown.set(self.shown.get() + 1);
     }
 
     /// A picture reached the screen. That ends a start, which nothing
@@ -1466,7 +1470,53 @@ pub fn with_playlist(detail: Option<String>, line: Option<String>) -> Option<Str
 
 #[cfg(test)]
 mod tests {
-    use super::{Holdup, STARTING, WAITING_FOR_SUBTITLES, Wait};
+    use super::{Diagnostics, Holdup, STARTING, WAITING_FOR_SUBTITLES, Wait};
+    use crate::playback_backend::{AudioTrack, LoadId, MediaInfo, PlaybackDiagnostics, TrackId};
+
+    /// The panel names the engine that plays, as Settings shows it.
+    #[test]
+    #[ignore = "needs a display for gtk"]
+    fn the_diagnostics_name_the_engine() {
+        gtk::init().unwrap();
+        let diagnostics = Diagnostics::new();
+        let engine = PlaybackDiagnostics {
+            engine: Some("Clapper"),
+            ..PlaybackDiagnostics::default()
+        };
+        diagnostics.show_engine(&engine, None);
+        assert_eq!(diagnostics.says("engine").as_deref(), Some("Clapper"));
+    }
+
+    /// The audio row names the audio that plays, not the first: it said
+    /// DTS on an episode switched to its second track.
+    #[test]
+    #[ignore = "needs a display for gtk"]
+    fn the_audio_row_names_the_audio_that_plays() {
+        gtk::init().unwrap();
+        let diagnostics = Diagnostics::new();
+        let track = |id: &str, codec: &str| AudioTrack {
+            id: TrackId(id.to_owned()),
+            language: Some("English".to_owned()),
+            codec: Some(codec.to_owned()),
+            channels: Some(6),
+            sample_rate: Some(48_000),
+        };
+        let info = MediaInfo {
+            load: LoadId::default(),
+            seekable: true,
+            duration: None,
+            video: Vec::new(),
+            audio: vec![track("dts", "DTS"), track("ac3", "AC-3")],
+            subtitles: Vec::new(),
+        };
+        diagnostics.show_media(&info, Some(&TrackId("ac3".to_owned())));
+        let playing = diagnostics.says("audio");
+        diagnostics.show_media(&info, None);
+        assert_eq!(
+            (playing, diagnostics.says("audio")),
+            (Some("AC-3 · 5.1".to_owned()), Some("DTS · 5.1".to_owned()))
+        );
+    }
 
     // A next episode that plays from a fast source reports no buffering:
     // its first picture is all that ends "Starting playback…".
@@ -1474,7 +1524,7 @@ mod tests {
     #[ignore = "needs a display for gtk"]
     fn the_first_picture_ends_the_start() {
         gtk::init().unwrap();
-        let holdup = Holdup::new();
+        let holdup = Holdup::new(Duration::ZERO, || {});
         holdup.show(Wait::Start, STARTING);
         holdup.frame();
         assert_eq!(holdup.says(), None);
@@ -1484,7 +1534,7 @@ mod tests {
     #[ignore = "needs a display for gtk"]
     fn a_picture_ends_no_wait_for_subtitles_nor_a_buffering() {
         gtk::init().unwrap();
-        let holdup = Holdup::new();
+        let holdup = Holdup::new(Duration::ZERO, || {});
         holdup.show(Wait::Subtitles, WAITING_FOR_SUBTITLES);
         holdup.frame();
         let subtitles = holdup.says();
@@ -1499,16 +1549,67 @@ mod tests {
         );
     }
 
+    /// Spins the default main loop for `long`.
+    fn run_for(long: Duration) {
+        let until = std::time::Instant::now() + long;
+        while std::time::Instant::now() < until {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A wait for subtitles offers to play without them, but only after
+    /// a while: reading them can take the server a minute.
     #[test]
-    fn pq_is_found_by_name_or_by_its_transfer() {
+    #[ignore = "needs a display for gtk"]
+    fn a_wait_for_subtitles_offers_to_play_without_them_after_a_while() {
+        gtk::init().unwrap();
+        let holdup = Holdup::new(Duration::from_millis(300), || {});
+        holdup.show(Wait::Subtitles, WAITING_FOR_SUBTITLES);
+        run_for(Duration::from_millis(100));
+        let at_first = holdup.skip.is_visible();
+        run_for(Duration::from_millis(500));
         assert_eq!(
-            (
-                super::hdr_of("bt2100-pq"),
-                super::hdr_of("2:9:14:9"),
-                super::hdr_of("bt709"),
-            ),
-            (Some(super::Hdr::Pq), Some(super::Hdr::Pq), None)
+            (at_first, holdup.skip.is_visible()),
+            (false, true),
+            "(offered at first, after the delay)"
         );
+    }
+
+    /// The offer is the wait for subtitles' alone: not over a start, nor
+    /// over a wait for subtitles that has ended.
+    #[test]
+    #[ignore = "needs a display for gtk"]
+    fn only_a_wait_for_subtitles_still_on_offers_to_play_without_them() {
+        gtk::init().unwrap();
+        let holdup = Holdup::new(Duration::from_millis(100), || {});
+        holdup.show(Wait::Start, STARTING);
+        run_for(Duration::from_millis(300));
+        let starting = holdup.skip.is_visible();
+        holdup.show(Wait::Subtitles, WAITING_FOR_SUBTITLES);
+        holdup.show(Wait::Start, STARTING);
+        run_for(Duration::from_millis(300));
+        assert_eq!(
+            (starting, holdup.skip.is_visible()),
+            (false, false),
+            "(offered over a start, after the subtitles came)"
+        );
+    }
+
+    /// The offer, taken, plays without the subtitles.
+    #[test]
+    #[ignore = "needs a display for gtk"]
+    fn taking_the_offer_plays_without_subtitles() {
+        gtk::init().unwrap();
+        let taken = std::rc::Rc::new(std::cell::Cell::new(false));
+        let holdup = Holdup::new(Duration::ZERO, {
+            let taken = taken.clone();
+            move || taken.set(true)
+        });
+        holdup.show(Wait::Subtitles, WAITING_FOR_SUBTITLES);
+        run_for(Duration::from_millis(100));
+        holdup.skip.emit_clicked();
+        assert!(taken.get());
     }
 
     #[test]
@@ -1516,7 +1617,7 @@ mod tests {
         // An HDR picture goes to the compositor as HDR; a server tone-map is named.
         assert_eq!(
             [
-                super::dynamic_range(Some(super::Hdr::Pq), false),
+                super::dynamic_range(Some(DynamicRange::Pq), false),
                 super::dynamic_range(None, true),
             ],
             [

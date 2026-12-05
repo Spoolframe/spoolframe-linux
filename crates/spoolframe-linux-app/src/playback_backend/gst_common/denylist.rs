@@ -10,7 +10,7 @@
 //! are where the memory-safety bugs have been.
 //!
 //! An element taken out cannot be made by name or autoplugged, and the
-//! client stops saying it plays the format (see [`crate::capabilities`],
+//! client stops saying it plays the format (see [`super::capabilities`],
 //! which reads the registry after this): the server then converts such a
 //! file, as it does any other the client cannot play.
 //!
@@ -258,7 +258,10 @@ mod tests {
     #[test]
     fn the_formats_the_server_sends_still_play() {
         removed();
-        let caps = crate::capabilities::capabilities(false);
+        let caps = crate::capabilities::capabilities(
+            crate::playback_backend::Engine::SpoolframeGst,
+            false,
+        );
         for codec in [
             VideoCodec::H264,
             VideoCodec::Hevc,
@@ -305,9 +308,35 @@ mod tests {
         );
     }
 
+    /// How long a clip may take to play to its end before its start is
+    /// taken as stalled and made again, once. Ten frames or twenty audio
+    /// buffers into fakesinks that do not sync end in well under a second,
+    /// even under load; the player waits as long for a first picture
+    /// (`playback::START_STALL_WAIT`).
+    const START_STALL_WAIT: gst::ClockTime = gst::ClockTime::from_seconds(10);
+
+    /// How long the start made again may take to play to its end.
+    const PLAY_WAIT: gst::ClockTime = gst::ClockTime::from_seconds(60);
+
     /// Plays `path` to its end through playbin3, as the player does, and
     /// returns the elements it plugged in.
+    ///
+    /// A start that stalls is made again, once, as the player's is. Going
+    /// to PAUSED, uridecodebin3 changes the state of its urisourcebin
+    /// before its decodebin3's (GStreamer 1.28.8), and the urisourcebin
+    /// unblocks its pads as it reaches PAUSED. Now and then, mostly under
+    /// load, its streaming thread pushes into the decodebin3 before that
+    /// leaves READY: decodebin3 still posts the stream collection, and
+    /// playbin3 selects the stream, but the identity decodebin3 makes for
+    /// the input takes its READY state, the first buffer into it returns
+    /// FLUSHING, and the demuxer's task pauses for good: no decoder is
+    /// plugged and playbin3 never prerolls.
     fn play(path: &Path) -> Vec<String> {
+        play_with(path, |_| {})
+    }
+
+    /// [`play`], with `setup` called on the playbin3 before it starts.
+    fn play_with(path: &Path, setup: impl FnOnce(&gst::Element)) -> Vec<String> {
         let sink = |name| {
             gst::ElementFactory::make("fakesink")
                 .property("sync", false)
@@ -331,13 +360,19 @@ mod tests {
                     seen.lock().unwrap().push(factory.name().to_string());
                 }
             });
+        setup(&playbin);
         let bus = playbin.bus().unwrap();
+        let ended =
+            |wait| bus.timed_pop_filtered(wait, &[gst::MessageType::Eos, gst::MessageType::Error]);
         playbin.set_state(gst::State::Playing).unwrap();
-        let message = bus
-            .timed_pop_filtered(
-                gst::ClockTime::from_seconds(60),
-                &[gst::MessageType::Eos, gst::MessageType::Error],
-            )
+        let message = ended(START_STALL_WAIT)
+            .or_else(|| {
+                // NULL flushes the bus and every element; the start made
+                // again races afresh.
+                playbin.set_state(gst::State::Null).unwrap();
+                playbin.set_state(gst::State::Playing).unwrap();
+                ended(PLAY_WAIT)
+            })
             .unwrap_or_else(|| {
                 panic!(
                     "{} played to no end: {:?}, plugged {:?}",
@@ -365,7 +400,8 @@ mod tests {
     /// the stream collection but never takes the stream-start's group id,
     /// so it never selects a stream or plugs a decoder. Three clips in one
     /// test stalled about one run in twenty under load; a clip made by
-    /// another process and played once never did.
+    /// another process and played once never did. The first playbin3
+    /// stalls too, more rarely, as [`play`] tells; it starts again.
     fn plays_after_startup(name: &str, encode_with: &str, decoder: &str) {
         removed();
         let dir = TestDir::new_blocking("spoolframe-denylist");
@@ -383,6 +419,44 @@ mod tests {
     }
 
     const AUDIO: &str = "audiotestsrc num-buffers=20 ! audioconvert";
+
+    #[test]
+    fn a_start_that_loses_uridecodebin3s_race_plays_when_made_again() {
+        removed();
+        let dir = TestDir::new_blocking("spoolframe-denylist");
+        let path = dir.join("flac.mkv");
+        encode(
+            &format!("{AUDIO} ! flacenc ! flacparse ! matroskamux"),
+            &path,
+        );
+        let plugged = play_with(&path, |playbin| {
+            // On the first start only, holds uridecodebin3 between its
+            // urisourcebin reaching PAUSED and its decodebin3 leaving
+            // READY: the race `play` tells of, lost every time. A
+            // state-changed message reaches the sync handler on the thread
+            // changing the state.
+            let first = std::sync::atomic::AtomicBool::new(true);
+            playbin.bus().unwrap().set_sync_handler(move |_, message| {
+                if let gst::MessageView::StateChanged(changed) = message.view()
+                    && changed.old() == gst::State::Ready
+                    && changed.current() == gst::State::Paused
+                    && message
+                        .src()
+                        .and_then(|src| src.downcast_ref::<gst::Element>())
+                        .and_then(|element| element.factory())
+                        .is_some_and(|factory| factory.name() == "urisourcebin")
+                    && first.swap(false, std::sync::atomic::Ordering::Relaxed)
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                gst::BusSyncReply::Pass
+            });
+        });
+        assert!(
+            plugged.iter().any(|element| element == "flacdec"),
+            "{plugged:?}"
+        );
+    }
 
     #[test]
     fn a_flac_clip_plays_after_startup() {
