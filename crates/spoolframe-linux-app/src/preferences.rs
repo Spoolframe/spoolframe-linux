@@ -467,6 +467,9 @@ pub type SetSkipIntros = Rc<dyn Fn(bool)>;
 /// Keeps a number setting.
 pub type SetNumber = Rc<dyn Fn(u32)>;
 
+/// Keeps the playback engine for the next start.
+pub type SetEngine = Rc<dyn Fn(crate::playback_backend::Engine)>;
+
 /// The quality a playback starts at (P6-06), Original by default: the
 /// player's Quality menu offers the same choices, for the one playing.
 fn streaming(
@@ -561,6 +564,12 @@ pub struct Device {
     pub set_skip_intros: SetSkipIntros,
     pub show_diagnostics: bool,
     pub set_show_diagnostics: SetSkipIntros,
+    /// The engine kept for the next start, and the one this run plays
+    /// through (they differ once it was changed: the server learns what
+    /// the client plays when the app starts).
+    pub engine: crate::playback_backend::Engine,
+    pub running_engine: crate::playback_backend::Engine,
+    pub set_engine: SetEngine,
     /// Items a library asks for at once, and decoded artwork kept (MiB).
     pub page_size: u32,
     pub set_page_size: SetNumber,
@@ -616,7 +625,64 @@ pub(crate) fn playback(device: &Device) -> adw::PreferencesPage {
     playing.add(&skip);
     playing.add(&diagnostics);
     page.add(&playing);
+    if let Some(engine) = engine(device) {
+        page.add(&engine);
+    }
     page
+}
+
+/// The playback engine, for music and video alike; `None` in a build with
+/// one. Kept for the next start: what the app tells the server it can
+/// play is the engine's, said as the app connects.
+fn engine(device: &Device) -> Option<adw::PreferencesGroup> {
+    use crate::playback_backend::Engine;
+    if Engine::ALL.len() < 2 {
+        return None;
+    }
+    let names: Vec<&str> = Engine::ALL.iter().map(|e| e.label()).collect();
+    let row = adw::ComboRow::builder()
+        .use_markup(false)
+        .name("engine")
+        .title("Playback engine")
+        .model(&gtk::StringList::new(&names))
+        .selected(
+            Engine::ALL
+                .iter()
+                .position(|e| *e == device.engine)
+                .unwrap_or(0) as u32,
+        )
+        .build();
+    // Data, so set once built (see `markup`'s check).
+    row.set_subtitle(&engine_note(device.engine, device.running_engine));
+    let (set, running) = (device.set_engine.clone(), device.running_engine);
+    row.connect_selected_notify(move |row| {
+        if let Some(engine) = Engine::ALL.get(row.selected() as usize) {
+            row.set_subtitle(&engine_note(*engine, running));
+            set(*engine);
+        }
+    });
+    let group = adw::PreferencesGroup::builder()
+        .title("Engine")
+        .description("What plays music and video. The player looks the same with each.")
+        .build();
+    group.add(&row);
+    Some(group)
+}
+
+/// What the engine row says under its name: when a choice applies.
+fn engine_note(
+    chosen: crate::playback_backend::Engine,
+    running: crate::playback_backend::Engine,
+) -> String {
+    if chosen == running {
+        "A change applies when Spoolframe next starts.".to_owned()
+    } else {
+        format!(
+            "{} plays until Spoolframe restarts; {} from the next start.",
+            running.label(),
+            chosen.label()
+        )
+    }
 }
 
 /// Connection: this computer's Use relays, the default every server
@@ -1671,6 +1737,116 @@ mod tests {
     use super::*;
 
     use crate::reachability::tests::{cabin, now};
+
+    #[test]
+    fn the_engine_row_says_a_change_waits_for_the_next_start() {
+        use crate::playback_backend::Engine;
+        assert_eq!(
+            engine_note(Engine::SpoolframeGst, Engine::SpoolframeGst),
+            "A change applies when Spoolframe next starts."
+        );
+    }
+
+    #[cfg(feature = "clapper")]
+    #[test]
+    fn the_engine_row_names_both_engines_until_the_restart() {
+        use crate::playback_backend::Engine;
+        assert_eq!(
+            engine_note(Engine::Clapper, Engine::SpoolframeGst),
+            "SpoolframeGst plays until Spoolframe restarts; Clapper from the next start."
+        );
+    }
+
+    /// A device's settings as a test needs them, with `set_engine`.
+    #[cfg(any(feature = "clapper", feature = "mpv"))]
+    fn device_with(set_engine: SetEngine) -> Device {
+        let off: SetSkipIntros = Rc::new(|_| {});
+        Device {
+            quality: Default::default(),
+            set_quality: Rc::new(|_| {}),
+            show_hdr: true,
+            set_show_hdr: off.clone(),
+            use_relays: true,
+            set_use_relays: off.clone(),
+            skip_intros: false,
+            set_skip_intros: off.clone(),
+            show_diagnostics: false,
+            set_show_diagnostics: off,
+            // Named, not the build's default: with Clapper built the
+            // default is Clapper, and choosing it would change nothing.
+            engine: crate::playback_backend::Engine::SpoolframeGst,
+            running_engine: crate::playback_backend::Engine::SpoolframeGst,
+            set_engine,
+            page_size: crate::settings::DEFAULT_PAGE_SIZE,
+            set_page_size: Rc::new(|_| {}),
+            texture_cache_mib: crate::settings::DEFAULT_TEXTURE_CACHE_MIB,
+            set_texture_cache_mib: Rc::new(|_| {}),
+            telemetry: None,
+        }
+    }
+
+    /// Choosing `engine` on the Playback page keeps it, and the row says
+    /// which engine plays until the restart.
+    #[cfg(any(feature = "clapper", feature = "mpv"))]
+    fn choosing_keeps_it_and_says_it_waits_for_a_restart(engine: crate::playback_backend::Engine) {
+        use crate::playback_backend::Engine;
+        gtk::init().unwrap();
+        adw::init().unwrap();
+        let kept = Rc::new(std::cell::Cell::new(None));
+        let set: SetEngine = {
+            let kept = kept.clone();
+            Rc::new(move |engine| kept.set(Some(engine)))
+        };
+        let page = playback(&device_with(set));
+        let mut found = None;
+        let mut stack = vec![page.upcast::<gtk::Widget>()];
+        while let Some(widget) = stack.pop() {
+            if widget.widget_name() == "engine" {
+                found = widget.downcast::<adw::ComboRow>().ok();
+                break;
+            }
+            let mut child = widget.first_child();
+            while let Some(c) = child {
+                child = c.next_sibling();
+                stack.push(c);
+            }
+        }
+        let row = found.expect("the Playback page has an engine row");
+        let position = Engine::ALL.iter().position(|e| *e == engine).unwrap();
+        row.set_selected(position as u32);
+        assert_eq!(
+            (kept.get(), row.subtitle().map(|s| s.to_string())),
+            (
+                Some(engine),
+                Some(engine_note(engine, Engine::SpoolframeGst))
+            )
+        );
+    }
+
+    #[cfg(feature = "clapper")]
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn choosing_clapper_keeps_it_and_says_it_waits_for_a_restart() {
+        choosing_keeps_it_and_says_it_waits_for_a_restart(crate::playback_backend::Engine::Clapper);
+    }
+
+    /// mpv is the row's third choice, kept as Clapper is.
+    #[cfg(feature = "mpv")]
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn choosing_mpv_keeps_it_and_says_it_waits_for_a_restart() {
+        choosing_keeps_it_and_says_it_waits_for_a_restart(crate::playback_backend::Engine::Mpv);
+    }
+
+    #[cfg(feature = "mpv")]
+    #[test]
+    fn the_engine_row_names_mpv_until_the_restart() {
+        use crate::playback_backend::Engine;
+        assert_eq!(
+            engine_note(Engine::Mpv, Engine::SpoolframeGst),
+            "SpoolframeGst plays until Spoolframe restarts; mpv from the next start."
+        );
+    }
 
     #[test]
     fn a_new_user_s_row_shows_music_by_source_shows_by_episode_and_movies() {

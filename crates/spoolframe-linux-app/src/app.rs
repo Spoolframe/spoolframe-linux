@@ -583,6 +583,8 @@ pub enum Msg {
     SetShowHdr(bool),
     /// Relays on or off (P6-03), from the next start.
     SetUseRelays(bool),
+    /// The playback engine, from the next start.
+    SetEngine(crate::playback_backend::Engine),
     /// Telemetry settings applied from their page: kept for the next start.
     KeepTelemetry(crate::telemetry_config::Config),
     /// The session ended under the screen (signed out elsewhere, or its
@@ -2790,6 +2792,25 @@ impl Component for App {
                     );
                 }
             }
+            Msg::SetEngine(engine) => {
+                // The server is told what this client plays as the SDK
+                // opens, from the engine chosen then: kept for the next
+                // start, never swapped under a playback.
+                let said = match self.settings.set_engine(engine) {
+                    Ok(()) => format!(
+                        "Playback engine: {} · applies when Spoolframe next starts",
+                        engine.label()
+                    ),
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?engine, "the engine was not saved");
+                        format!(
+                            "Playback engine: {} could not be saved · the next start keeps the one before",
+                            engine.label()
+                        )
+                    }
+                };
+                toast_text(widgets, &said);
+            }
             Msg::SetUseRelays(on) => {
                 // The SDK's endpoint is made with or without relays.
                 self.settings.set_use_relays(on);
@@ -4078,6 +4099,17 @@ impl App {
                     set_skip_intros,
                     show_diagnostics: self.settings.show_diagnostics(),
                     set_show_diagnostics,
+                    // As kept now; one edited into the file since the
+                    // start that this build lacks shows as the running one.
+                    engine: self
+                        .settings
+                        .engine()
+                        .unwrap_or_else(|_| crate::playback_backend::chosen()),
+                    running_engine: crate::playback_backend::chosen(),
+                    set_engine: {
+                        let sender = sender.clone();
+                        Rc::new(move |engine| sender.input(Msg::SetEngine(engine)))
+                    },
                     page_size: self.settings.page_size(),
                     set_page_size: {
                         let sender = sender.clone();

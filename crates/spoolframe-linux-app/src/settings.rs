@@ -201,6 +201,25 @@ impl Settings {
         }
     }
 
+    /// Keeps `engine` for the next start (Settings › Playback): this run
+    /// plays through the one it started with. One that could not be
+    /// written is an error, and the one kept before stays: the change
+    /// applies only at a start, so there is no run for it to apply to.
+    pub fn set_engine(&mut self, engine: crate::playback_backend::Engine) -> anyhow::Result<()> {
+        let before = self.file.string(PLAYBACK, ENGINE).ok();
+        self.file.set_string(PLAYBACK, ENGINE, engine.name());
+        let written = self.write();
+        if written.is_err() {
+            match before {
+                Some(name) => self.file.set_string(PLAYBACK, ENGINE, &name),
+                None => {
+                    let _ = self.file.remove_key(PLAYBACK, ENGINE);
+                }
+            }
+        }
+        written
+    }
+
     /// Whether intros are skipped without asking (P2-10); off by default.
     pub fn skip_intros(&self) -> bool {
         self.file.boolean(PLAYBACK, SKIP_INTROS).unwrap_or(false)
@@ -413,6 +432,39 @@ mod tests {
         let path = dir.path().join("settings.ini");
         std::fs::write(&path, "[playback]\nengine=vlc\n").unwrap();
         assert!(Settings::at(&path).engine().is_err());
+    }
+
+    /// An engine that could not be kept says so, and the one kept before
+    /// stays: Settings does not show a choice the next start will not read.
+    #[cfg(any(feature = "clapper", feature = "mpv"))]
+    #[test]
+    fn an_engine_that_could_not_be_kept_is_not_taken() {
+        use crate::playback_backend::Engine;
+        let dir = tempfile::tempdir().unwrap();
+        // A file where the settings' folder would be: nothing is written.
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, "").unwrap();
+        let mut settings = Settings::at(&blocked.join("settings.ini"));
+        let before = settings.engine().unwrap();
+        let other = *Engine::ALL.iter().find(|e| **e != before).unwrap();
+        let kept = settings.set_engine(other);
+        assert_eq!((kept.is_err(), settings.engine().unwrap()), (true, before));
+    }
+
+    /// The engine chosen in Settings is the one the next start reads.
+    #[cfg(feature = "clapper")]
+    #[test]
+    fn a_chosen_engine_is_kept_for_the_next_start() {
+        use crate::playback_backend::Engine;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        Settings::at(&path).set_engine(Engine::Clapper).unwrap();
+        let chosen = Settings::at(&path).engine().unwrap();
+        Settings::at(&path)
+            .set_engine(Engine::SpoolframeGst)
+            .unwrap();
+        let back = Settings::at(&path).engine().unwrap();
+        assert_eq!((chosen, back), (Engine::Clapper, Engine::SpoolframeGst));
     }
 
     #[cfg(feature = "clapper")]
