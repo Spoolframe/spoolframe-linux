@@ -18,6 +18,8 @@ use spoolframe_linux_core::backend::{Copies, LibraryServer, RemoteMode, SearchHi
 use spoolframe_linux_core::format;
 use spoolframe_types::{Item, Library, LibraryKind, MediaId};
 
+use crate::library_browse::Server;
+
 /// The servers cards and pages name: this one, and each paired server by
 /// its server id, as the libraries last listed them.
 #[derive(Debug, Default)]
@@ -53,6 +55,21 @@ impl Servers {
     /// server not listed.
     pub fn of(&self, id: &MediaId) -> Option<LibraryServer> {
         self.paired.borrow().get(id.origin()?).cloned()
+    }
+
+    /// Each server as the user knows it, in the sidebar's order: this
+    /// one first, then the paired ones as the libraries last listed them,
+    /// online first, each half by name (the SDK's `library_groups`).
+    pub fn known(&self) -> Vec<(Server, String)> {
+        let mut paired: Vec<LibraryServer> = self.paired.borrow().values().cloned().collect();
+        paired.sort_by_key(|s| (!s.online, s.name.to_lowercase()));
+        std::iter::once((Server::Home, self.home()))
+            .chain(
+                paired
+                    .into_iter()
+                    .map(|s| (Server::Paired(s.server_id), s.name)),
+            )
+            .collect()
     }
 
     /// The paired servers online, by name, for the search's note.
@@ -706,6 +723,33 @@ mod tests {
             ),
             (Some("Bob’s Media".to_owned()), None)
         );
+    }
+
+    /// The Server filter's servers: this one first by its name, then the
+    /// paired ones as the sidebar orders them, online first by name.
+    #[test]
+    fn the_servers_known_come_in_the_sidebars_order() {
+        let servers = Servers::default();
+        servers.set_home("Home Media");
+        servers.learn(&[
+            library("1", "Movies", None),
+            library("2", "Movies", Some(server("zed", "Zed’s Media", true))),
+            library("3", "Movies", Some(server("amy", "Amy’s Media", false))),
+            library("4", "Movies", Some(bob())),
+        ]);
+        let names: Vec<String> = servers.known().into_iter().map(|(_, n)| n).collect();
+        assert_eq!(
+            names,
+            ["Home Media", "Bob’s Media", "Zed’s Media", "Amy’s Media"]
+        );
+    }
+
+    /// Each is kept by its server id, never its name.
+    #[test]
+    fn a_paired_server_known_is_keyed_by_its_id() {
+        let servers = Servers::default();
+        servers.learn(&[library("2", "Movies", Some(bob()))]);
+        assert_eq!(servers.known()[1].0, Server::Paired("bob".into()));
     }
 
     #[test]

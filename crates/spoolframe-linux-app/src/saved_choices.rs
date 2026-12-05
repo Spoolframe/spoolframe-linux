@@ -174,6 +174,7 @@ mod tests {
     use spoolframe_linux_core::testing::{TestDir, runtime};
 
     use super::*;
+    use crate::library_browse::Server;
     use crate::saved_queue::written;
 
     fn profile(username: &str) -> Profile {
@@ -299,6 +300,66 @@ mod tests {
         assert_eq!(
             (reopened.get("movies"), reopened.get("shows")),
             (Some(&newest()), Some(&newest()))
+        );
+    }
+
+    /// A choice saved before servers could be picked still reads, with
+    /// none picked.
+    #[test]
+    fn a_choice_saved_before_servers_reads_with_none() {
+        let client = MockClient::new();
+        let file = serde_json::json!({
+            "movies": { "sort": { "key": "added", "descending": true }, "filter": {} }
+        });
+        write(
+            store(&client, "andrey"),
+            CHOICES,
+            Some(serde_json::to_vec(&file).unwrap()),
+        );
+        written();
+        assert_eq!(read(&client, None, "andrey").get("movies"), Some(&newest()));
+    }
+
+    /// The servers picked come back with the rest.
+    #[test]
+    fn the_servers_picked_come_back() {
+        let client = MockClient::new();
+        let picked = Choice {
+            servers: vec![Server::Home, Server::Paired("k5d2r8w1".into())],
+            ..newest()
+        };
+        read(&client, None, "andrey").set("movies", picked.clone());
+        written();
+        assert_eq!(read(&client, None, "andrey").get("movies"), Some(&picked));
+    }
+
+    /// Servers saved by name, as a build before this one did, are dropped;
+    /// the rest of the choice stays, and so do the other libraries'.
+    #[test]
+    fn servers_saved_by_name_are_dropped_alone() {
+        let client = MockClient::new();
+        let file = serde_json::json!({
+            "movies": {
+                "sort": { "key": "added", "descending": true },
+                "filter": {},
+                "servers": ["Cabin", { "paired": "k5d2r8w1" }]
+            },
+            "shows": { "sort": { "key": "added", "descending": true }, "filter": {} }
+        });
+        write(
+            store(&client, "andrey"),
+            CHOICES,
+            Some(serde_json::to_vec(&file).unwrap()),
+        );
+        written();
+        let reopened = read(&client, None, "andrey");
+        let paired = Choice {
+            servers: vec![Server::Paired("k5d2r8w1".into())],
+            ..newest()
+        };
+        assert_eq!(
+            (reopened.get("movies"), reopened.get("shows")),
+            (Some(&paired), Some(&newest()))
         );
     }
 

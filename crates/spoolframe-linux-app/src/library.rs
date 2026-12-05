@@ -27,15 +27,15 @@ use std::sync::Arc;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use spoolframe_linux_core::backend::{
-    BackendError, Counted, FilterPart, ItemFilter, ItemFilterValues, ItemSort, LibrarySource,
-    MetaScope, Session, SortKey,
+    BackendError, Counted, FilterPart, ItemFilterValues, ItemSort, LibrarySource, MetaScope,
+    Session, SortKey,
 };
 use spoolframe_types::{Item, Library, LibraryId};
 use tracing::Instrument as _;
 use tracing::field::Empty;
 
 use crate::library_browse::{
-    self as browse, Body, Choice, First, Noun, Plan, Request, Section, Value,
+    self as browse, Body, Choice, First, Noun, Part, Plan, Request, Section, Value,
 };
 use crate::perf::{self, Cause};
 use crate::saved_choices::SavedChoices;
@@ -697,7 +697,7 @@ async fn present(
 ) -> Result<bool, BackendError> {
     if let Some(values) = &values {
         let before = choice.clone();
-        choice.keep_listed_sources(values);
+        choice.keep_listed(values);
         // A source gone is gone from the saved choice too, so it does not
         // come back should the library list it again.
         tracing::Span::current().record("sources_dropped", choice != before);
@@ -747,6 +747,7 @@ fn scoped_view(base: Base, values: Option<ItemFilterValues>, scope: MetaScope) -
             noun: browse::noun(base.library.kind),
             base,
             values,
+            scope,
         });
     };
     let mut scoped = scoped.borrow_mut();
@@ -766,6 +767,7 @@ fn scoped_view(base: Base, values: Option<ItemFilterValues>, scope: MetaScope) -
         noun: browse::noun(base.library.kind),
         base,
         values,
+        scope,
     });
     views.push((scope, view.clone()));
     view
@@ -894,6 +896,8 @@ struct Shared {
     base: Base,
     /// What the library's items are called, for its count.
     noun: Noun,
+    /// The scope it shows, which `values` are of.
+    scope: MetaScope,
     /// What the library offers in the scope shown; `None` when that did
     /// not load, and the page has no menus.
     values: Option<ItemFilterValues>,
@@ -953,7 +957,16 @@ struct Widgets {
     /// Rows past a long section's first ones, shown once ticked or once
     /// "Show all" is pressed.
     more: Vec<gtk::CheckButton>,
-    resets: Vec<(FilterPart, gtk::Button)>,
+    resets: Vec<(Part, gtk::Button)>,
+    /// The source rows, each by its source, shown while on a server
+    /// picked ([`Choice::shows_source`]), and each row's check.
+    sources: Vec<(LibraryId, gtk::Widget, gtk::CheckButton)>,
+    /// The Source section, shown with two rows or more to pick from, or
+    /// while one is picked ([`Choice::shows_sources`]).
+    source_section: Option<gtk::Box>,
+    /// A long Source section's "Show all", and whether it was pressed: it
+    /// folds the sources of the servers picked, not every source.
+    source_fold: Option<(gtk::Button, Rc<std::cell::Cell<bool>>)>,
     /// The years offered, newest first, and the From and To dropdowns.
     years: Option<(Vec<u16>, gtk::DropDown, gtk::DropDown)>,
     bar: gtk::Box,
@@ -1117,12 +1130,20 @@ impl View {
         let mut choice = desired
             .clone()
             .unwrap_or_else(|| self.choice.borrow().clone());
+        let before = choice.clone();
         edit(&mut choice);
+        // The values are the shown scope's: a choice in another is kept
+        // to that scope's list as it comes ([`present`]).
+        if let Some(values) = &self.shared.values
+            && choice.scope() == self.choice.borrow().scope()
+        {
+            choice.settle(&before, values);
+        }
         let span = tracing::Span::current();
         span.record("scope", tracing::field::debug(choice.scope()));
         span.record("sort", tracing::field::debug(choice.sort.key));
         span.record("descending", choice.sort.descending);
-        span.record("filter_parts", browse::parts_in_use(&choice.filter));
+        span.record("filter_parts", choice.badge());
         if choice == *self.choice.borrow() {
             if desired.is_some_and(|desired| desired != choice) {
                 // Back to what shows while another is on its way: that
@@ -1603,7 +1624,40 @@ impl View {
             }
         }
         for (part, reset) in &widgets.resets {
-            reset.set_visible(browse::in_use(filter, *part));
+            reset.set_visible(choice.uses(*part));
+        }
+        let listed = self
+            .shared
+            .values
+            .as_ref()
+            .map_or(&[][..], |v| v.sources.as_slice());
+        let offered: Vec<bool> = widgets
+            .sources
+            .iter()
+            .map(|(id, row, _)| {
+                let shows = listed
+                    .iter()
+                    .find(|s| s.id == *id)
+                    .is_none_or(|s| choice.shows_source(s));
+                row.set_visible(shows);
+                shows
+            })
+            .collect();
+        if let Some((show_all, pressed)) = &widgets.source_fold {
+            let (unfolded, folded) = browse::fold(&offered, pressed.get());
+            for ((_, _, check), unfolded) in widgets.sources.iter().zip(unfolded) {
+                check.set_visible(unfolded || check.is_active());
+            }
+            if let Some(n) = folded {
+                show_all.set_label(&browse::show_all_label(
+                    Part::Filter(FilterPart::Sources),
+                    n,
+                ));
+            }
+            show_all.set_visible(folded.is_some());
+        }
+        if let Some(section) = &widgets.source_section {
+            section.set_visible(choice.shows_sources(listed));
         }
         if let Some((years, from, to)) = &widgets.years {
             from.set_selected(year_index(years, filter.year_from));
@@ -1611,7 +1665,7 @@ impl View {
         }
         widgets.clear.set_sensitive(choice.filters());
 
-        let parts = browse::parts_in_use(filter);
+        let parts = choice.badge();
         widgets.badge.set_label(&parts.to_string());
         widgets
             .badge
@@ -1630,7 +1684,8 @@ impl View {
             .values
             .as_ref()
             .map_or(&[][..], |v| v.sources.as_slice());
-        let chips = browse::chips(filter, sources);
+        let servers = &self.shared.base.cards.servers;
+        let chips = browse::chips(&choice, sources, &servers.known());
         let chips_made = chips.len();
         // A scope alone has no chip: the header bar shows it.
         let shown = !chips.is_empty() && self.shared.values.is_some();
@@ -1675,7 +1730,7 @@ fn clear_all(view: &Weak<View>, classes: &[&str]) -> gtk::Button {
         .css_classes(classes)
         .build();
     clear.connect_clicked(on(view, |view| {
-        view.change(Cause::Clear, |c| c.filter = ItemFilter::default())
+        view.change(Cause::Clear, Choice::clear_filters)
     }));
     clear
 }
@@ -1769,7 +1824,8 @@ impl Widgets {
         head.append(&clear);
         column.append(&head);
         let mut parts = Parts::default();
-        let sections = browse::sections(values);
+        let servers = &shared.base.cards.servers;
+        let sections = browse::sections(values, shared.scope, &servers.known());
         for section in &sections {
             column.append(&parts.section(view, section));
         }
@@ -1901,6 +1957,9 @@ impl Widgets {
             checks: parts.checks,
             more: parts.more,
             resets: parts.resets,
+            sources: parts.sources,
+            source_section: parts.source_section,
+            source_fold: parts.source_fold,
             years: parts.years,
             bar,
             offline,
@@ -2040,7 +2099,10 @@ struct Parts {
     toggles: Vec<(Value, gtk::ToggleButton)>,
     checks: Vec<(Value, gtk::CheckButton)>,
     more: Vec<gtk::CheckButton>,
-    resets: Vec<(FilterPart, gtk::Button)>,
+    resets: Vec<(Part, gtk::Button)>,
+    sources: Vec<(LibraryId, gtk::Widget, gtk::CheckButton)>,
+    source_section: Option<gtk::Box>,
+    source_fold: Option<(gtk::Button, Rc<std::cell::Cell<bool>>)>,
     years: Option<(Vec<u16>, gtk::DropDown, gtk::DropDown)>,
 }
 
@@ -2065,15 +2127,20 @@ impl Parts {
             .css_classes(["flat", "accent", "filter-reset"])
             .build();
         reset.connect_clicked(on(view, move |view| {
-            view.change(Cause::Filter, |c| c.reset(part))
+            view.change(Cause::Filter, |c| c.clear(part))
         }));
         head.append(&reset);
         self.resets.push((part, reset));
         column.append(&head);
         match (&section.body, part) {
-            (Body::Checks(list), FilterPart::Watched) => column.append(&self.watched(view, list)),
+            (Body::Checks(list), Part::Filter(FilterPart::Watched)) => {
+                column.append(&self.watched(view, list))
+            }
             (Body::Checks(list), _) => self.checks(view, part, list, &column),
             (Body::Years(offered), _) => column.append(&self.years(view, offered)),
+        }
+        if part == Part::Filter(FilterPart::Sources) {
+            self.source_section = Some(column.clone());
         }
         column
     }
@@ -2103,13 +2170,7 @@ impl Parts {
     /// A check row per value with its count when the server says, laid
     /// out in [`browse::columns`]; a long single column shows its first
     /// rows and "Show all".
-    fn checks(
-        &mut self,
-        view: &Weak<View>,
-        part: FilterPart,
-        list: &[browse::Check],
-        column: &gtk::Box,
-    ) {
+    fn checks(&mut self, view: &Weak<View>, part: Part, list: &[browse::Check], column: &gtk::Box) {
         let across = browse::columns(part, list.len());
         let grid = gtk::Grid::builder()
             .column_spacing(16)
@@ -2128,7 +2189,20 @@ impl Parts {
                 }
             });
             let n = n as u32;
-            grid.attach(&button, (n % across) as i32, (n / across) as i32, 1, 1);
+            // A source's row is in a box of its own: the box is hidden off
+            // the servers picked, the button folded under "Show all", and
+            // neither undoes the other.
+            let row: gtk::Widget = match &check.value {
+                Value::Source(id) => {
+                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                    row.append(&button);
+                    self.sources
+                        .push((id.clone(), row.clone().upcast(), button.clone()));
+                    row.upcast()
+                }
+                _ => button.clone().upcast(),
+            };
+            grid.attach(&row, (n % across) as i32, (n / across) as i32, 1, 1);
             if folds && n as usize >= browse::SHOWN_CHECKS {
                 button.set_visible(false);
                 more.push(button.clone());
@@ -2143,11 +2217,17 @@ impl Parts {
                 .css_classes(["flat", "accent"])
                 .build();
             let rows = more.clone();
+            let pressed = Rc::new(std::cell::Cell::new(false));
+            let held = pressed.clone();
             show_all.connect_clicked(move |button| {
+                held.set(true);
                 rows.iter().for_each(|row| row.set_visible(true));
                 button.set_visible(false);
             });
             column.append(&show_all);
+            if part == Part::Filter(FilterPart::Sources) {
+                self.source_fold = Some((show_all, pressed));
+            }
         }
         self.more.extend(more);
     }
@@ -3444,14 +3524,14 @@ mod tests {
         view.change(Cause::Filter, |c| {
             c.set(&Value::Genre("Drama".into()), true)
         });
-        let shown: Vec<FilterPart> = view
+        let shown: Vec<Part> = view
             .widgets
             .resets
             .iter()
             .filter(|(_, reset)| reset.is_visible())
             .map(|(part, _)| *part)
             .collect();
-        assert_eq!(shown, vec![FilterPart::Genres]);
+        assert_eq!(shown, vec![Part::Filter(FilterPart::Genres)]);
     }
 
     #[test]
@@ -3514,7 +3594,7 @@ mod tests {
             std::time::Duration::from_secs(5),
             || holds(&scroller, view.widgets.empty.upcast_ref())
         ));
-        view.change(Cause::Filter, |c| c.filter = ItemFilter::default());
+        view.change(Cause::Filter, Choice::clear_filters);
         assert_eq!(grid_length(&scroller), 8);
     }
 
@@ -3583,6 +3663,11 @@ mod tests {
 
     /// [`meta_cache`] and its server, whose sharing a test changes.
     fn meta_parts() -> (Rc<Cache>, Arc<MockCatalog>) {
+        meta_parts_in_all(vec![source("plex:1", "Movies", "Tower"), bobs_movies()])
+    }
+
+    /// [`meta_parts`], with `in_all` the sources All lists.
+    fn meta_parts_in_all(in_all: Vec<LibrarySource>) -> (Rc<Cache>, Arc<MockCatalog>) {
         gtk::init().unwrap();
         adw::init().unwrap();
         let movies = Library {
@@ -3599,7 +3684,7 @@ mod tests {
             ..ItemFilterValues::default()
         };
         let all = ItemFilterValues {
-            sources: vec![source("plex:1", "Movies", "Tower"), bobs_movies()],
+            sources: in_all,
             ..home.clone()
         };
         let id = movies.id.clone();
@@ -3631,6 +3716,49 @@ mod tests {
             sources,
             ..ItemFilterValues::default()
         }
+    }
+
+    /// Folding counts the sources of the servers picked: with Bob picked,
+    /// his two sources show though the home server's six come first in
+    /// All, and no "Show all" is left over them.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn the_sources_of_a_server_picked_show_though_others_come_first() {
+        let mut in_all: Vec<LibrarySource> = (1..=6)
+            .map(|n| source(&format!("plex:{n}"), &format!("Movies {n}"), "Tower"))
+            .collect();
+        in_all.push(bobs_movies());
+        in_all.push(source("fed:bob:plex:2", "Kids", "Bob's Media"));
+        let (cache, _) = meta_parts_in_all(in_all);
+        let (home, _) = open_in(&cache, LibraryKind::Movies);
+        scope_toggle(&home, MetaScope::All).set_active(true);
+        let all = remade(&cache, &home);
+        check(&all, &Value::Server(browse::Server::Paired("bob".into()))).set_active(true);
+        let shown: Vec<String> = all
+            .widgets
+            .checks
+            .iter()
+            .filter_map(|(value, button)| match value {
+                Value::Source(id) => Some((id, button)),
+                _ => None,
+            })
+            .filter(|(_, button)| {
+                button.is_visible() && button.parent().is_some_and(|row| row.is_visible())
+            })
+            .map(|(id, _)| id.to_string())
+            .collect();
+        let show_all = all
+            .widgets
+            .source_fold
+            .as_ref()
+            .map(|(b, _)| b.is_visible());
+        assert_eq!(
+            (shown, show_all),
+            (
+                vec!["fed:bob:plex:1".to_owned(), "fed:bob:plex:2".to_owned()],
+                Some(false)
+            )
+        );
     }
 
     /// Sharing changed while Movies is open with Kids chosen: Kids is no
@@ -3736,7 +3864,7 @@ mod tests {
         let (home, _) = open_in(&cache, LibraryKind::Movies);
         scope_toggle(&home, MetaScope::All).set_active(true);
         let all = remade(&cache, &home);
-        all.change(Cause::Filter, |c| c.filter = ItemFilter::default());
+        all.change(Cause::Filter, Choice::clear_filters);
         let back = remade(&cache, &all);
         assert!(scope_toggle(&back, MetaScope::Home).is_active());
         assert!(
@@ -3746,6 +3874,48 @@ mod tests {
                 .iter()
                 .any(|(v, _)| *v == Value::Source(bobs_movies().id))
         );
+    }
+
+    /// Past Home the pane offers each Spoolframe server: ticking the
+    /// paired one asks for its sources, hides the other sources' rows (and
+    /// the Source section, one row being no choice) and puts a chip up,
+    /// counted in the badge. Back in Home the Server section and
+    /// the pick are gone.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_server_picked_in_all_asks_its_sources_and_goes_in_home() {
+        let (cache, catalog) = meta_parts();
+        let (home, _) = open_in(&cache, LibraryKind::Movies);
+        let bobs = Value::Server(browse::Server::Paired("bob".into()));
+        assert!(!home.widgets.checks.iter().any(|(v, _)| *v == bobs));
+        scope_toggle(&home, MetaScope::All).set_active(true);
+        let all = remade(&cache, &home);
+        check(&all, &bobs).set_active(true);
+        assert!(crate::ui_test::spin_until(
+            std::time::Duration::from_secs(5),
+            || catalog.sorted_asked().last().is_some_and(|(_, _, filter)| {
+                filter.as_ref().map(|f| f.sources.clone()) == Some(vec![bobs_movies().id])
+            })
+        ));
+        let towers = |view: &View| {
+            view.widgets
+                .sources
+                .iter()
+                .find(|(id, _, _)| id.to_string() == "plex:1")
+                .map(|(_, row, _)| row.is_visible())
+        };
+        assert_eq!(towers(&all), Some(false));
+        // Bob's one source is no choice: the Source section hides.
+        assert_eq!(
+            all.widgets.source_section.as_ref().map(|s| s.is_visible()),
+            Some(false)
+        );
+        assert_eq!(all.widgets.badge.label(), "1");
+        assert!(all.choice.borrow().filter.sources.is_empty());
+        scope_toggle(&all, MetaScope::Home).set_active(true);
+        let back = remade(&cache, &all);
+        assert!(!back.widgets.checks.iter().any(|(v, _)| *v == bobs));
+        assert!(back.choice.borrow().servers.is_empty());
     }
 
     /// A scope toggled is one interaction, down to the page it presents:
