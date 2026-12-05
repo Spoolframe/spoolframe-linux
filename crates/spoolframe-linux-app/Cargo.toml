@@ -42,6 +42,7 @@ gst = { workspace = true }
 gst-play = { workspace = true }
 gst-base = { workspace = true }
 gst-plugin-gtk4 = { workspace = true }
+clapper = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 snmalloc-rs = { workspace = true }
@@ -50,6 +51,18 @@ seccompiler = { workspace = true }
 libc = { workspace = true }
 rustls = { workspace = true }
 stratum-dsp = { version = "1", default-features = false }
+
+[features]
+default = []
+# The Clapper playback engine (playback_backend::clapper), beside
+# SpoolframeGst; it needs libclapper 0.10 to build and run. Without it the
+# engine is not in the build, and a settings file naming it fails the
+# start rather than playing through another engine.
+clapper = ["dep:clapper"]
+# The mpv engine (playback_backend::mpv), through libmpv 0.42 (client API
+# 2.x), which it links by name (src/playback_backend/mpv/ffi.rs). As for
+# Clapper, a build without it has no mpv to choose.
+mpv = []
 
 [dev-dependencies]
 tempfile = { workspace = true }

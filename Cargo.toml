@@ -75,6 +75,11 @@ gst-base = { package = "gstreamer-base", version = "0.25" }
 # the sink a GL context. Without them every frame is copied out of the
 # decoder and converted on the CPU, which 4K cannot keep up with.
 gst-plugin-gtk4 = { version = "0.15", features = ["gtk_v4_20", "dmabuf", "wayland", "x11egl"] }
+# The Clapper engine: libclapper's player (playbin3 under its own thread
+# and state machine), through gtk-rs-style bindings generated from its GIR
+# (gitlab.gnome.org/JanGernert/clapper-rs). v0_10: libclapper 0.10, what
+# nixpkgs and the Flatpak manifest build.
+clapper = { package = "clapper-player", version = "0.10.1", features = ["v0_10"] }
 # QR codes for a phone to scan (P3-05's sign-in with your phone); the
 # encoder only, the app draws the modules itself. `std` for its error to
 # be a std::error::Error (since 0.15, which is no_std without it).

@@ -18,6 +18,9 @@ exceptions = [
   { crate = "spoolframe-policy", allow = ["GPL-3.0-or-later"] },
   { crate = "spoolframe-linux-core", allow = ["GPL-3.0-or-later"] },
   { crate = "spoolframe-linux-app", allow = ["GPL-3.0-or-later"] },
+  # libclapper's Rust bindings (the Clapper engine), GPL as the client is.
+  { crate = "clapper-player", allow = ["GPL-3.0-or-later"] },
+  { crate = "clapper-player-sys", allow = ["GPL-3.0-or-later"] },
 ]
 
 # Accepted advisories (PX-11), so `cargo deny --locked check advisories`

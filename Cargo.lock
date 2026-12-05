@@ -864,6 +864,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "clapper-player"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "58f3c484aace898837e6d781aeb8d4a84351a712064668146a59b2da52586e4e"
+dependencies = [
+ "bitflags 2.13.2",
+ "clapper-player-sys",
+ "gio",
+ "glib",
+ "gstreamer",
+ "libc",
+]
+
+[[package]]
+name = "clapper-player-sys"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2bd5c3733c27a52f6ae4669961424090148c729daad665db618103457dcae02"
+dependencies = [
+ "gio-sys",
+ "glib-sys",
+ "gobject-sys",
+ "gstreamer-sys",
+ "libc",
+ "system-deps 7.0.8",
+]
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6594,6 +6622,7 @@ version = "0.8.0"
 dependencies = [
  "anyhow",
  "clap",
+ "clapper-player",
  "foyer",
  "glib-build-tools",
  "gst-plugin-gtk4",

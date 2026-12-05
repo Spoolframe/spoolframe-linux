@@ -68,6 +68,13 @@ in {
       pkgs.libfido2
       # The device key and sessions in the Secret Service.
       pkgs.libsecret
+      # The Clapper playback engine: libclapper and its clapper-0.0.pc
+      # (the -dev output), for clapper-player-sys.
+      pkgs.clapper-unwrapped.dev
+      # The mpv playback engine: libmpv (mpv-unwrapped's lib, 0.42 at the
+      # locked nixpkgs). The app links -lmpv by name, which the
+      # package's lib on the linker's path answers; no pkg-config.
+      pkgs.mpv-unwrapped
       # scripts/gen-licenses.py, the open source license list.
       pkgs.python3
     ]
