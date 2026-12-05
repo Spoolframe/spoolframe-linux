@@ -53,7 +53,7 @@ rustls = { workspace = true }
 stratum-dsp = { version = "1", default-features = false }
 
 [features]
-default = []
+default = ["clapper"]
 # The Clapper playback engine (playback_backend::clapper), beside
 # SpoolframeGst; it needs libclapper 0.10 to build and run. Without it the
 # engine is not in the build, and a settings file naming it fails the
