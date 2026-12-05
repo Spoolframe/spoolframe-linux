@@ -7,7 +7,12 @@
 # - A passkey on a phone proves the phone is near over Bluetooth, through
 #   BlueZ on the system bus.
 # - Hardware video decoding goes through VA-API (vah265dec and friends),
-#   which needs the system's graphics drivers.
+#   which needs the system's graphics drivers. On NVIDIA, NVDEC (mpv's
+#   nvdec, GStreamer's nvcodec) needs libcuda.so.1, which the host's
+#   NVIDIA driver puts in /run/opengl-driver/lib; the package looks there
+#   by RUNPATH. So there is no CUDA option: a host with `hardware.nvidia`
+#   set up and `hardware.graphics.enable` (set below) has it, and a host
+#   without has nothing to turn on.
 # - Invite links (spoolframe://invite?…, P6-01) open in the app: its
 #   desktop entry handles the scheme, and the module makes it the default.
 #
@@ -26,9 +31,40 @@ in {
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = packageFor pkgs;
-      defaultText = lib.literalMD "this flake's `spoolframe-linux` package";
-      description = "The Spoolframe Linux client to install.";
+      # The engines are this default's: a package given here is
+      # installed as it is, engines and all.
+      default = (packageFor pkgs).override {
+        withClapper = cfg.engines.clapper.enable;
+        withMpv = cfg.engines.mpv.enable;
+      };
+      defaultText = lib.literalMD "this flake's `spoolframe-linux` package, with the engines below";
+      description = ''
+        The Spoolframe Linux client to install. The engine options below
+        build the default one; a package given here is installed as it
+        is, and they do not change it.
+      '';
+    };
+
+    engines = {
+      clapper.enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Build the Clapper playback engine (libclapper over GStreamer)
+          into the default package. It is the engine the app plays
+          through when its settings name none; without it, that is
+          SpoolframeGst, which is always built.
+        '';
+      };
+
+      mpv.enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Build the mpv playback engine (libmpv) into the default package.
+          Off drops libmpv and its FFmpeg from the closure.
+        '';
+      };
     };
 
     securityKeys = lib.mkOption {

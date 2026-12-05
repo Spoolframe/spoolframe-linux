@@ -65,6 +65,44 @@
           inherit spoolframe-linux;
         };
         formatter = pkgs.alejandra;
+
+        # The NixOS module, evaluated: its engine options build the default
+        # package, and a package the host gives is installed as given,
+        # though it has no `.override`. Checked as the check is evaluated.
+        checks.nixos-module = let
+          installed = config:
+            map (p: p.drvPath)
+            (inputs.nixpkgs.lib.nixosSystem {
+              inherit (pkgs.stdenv.hostPlatform) system;
+              modules = [
+                inputs.self.nixosModules.default
+                {
+                  boot.isContainer = true;
+                  system.stateVersion = "25.11";
+                  programs.spoolframe = {enable = true;} // config;
+                }
+              ];
+            }).config.environment.systemPackages;
+          given = derivation {
+            name = "spoolframe-given";
+            inherit (pkgs.stdenv.hostPlatform) system;
+            builder = "/bin/sh";
+            args = ["-c" "echo > $out"];
+          };
+          bare = spoolframe-linux.override {
+            withClapper = false;
+            withMpv = false;
+          };
+        in
+          assert builtins.elem given.drvPath (installed {
+            package = given;
+            engines.mpv.enable = false;
+          });
+          assert builtins.elem bare.drvPath (installed {
+            engines.clapper.enable = false;
+            engines.mpv.enable = false;
+          });
+            pkgs.runCommand "nixos-module" {} "touch $out";
       };
     };
 }
