@@ -2,7 +2,7 @@
 
 ## 0.8.2 — 2026-12-07
 
-Built with the Spoolframe SDK crates 0.20.1, for the server's 0.20.
+Built with the Spoolframe SDK crates 0.20.2, for the server's 0.20.
 
 - Picture subtitles (PGS, VobSub, DVB):
   - **Settings › Playback › Picture subtitles** offers the server's four

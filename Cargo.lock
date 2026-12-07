@@ -6582,9 +6582,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-client-sdk"
-version = "0.20.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a48da01c067b22b2dd8bf1d3b2341e42f896d5ac2bbaee598354b97c854d4d8"
+checksum = "3392bc13bce2ca32a07f790667fe797fe6b8f8d4bc2870b64ce67abe6b48fc07"
 dependencies = [
  "argon2 0.6.0",
  "async-trait",
@@ -6695,9 +6695,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-policy"
-version = "0.20.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4a612043dc6eb16c154dac9ee64f9180ce35f803760a178a4f3ec48f521a4e6"
+checksum = "c704b2e3e227fd7f8fd6e73cc3494195cbfcdc44235717a8d477c00cc7803ac3"
 dependencies = [
  "serde",
  "spoolframe-protocol",
@@ -6706,9 +6706,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-protocol"
-version = "0.20.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b0c13bd1c39af9be3ca834d6b417769430f194ed22dc037df1d7322e908ccf5"
+checksum = "49130e7bdc17130e6f71cf5767e15fb6c1d87ab505bb5b4d3e260e1f9f213347"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -6728,9 +6728,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-telemetry"
-version = "0.20.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8b5b6f5bc896d3248486d68ae8fbba781583ea807feb6755e23bbdb2c16e3c3"
+checksum = "90a9880e7a4f84de33c5421f12abd64a9185a7cc6c3021e58d0511f9a387352f"
 dependencies = [
  "async-trait",
  "axum",
@@ -6756,9 +6756,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-test-dir"
-version = "0.20.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c244c5b26b5360080b825388e23d120eb55333275d5910a2dddd9f377004184a"
+checksum = "4088b6c63137d489c63e284b1d794725652c5b7d79e4d0d47cd48a869879ac5d"
 dependencies = [
  "tmpdir",
  "tokio",
@@ -6766,9 +6766,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-types"
-version = "0.20.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04c7584a8119802109497e24ff1d964245bcbbea0d6b6a90692820f12dc5563d"
+checksum = "408f3ac68cc19bbcf2e522c2e28a13c3df823fbbfab47e3a74d3dd6cb81996ed"
 dependencies = [
  "serde",
  "serde_json",
