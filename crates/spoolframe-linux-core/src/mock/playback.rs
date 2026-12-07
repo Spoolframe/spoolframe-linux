@@ -94,6 +94,9 @@ pub struct MockPlayback {
     copying_subtitle: bool,
     /// The SRT `read_subtitle` answers, if not the one cue it has.
     subtitle_text: Option<String>,
+    /// `change_audio` is served (feature `spoolframe:change-audio`); a
+    /// server without it refuses, as one before 0.20 does.
+    changing_audio: bool,
     previews: PreviewsAnswer,
     preview_asks: AtomicU32,
     next_handle: AtomicU64,
@@ -111,6 +114,8 @@ struct State {
     playlist: Option<PlaylistPage>,
     upcoming: Option<Vec<PlaylistEntry>>,
     playlist_calls: Vec<PlaylistCall>,
+    audio_changes: Vec<(u32, Duration)>,
+    overrides: Vec<(MediaId, Selection)>,
 }
 
 /// A playback the session has open.
@@ -145,6 +150,7 @@ impl MockPlayback {
             subtitle_asks: AtomicU32::new(0),
             copying_subtitle: false,
             subtitle_text: None,
+            changing_audio: false,
             previews: PreviewsAnswer::None,
             preview_asks: AtomicU32::new(0),
             next_handle: AtomicU64::new(1),
@@ -212,6 +218,12 @@ impl MockPlayback {
         self
     }
 
+    /// Serves `change_audio`, as a server from 0.20 does.
+    pub fn changing_audio(mut self) -> Self {
+        self.changing_audio = true;
+        self
+    }
+
     pub fn with_previews(mut self, answer: PreviewsAnswer) -> Self {
         self.previews = answer;
         self
@@ -261,6 +273,16 @@ impl MockPlayback {
     /// Every `change_quality`, with the position it was sent from.
     pub fn quality_changes(&self) -> Vec<(PlaybackQuality, Duration)> {
         self.lock().quality_changes.clone()
+    }
+
+    /// Every `change_audio` served, with the position it was sent from.
+    pub fn audio_changes(&self) -> Vec<(u32, Duration)> {
+        self.lock().audio_changes.clone()
+    }
+
+    /// Every `set_track_override`, in order.
+    pub fn overrides(&self) -> Vec<(MediaId, Selection)> {
+        self.lock().overrides.clone()
     }
 
     /// The link rates of every `limit_playback`.
@@ -766,10 +788,31 @@ impl Session for MockPlayback {
 
     fn set_track_override<'a>(
         &'a self,
-        _id: &'a MediaId,
-        _selection: Selection,
+        id: &'a MediaId,
+        selection: Selection,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.lock().overrides.push((id.clone(), selection));
+            Ok(())
+        })
+    }
+
+    /// Planned again with audio track `audio`, as it plays (converted or
+    /// direct); refused as unknown without [`Self::changing_audio`].
+    fn change_audio<'a>(
+        &'a self,
+        handle: &'a PlaybackHandle,
+        audio: u32,
+        position: Duration,
+    ) -> BoxFuture<'a, Result<PlaybackChange, BackendError>> {
+        Box::pin(async move {
+            if !self.changing_audio {
+                return Err(BackendError::Unsupported("change_audio".into()));
+            }
+            self.lock().audio_changes.push((audio, position));
+            self.with_open(handle, |p| p.selection.audio = Some(audio))?;
+            self.replan(handle, self.converting.is_some())
+        })
     }
 
     fn previews<'a>(&'a self, _id: &'a MediaId) -> BoxFuture<'a, Result<Previews, BackendError>> {

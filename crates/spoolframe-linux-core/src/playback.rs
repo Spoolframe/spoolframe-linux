@@ -96,6 +96,25 @@ impl PlaybackBackend for Adapter {
             .await
             .map_err(error)
     }
+    /// Another audio track mid-play; a session without it is a server
+    /// without the feature, as the SDK's own default says.
+    async fn audio(
+        &self,
+        h: &PlaybackHandle,
+        audio: u32,
+        replan: &Replan,
+    ) -> Result<PlaybackChange, SdkError> {
+        default_bitmap(replan.bitmap)?;
+        self.0
+            .change_audio(h, audio, replan.position)
+            .await
+            .map_err(|e| match e {
+                BackendError::Unsupported(_) => SdkError::FeatureOff {
+                    feature: spoolframe_protocol::Feature::ChangeAudio,
+                },
+                other => error(other),
+            })
+    }
     async fn set_track_override(
         &self,
         item: &MediaId,

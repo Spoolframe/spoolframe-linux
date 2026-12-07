@@ -1424,6 +1424,19 @@ pub trait Session: Send + Sync {
         Box::pin(async { Err(BackendError::Unsupported("change_quality".into())) })
     }
 
+    /// Plans a playing playback again with audio track `audio` (its place
+    /// in the item's tracks) from `position`, and the server keeps it as
+    /// the person's pick (feature `spoolframe:change-audio`). `Unsupported`
+    /// is a server without the feature: nothing changed.
+    fn change_audio<'a>(
+        &'a self,
+        _handle: &'a PlaybackHandle,
+        _audio: u32,
+        _position: Duration,
+    ) -> BoxFuture<'a, Result<PlaybackChange, BackendError>> {
+        Box::pin(async { Err(BackendError::Unsupported("change_audio".into())) })
+    }
+
     /// Up to `length` bytes of a converted playback's output from
     /// `offset`, for its `epoch` (P2-04). A read past what is encoded
     /// waits a while on the server and may come back empty and not

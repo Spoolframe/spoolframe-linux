@@ -60,6 +60,72 @@ pub fn stream_tracks(
         .collect()
 }
 
+/// The item's audio track each of the player's `streams` audio streams
+/// is, in their order, as `plan` sends them: a direct play's file holds
+/// the item's tracks in their order; a converted output holds the one it
+/// was planned with (as the SDK's `map_selection` picks them).
+pub fn audio_stream_tracks(
+    tracks: &MediaTracks,
+    plan: &PlaybackPlan,
+    streams: usize,
+) -> Vec<Option<u32>> {
+    (0..streams)
+        .map(|n| match plan {
+            PlaybackPlan::Direct { .. } => (n < tracks.audio.len()).then_some(n as u32),
+            PlaybackPlan::Converted {
+                audio: Some(audio), ..
+            } if n == 0 => Some(audio.index),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How a pick of one of the item's audio tracks is carried out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioPick {
+    /// It plays already: nothing changes, nothing is kept.
+    Playing,
+    /// A direct play's file has it: the engine switches to this stream.
+    Stream(usize),
+    /// A conversion carries one track: the server plans it again
+    /// (`change_audio`). Never for a direct play, which a re-plan can
+    /// turn into a conversion.
+    Replan,
+    /// A direct play whose file lacks it: the playback starts again
+    /// with it.
+    Restart,
+}
+
+/// How to play the item's audio track `track`: `streams` is what each
+/// audio stream is ([`audio_stream_tracks`]), `playing` the stream that
+/// plays, `direct` whether the plan is a direct play.
+pub fn audio_pick(
+    streams: &[Option<u32>],
+    playing: Option<usize>,
+    direct: bool,
+    track: u32,
+) -> AudioPick {
+    if playing.and_then(|p| streams.get(p).copied().flatten()) == Some(track) {
+        return AudioPick::Playing;
+    }
+    match (direct, streams.iter().position(|s| *s == Some(track))) {
+        (true, Some(stream)) => AudioPick::Stream(stream),
+        (true, None) => AudioPick::Restart,
+        (false, _) => AudioPick::Replan,
+    }
+}
+
+/// The item's audio tracks, where the server lists them: the menu offers
+/// every one, not only the streams that play, and a pick goes to the
+/// playback, which decides how it is carried out ([`audio_pick`]).
+pub struct ServerAudio {
+    /// Each track's place in the item's audio tracks, and its name.
+    pub tracks: Vec<(u32, String)>,
+    /// The track playing now, for the menu's mark.
+    pub playing: Rc<dyn Fn() -> Option<u32>>,
+    pub pick: Rc<dyn Fn(u32)>,
+}
+
 /// Subtitle lists longer than this get a search field.
 pub const SEARCH_FROM: usize = 3;
 
@@ -131,6 +197,7 @@ pub fn menu(
     subtitles_on: &Rc<Cell<bool>>,
     failed: Rc<dyn Fn(&str)>,
     quality: Option<QualityMenu>,
+    server_audio: Option<ServerAudio>,
     SubtitleExtras {
         find,
         timing,
@@ -149,17 +216,23 @@ pub fn menu(
         .width_request(MENU_WIDTH)
         .build();
 
-    let audio_names: Vec<String> = info
-        .audio
-        .iter()
-        .map(|s| {
-            stream_label(
-                s.language.as_deref(),
-                s.codec.as_deref(),
-                s.channels.map(format::channels),
-            )
-        })
-        .collect();
+    // The server's tracks where it lists them; else (a download) the
+    // file's streams.
+    let audio_names: Vec<String> = match &server_audio {
+        Some(server) => server.tracks.iter().map(|(_, name)| name.clone()).collect(),
+        None => info
+            .audio
+            .iter()
+            .map(|s| {
+                stream_label(
+                    s.language.as_deref(),
+                    s.codec.as_deref(),
+                    s.channels.map(format::channels),
+                )
+            })
+            .collect(),
+    };
+    let server_audio = server_audio.map(Rc::new);
     let audio = PickList::new(&audio_names);
     column.append(&heading("Audio"));
     column.append(&audio.list);
@@ -252,13 +325,25 @@ pub fn menu(
     });
 
     {
-        let (picker, info, marks, failed) =
-            (picker.clone(), info.clone(), audio.clone(), failed.clone());
+        let (picker, info, marks, failed, server) = (
+            picker.clone(),
+            info.clone(),
+            audio.clone(),
+            failed.clone(),
+            server_audio.clone(),
+        );
         audio.list.connect_row_activated(move |_, row| {
+            let position = row.index() as usize;
+            if let Some(server) = &server {
+                if let Some(&(track, _)) = server.tracks.get(position) {
+                    marks.mark(Some(position));
+                    (server.pick)(track);
+                }
+                return;
+            }
             let Some(picker) = picker.upgrade() else {
                 return;
             };
-            let position = row.index() as usize;
             match picker.select_audio(&info, position) {
                 Ok(()) => marks.mark(Some(position)),
                 Err(e) => {
@@ -368,11 +453,13 @@ pub fn menu(
         let Some(picker) = picker.upgrade() else {
             return;
         };
-        audio.mark(
-            picker
+        audio.mark(match &server_audio {
+            Some(server) => (server.playing)()
+                .and_then(|track| server.tracks.iter().position(|(t, _)| *t == track)),
+            None => picker
                 .current_audio()
                 .and_then(|id| info.audio_position(&id)),
-        );
+        });
         let subtitle = match on.get() {
             false => Some(0),
             true => picker
@@ -625,5 +712,82 @@ mod tests {
             ),
             (vec![Some(1)], vec![None])
         );
+    }
+
+    /// An item with `n` audio tracks.
+    fn item_audio(n: usize) -> MediaTracks {
+        MediaTracks {
+            audio: (0..n)
+                .map(|_| spoolframe_types::AudioTrack {
+                    language: Some("eng".into()),
+                    title: None,
+                    channels: Some(2),
+                    default: false,
+                    role: spoolframe_types::AudioRole::Main,
+                })
+                .collect(),
+            ..MediaTracks::default()
+        }
+    }
+
+    /// A conversion carrying audio track `index`.
+    fn converted_audio(index: u32) -> PlaybackPlan {
+        PlaybackPlan::Converted {
+            delivery: spoolframe_types::Delivery::Progressive,
+            container: spoolframe_types::Container::Matroska,
+            video: None,
+            audio: Some(spoolframe_protocol::ConvertedAudio {
+                index,
+                action: spoolframe_protocol::AudioAction::Copy {
+                    codec: spoolframe_types::AudioCodec::Aac,
+                },
+            }),
+            subtitle: None,
+            reasons: Vec::new(),
+            ladder: Vec::new(),
+            source_codec: None,
+        }
+    }
+
+    #[test]
+    fn a_direct_plays_audio_streams_are_the_items_tracks_in_order() {
+        assert_eq!(
+            audio_stream_tracks(&item_audio(3), &direct(None), 3),
+            [Some(0), Some(1), Some(2)]
+        );
+    }
+
+    #[test]
+    fn a_conversions_one_audio_stream_is_its_planned_track() {
+        assert_eq!(
+            audio_stream_tracks(&item_audio(3), &converted_audio(2), 1),
+            [Some(2)]
+        );
+    }
+
+    #[test]
+    fn picking_the_audio_playing_does_nothing() {
+        assert_eq!(
+            audio_pick(&[Some(0), Some(1)], Some(1), true, 1),
+            AudioPick::Playing
+        );
+    }
+
+    #[test]
+    fn a_direct_play_switches_to_the_tracks_stream() {
+        assert_eq!(
+            audio_pick(&[Some(0), Some(1), Some(2)], Some(0), true, 2),
+            AudioPick::Stream(2)
+        );
+    }
+
+    #[test]
+    fn a_conversion_is_planned_again_for_another_track() {
+        assert_eq!(audio_pick(&[Some(2)], Some(0), false, 0), AudioPick::Replan);
+    }
+
+    #[test]
+    fn a_direct_play_without_the_tracks_stream_starts_again() {
+        assert_eq!(audio_pick(&[Some(0)], Some(0), true, 1), AudioPick::Restart);
     }
 }

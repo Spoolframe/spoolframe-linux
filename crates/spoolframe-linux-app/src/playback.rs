@@ -1865,6 +1865,7 @@ impl Playback {
             &self.subtitles_on,
             failed,
             quality,
+            self.server_audio(info),
             crate::tracks::SubtitleExtras {
                 find: self.subtitle_search(),
                 timing: self.timing_menu(),
@@ -2177,6 +2178,187 @@ impl Playback {
                 }
             }
         });
+    }
+
+    /// The item's audio tracks for the menu, with a server: every one the
+    /// server lists, not only the streams that play (a conversion carries
+    /// one). A download offers its file's streams.
+    fn server_audio(&self, info: &MediaInfo) -> Option<crate::tracks::ServerAudio> {
+        if self.is_local() {
+            return None;
+        }
+        let current = self.now()?;
+        let tracks = current.track_list.borrow();
+        let named: Vec<(u32, String)> = tracks
+            .as_ref()?
+            .audio
+            .iter()
+            .enumerate()
+            .map(|(n, t)| (n as u32, spoolframe_linux_core::format::audio_track(t)))
+            .collect();
+        if named.is_empty() {
+            return None;
+        }
+        let (playing, pick, info) = (self.me.clone(), self.me.clone(), info.clone());
+        Some(crate::tracks::ServerAudio {
+            tracks: named,
+            playing: {
+                let info = info.clone();
+                Rc::new(move || playing.upgrade().and_then(|this| this.audio_playing(&info)))
+            },
+            pick: Rc::new(move |track| {
+                if let Some(this) = pick.upgrade() {
+                    this.pick_audio(&info, track);
+                }
+            }),
+        })
+    }
+
+    /// What each of `info`'s audio streams is among the item's tracks,
+    /// and whether the plan is a direct play.
+    fn audio_streams(&self, info: &MediaInfo) -> Option<(Vec<Option<u32>>, bool)> {
+        let current = self.now()?;
+        let (plan, tracks) = (current.plan.borrow(), current.track_list.borrow());
+        let (plan, tracks) = (plan.as_ref()?, tracks.as_ref()?);
+        let direct = matches!(plan, PlaybackPlan::Direct { .. });
+        Some((
+            crate::tracks::audio_stream_tracks(tracks, plan, info.audio.len()),
+            direct,
+        ))
+    }
+
+    /// The item's audio track that plays now, where known.
+    fn audio_playing(&self, info: &MediaInfo) -> Option<u32> {
+        let (streams, _) = self.audio_streams(info)?;
+        let playing = self
+            .backend
+            .current_audio()
+            .and_then(|id| info.audio_position(&id))?;
+        streams.get(playing).copied().flatten()
+    }
+
+    /// The viewer picked the item's audio track `track` from `info`'s
+    /// menu. A direct play switches to the file's stream and keeps the
+    /// pick on the server (`set_track_override`); a conversion asks the
+    /// server for it (`change_audio`), which plans it again where the
+    /// viewer is and keeps it itself; a server without that starts the
+    /// playback again with it, then keeps it. The track playing already
+    /// changes nothing.
+    pub fn pick_audio(self: &Rc<Self>, info: &MediaInfo, track: u32) {
+        let Some((streams, direct)) = self.audio_streams(info) else {
+            return;
+        };
+        let playing = self
+            .backend
+            .current_audio()
+            .and_then(|id| info.audio_position(&id));
+        match crate::tracks::audio_pick(&streams, playing, direct, track) {
+            crate::tracks::AudioPick::Playing => {}
+            crate::tracks::AudioPick::Stream(stream) => {
+                let picker: &dyn crate::tracks::Picker = &**self;
+                match picker.select_audio(info, stream) {
+                    Ok(()) => self.keep_audio(track),
+                    Err(e) => {
+                        tracing::warn!(error = %e, track, "cannot switch audio");
+                        self.emit(&Change::TrackFailed(AUDIO_FAILED));
+                    }
+                }
+            }
+            crate::tracks::AudioPick::Replan => self.change_audio(track),
+            crate::tracks::AudioPick::Restart => self.restart_with_audio(track),
+        }
+    }
+
+    /// The tracks playing with audio `track`: the subtitle showing, or
+    /// none while subtitles are off.
+    fn with_audio(&self, track: u32) -> Option<Selection> {
+        let current = self.now()?;
+        let selected = current.selected.get().unwrap_or_default();
+        let selection = Selection {
+            audio: Some(track),
+            subtitle: selected.subtitle.filter(|_| self.subtitles_on.get()),
+        };
+        current.selected.set(Some(selection));
+        Some(selection)
+    }
+
+    /// Keeps audio `track` as the person's pick for the series or movie,
+    /// with the subtitle showing. A paired server's item keeps nothing.
+    fn keep_audio(&self, track: u32) {
+        let (Some(selection), Some(session), Some(item)) =
+            (self.with_audio(track), self.session.clone(), self.current())
+        else {
+            return;
+        };
+        relm4::spawn(async move {
+            if let Err(e) = session.set_track_override(item.id(), selection).await {
+                tracing::warn!(error = %e, "the audio pick was not kept");
+            }
+        });
+    }
+
+    /// Asks the server to plan the conversion again with audio `track`
+    /// from where the viewer is. The controller follows the new plan with
+    /// a new reader, as after a quality change; the server keeps the pick.
+    fn change_audio(self: &Rc<Self>, track: u32) {
+        let Some(current) = self.now() else { return };
+        let Some(managed) = current.managed.borrow().clone() else {
+            return;
+        };
+        let at = self.position.get();
+        let changing = relm4::spawn(async move {
+            managed
+                .change_audio(track, spoolframe_protocol::BitmapSubtitles::default(), at)
+                .await
+        });
+        let (weak, current) = (Rc::downgrade(self), Rc::downgrade(&current));
+        glib::spawn_future_local(async move {
+            let answer = changing.await;
+            let Some(playback) = weak.upgrade() else {
+                return;
+            };
+            if !current.upgrade().is_some_and(|c| playback.is_current(&c)) {
+                return;
+            }
+            match answer {
+                Ok(Ok(_)) => {
+                    playback.with_audio(track);
+                    tracing::info!(track, "the playback was planned again for its audio");
+                }
+                // Nothing was sent: a server before 0.20.
+                Ok(Err(SdkError::FeatureOff { .. })) => playback.restart_with_audio(track),
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, track, "cannot change the audio");
+                    playback.emit(&Change::TrackFailed(AUDIO_FAILED));
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "the audio change did not finish");
+                    playback.emit(&Change::TrackFailed(AUDIO_FAILED));
+                }
+            }
+        });
+    }
+
+    /// Starts the item again with audio `track` where the viewer is, as
+    /// a subtitle only the server has is started ([`Self::use_subtitle`]),
+    /// then keeps the pick.
+    fn restart_with_audio(self: &Rc<Self>, track: u32) {
+        let Some(selection) = self.with_audio(track) else {
+            return;
+        };
+        let (at, playing) = (self.position.get(), self.playing.get());
+        let start = Start {
+            from: Some(at),
+            selection: Some(selection),
+            tracks: None,
+            quality: self.quality.get(),
+            display: self.display.borrow().clone(),
+        };
+        self.step_starting(|_| true, Some(start));
+        if !playing {
+            self.autoplay.set(false);
+        }
+        self.keep_audio(track);
     }
 
     pub fn is_playing(&self) -> bool {
@@ -4610,6 +4792,8 @@ mod tests {
         a_direct_play_planned_again_plays_on_converted();
         a_quality_chosen_while_playing_plans_it_again();
         a_quality_chosen_before_playing_starts_with_it();
+        audio_changed_by_the_server_plays_on_from_there();
+        audio_started_again_without_change_audio_plays_on_from_there();
         a_converted_playback_waits_for_its_subtitle_and_opens_once_with_it();
         a_converted_playback_shows_the_catalogs_length();
         the_intro_is_offered_and_skipped_on_asking();
@@ -6071,6 +6255,75 @@ mod tests {
         playback.stop();
     }
 
+    /// Another audio track picked while a conversion plays (`change_audio`
+    /// on a 0.20 server, or a new start with it on an older one) plays on
+    /// from where the viewer was, with the new track, through the engine:
+    /// the controller's new reader, resume and watchdog carry it as they
+    /// carry a quality change or a subtitle only the server has.
+    fn audio_picked_in_a_conversion_plays_on_from_there(serving: MockPlayback, starts: usize) {
+        let server = Arc::new(serving);
+        let playback = start_film(&server, None);
+        assert!(
+            run_until(Duration::from_secs(20), || playback.is_playing()
+                && playback.position() > Duration::from_secs(2)),
+            "the conversion never got past 2 s"
+        );
+        let at = playback.position();
+        let info = playback.media_info().expect("the streams were listed");
+        playback.pick_audio(&info, 2);
+        let carried = || {
+            matches!(
+                playback.plan(),
+                Some(PlaybackPlan::Converted { audio: Some(a), .. }) if a.index == 2
+            )
+        };
+        assert!(
+            run_until(Duration::from_secs(20), || playback.has_failed()
+                || (carried()
+                    && playback.is_playing()
+                    && playback.position() > at + Duration::from_millis(500))),
+            "(failed, carried track 2, playing, at): {:?}",
+            (
+                playback.has_failed(),
+                carried(),
+                playback.is_playing(),
+                playback.position()
+            )
+        );
+        assert_eq!(
+            (playback.has_failed(), server.starts().len()),
+            (false, starts),
+            "(failed, starts)"
+        );
+        assert!(
+            playback.position() > at.saturating_sub(Duration::from_millis(500)),
+            "it went back to {:?} from {at:?}",
+            playback.position()
+        );
+        playback.stop();
+    }
+
+    fn audio_changed_by_the_server_plays_on_from_there() {
+        gtk::init().unwrap();
+        init().unwrap();
+        let dir = TestDir::new_blocking("spoolframe-change-audio");
+        let path = dir.join("clip.mkv");
+        clip_lasting(&path, 10);
+        audio_picked_in_a_conversion_plays_on_from_there(
+            films(path).converting(64 * 1024).changing_audio(),
+            1,
+        );
+    }
+
+    fn audio_started_again_without_change_audio_plays_on_from_there() {
+        gtk::init().unwrap();
+        init().unwrap();
+        let dir = TestDir::new_blocking("spoolframe-restart-audio");
+        let path = dir.join("clip.mkv");
+        clip_lasting(&path, 10);
+        audio_picked_in_a_conversion_plays_on_from_there(films(path).converting(64 * 1024), 2);
+    }
+
     /// Choosing a bitrate while a film plays makes it a conversion that
     /// plays on from there, and Original brings the file back (P6-06).
     fn a_quality_chosen_while_playing_plans_it_again() {
@@ -6859,6 +7112,24 @@ mod tests {
         waits: Waits,
         test: impl FnOnce(&Rc<Playback>, &Rc<FakeEngine>, &dyn Fn(&dyn Fn() -> bool) -> bool),
     ) {
+        on_a_mock_server(serving, items, waits, |playback, engine, _, until| {
+            test(playback, engine, until)
+        })
+    }
+
+    /// [`on_a_fake_server_queued`], with the server for `test` to ask
+    /// what it was told.
+    fn on_a_mock_server(
+        serving: impl FnOnce(PathBuf) -> MockPlayback,
+        items: Vec<Item>,
+        waits: Waits,
+        test: impl FnOnce(
+            &Rc<Playback>,
+            &Rc<FakeEngine>,
+            &MockPlayback,
+            &dyn Fn(&dyn Fn() -> bool) -> bool,
+        ),
+    ) {
         let context = glib::MainContext::new();
         context
             .with_thread_default(|| {
@@ -6875,9 +7146,10 @@ mod tests {
                     display: None,
                 };
                 let queue = Queue::new(items, 0, None, Vec::new());
+                let server = Arc::new(serving(path));
                 let playback = Playback::build_on(
                     Box::new(backend),
-                    Some(Arc::new(serving(path))),
+                    Some(server.clone()),
                     None,
                     queue,
                     start,
@@ -6894,7 +7166,7 @@ mod tests {
                     }
                     done()
                 };
-                test(&playback, &engine, &until);
+                test(&playback, &engine, &server, &until);
                 playback.stop();
             })
             .unwrap();
@@ -7340,6 +7612,159 @@ mod tests {
         });
     }
 
+    /// The film from a server (`serving`) through a fake backend, its
+    /// engine listing `streams` audio streams once it has a load; `test`
+    /// gets that listing.
+    fn audio_picked_on(
+        serving: impl FnOnce(PathBuf) -> MockPlayback,
+        streams: usize,
+        test: impl FnOnce(
+            &Rc<Playback>,
+            &Rc<FakeEngine>,
+            &MockPlayback,
+            &MediaInfo,
+            &dyn Fn(&dyn Fn() -> bool) -> bool,
+        ),
+    ) {
+        on_a_mock_server(
+            serving,
+            vec![film()],
+            Waits::default(),
+            |playback, engine, server, until| {
+                assert!(
+                    until(&|| loads(engine) > 0 && playback.plan().is_some()),
+                    "the backend was never handed the film"
+                );
+                let info = listing(engine.load(), streams);
+                engine.tell(BackendEvent::MediaInfo(info.clone()));
+                test(playback, engine, server, &info, until);
+            },
+        );
+    }
+
+    /// Audio picked in a direct play switches the file's stream here and
+    /// is kept on the server as the person's pick, with no new stream.
+    #[test]
+    fn audio_picked_in_a_direct_play_switches_here_and_is_kept() {
+        audio_picked_on(films, 3, |playback, engine, server, info, until| {
+            playback.pick_audio(info, 2);
+            assert!(until(&|| !server.overrides().is_empty()), "nothing kept");
+            assert_eq!(
+                (
+                    engine.calls().contains(&FakeCall::Audio(2)),
+                    server.overrides(),
+                    server.audio_changes(),
+                    loads(engine),
+                ),
+                (
+                    true,
+                    vec![(
+                        film().id().clone(),
+                        Selection {
+                            audio: Some(2),
+                            subtitle: None
+                        }
+                    )],
+                    Vec::new(),
+                    1
+                ),
+                "(switched here, kept, asked of the server, loads)"
+            );
+        });
+    }
+
+    /// The audio playing picked again changes nothing and keeps nothing.
+    #[test]
+    fn the_audio_playing_picked_again_keeps_nothing() {
+        audio_picked_on(films, 3, |playback, engine, server, info, until| {
+            playback.pick_audio(info, 1);
+            assert!(
+                until(&|| server.overrides().len() == 1),
+                "the first pick was not kept"
+            );
+            let switches = || {
+                engine
+                    .calls()
+                    .iter()
+                    .filter(|c| matches!(c, FakeCall::Audio(_)))
+                    .count()
+            };
+            let before = switches();
+            playback.pick_audio(info, 1);
+            // A few hundred turns of the loop: anything kept would be by then.
+            let turns = Cell::new(0);
+            until(&|| {
+                turns.set(turns.get() + 1);
+                turns.get() > 300 || server.overrides().len() > 1
+            });
+            assert_eq!(
+                (server.overrides().len(), switches() - before),
+                (1, 0),
+                "(kept, switched again)"
+            );
+        });
+    }
+
+    /// A conversion carries one audio track: another is asked of the
+    /// server (`change_audio`), which plans it again where the viewer is
+    /// and keeps the pick itself.
+    #[test]
+    fn audio_picked_in_a_conversion_is_planned_again_by_the_server() {
+        let serving = |path| films(path).converting(256).changing_audio();
+        audio_picked_on(serving, 1, |playback, engine, server, info, until| {
+            playback.pick_audio(info, 2);
+            let carried = || {
+                matches!(
+                    playback.plan(),
+                    Some(PlaybackPlan::Converted { audio: Some(a), .. }) if a.index == 2
+                ) && loads(engine) > 1
+            };
+            assert!(
+                until(&carried),
+                "the conversion never carried track 2 to a new reader"
+            );
+            assert_eq!(
+                (
+                    server
+                        .audio_changes()
+                        .into_iter()
+                        .map(|(a, _)| a)
+                        .collect::<Vec<_>>(),
+                    server.overrides(),
+                    server.starts().len()
+                ),
+                (vec![2], Vec::new(), 1),
+                "(asked to change, kept by the app, starts)"
+            );
+        });
+    }
+
+    /// A server without ChangeAudio (before 0.20) has the playback
+    /// started again with the track, where the viewer is, and then the
+    /// pick is kept.
+    #[test]
+    fn without_change_audio_the_playback_starts_again_with_the_track_then_keeps_it() {
+        let serving = |path| films(path).converting(256);
+        audio_picked_on(serving, 1, |playback, _, server, info, until| {
+            playback.pick_audio(info, 2);
+            assert!(
+                until(&|| server.starts().len() == 2 && !server.overrides().is_empty()),
+                "starts {}, kept {:?}",
+                server.starts().len(),
+                server.overrides()
+            );
+            let started = server.starts()[1].clone();
+            assert_eq!(
+                (
+                    started.selection.and_then(|s| s.audio),
+                    server.overrides()[0].1.audio
+                ),
+                (Some(2), Some(2)),
+                "(the new start's audio, the kept audio)"
+            );
+        });
+    }
+
     /// A pick from the menu of the item before (still attached until the
     /// next one's streams are listed) is refused: its positions are of
     /// another file, and the engine is told nothing.
@@ -7775,6 +8200,8 @@ mod tests {
         playback_on_a_mock_server_through_clapper => playback_on_a_mock_server,
         a_music_playlist_ends_through_clapper => a_music_playlist_goes_on_to_the_servers_next_entry_then_ends,
         a_subtitle_ready_at_the_start_through_clapper => a_subtitle_ready_at_the_start_is_in_the_first_load,
+        audio_changed_by_the_server_through_clapper => audio_changed_by_the_server_plays_on_from_there,
+        audio_started_again_through_clapper => audio_started_again_without_change_audio_plays_on_from_there,
         a_resume_seeks_once_its_subtitle_is_drawn_through_clapper => a_resume_seeks_once_its_subtitle_is_drawn,
         the_next_film_starts_at_its_start_through_clapper => the_next_film_starts_at_its_start_though_its_subtitle_is_ready_at_once,
         a_subtitle_failing_once_through_clapper => a_subtitle_failing_once_plays_on_with_it_and_twice_says_so_once,
@@ -7803,6 +8230,8 @@ mod tests {
     #[cfg(any(feature = "clapper", feature = "mpv"))]
     through_spoolframe_gst!(
         a_subtitle_ready_at_the_start_through_spoolframe_gst => a_subtitle_ready_at_the_start_is_in_the_first_load,
+        audio_changed_by_the_server_through_spoolframe_gst => audio_changed_by_the_server_plays_on_from_there,
+        audio_started_again_through_spoolframe_gst => audio_started_again_without_change_audio_plays_on_from_there,
         a_resume_seeks_once_its_subtitle_is_drawn_through_spoolframe_gst => a_resume_seeks_once_its_subtitle_is_drawn,
         the_next_film_starts_at_its_start_through_spoolframe_gst => the_next_film_starts_at_its_start_though_its_subtitle_is_ready_at_once,
         a_subtitle_failing_once_through_spoolframe_gst => a_subtitle_failing_once_plays_on_with_it_and_twice_says_so_once,
@@ -7832,6 +8261,8 @@ mod tests {
         playback_on_a_mock_server_through_mpv => playback_on_a_mock_server,
         a_music_playlist_ends_through_mpv => a_music_playlist_goes_on_to_the_servers_next_entry_then_ends,
         a_subtitle_ready_at_the_start_through_mpv => a_subtitle_ready_at_the_start_is_in_the_first_load,
+        audio_changed_by_the_server_through_mpv => audio_changed_by_the_server_plays_on_from_there,
+        audio_started_again_through_mpv => audio_started_again_without_change_audio_plays_on_from_there,
         a_resume_seeks_once_its_subtitle_is_drawn_through_mpv => a_resume_seeks_once_its_subtitle_is_drawn,
         the_next_film_starts_at_its_start_through_mpv => the_next_film_starts_at_its_start_though_its_subtitle_is_ready_at_once,
         a_subtitle_failing_once_through_mpv => a_subtitle_failing_once_plays_on_with_it_and_twice_says_so_once,
