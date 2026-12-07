@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.8.2 — 2026-12-07
+
+Built with the Spoolframe SDK crates 0.20.1, for the server's 0.20.
+
+- Picture subtitles (PGS, VobSub, DVB):
+  - **Settings › Playback › Picture subtitles** offers the server's four
+    choices: Server default; Pictures where the device draws them, else
+    text; Read as text; and Show as pictures. The line under it says
+    what the choice does now.
+  - A 0.20 server sends picture subtitles to this app as they are, in
+    the stream, where it read them as text before: no wait for OCR. All
+    three engines draw them.
+- Audio:
+  - The audio menu lists every audio track the server has for the item,
+    also while a conversion carries only one.
+  - A track picked during playback is remembered for the series or the
+    movie. A conversion is planned again with it where you are. A server
+    before 0.20 starts the playback again with it.
+- Adding a server:
+  - **Add a server** takes a domain, such as `sf.example.org`, in place
+    of a key and an address. It shows the server's code before it
+    connects. A domain with no Spoolframe record says so.
+  - When a domain names another key than the server saved from it, the
+    "Server identity changed" alert shows both codes. Only Trust New
+    Identity accepts the new one.
+- Security: serde_json 1.0.157 (RUSTSEC-2026-0649 and -0650), which the
+  SDK now requires.
+
 ## 0.8.1 — 2026-12-05
 
 Built with the Spoolframe SDK crates 0.19.0, for the server's 0.19.
