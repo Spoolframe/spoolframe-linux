@@ -424,39 +424,83 @@ fn paint_swatch(
     cr.stroke()
 }
 
-/// The picture-subtitle choices, in the row's order.
-const BITMAP: [(BitmapPreference, &str); 2] = [
-    (BitmapPreference::AsText, "Read as text (OCR)"),
-    (BitmapPreference::Pictures, "Show as pictures"),
+/// The picture-subtitle choices, in the row's order: the four the server
+/// offers since 0.20. `None` is no choice of the user's own, which the
+/// server writes as "server" and answers with its `subtitles.ocr`.
+const BITMAP: [(Option<BitmapPreference>, &str); 4] = [
+    (None, "Server default"),
+    (
+        Some(BitmapPreference::IfNotSupported),
+        "Pictures where the device draws them, else text",
+    ),
+    (Some(BitmapPreference::AsText), "Read as text"),
+    (Some(BitmapPreference::Pictures), "Show as pictures"),
 ];
 
-/// The picture-subtitle row as it shows: which choice, and whether it can
-/// change. The row shows what is in effect (`reads_as_text`), so a user
-/// with no choice of their own sees what the server does. Without OCR on
-/// the server only pictures can be.
-fn bitmap_row(reads_as_text: bool, ocr_offered: bool) -> (u32, bool) {
-    let shown = if ocr_offered && reads_as_text {
-        BitmapPreference::AsText
+/// The picture-subtitle row as it shows: the user's choice
+/// (`TrackPreferencesInfo::bitmap_choice`), and whether it can change.
+/// Without OCR on the server only pictures can be.
+fn bitmap_row(choice: Option<BitmapPreference>, ocr_offered: bool) -> (u32, bool) {
+    let shown = if ocr_offered {
+        choice
     } else {
-        BitmapPreference::Pictures
+        Some(BitmapPreference::Pictures)
     };
     let index = BITMAP.iter().position(|(b, _)| *b == shown).unwrap_or(0);
     (index as u32, ocr_offered)
 }
 
-/// The picture-subtitle preference to save: the row's once the user moved
-/// it from what it first showed (`shown`); else, and when the server has
-/// no OCR, the user's own choice stays, "server default" included, so a
-/// save from another row never turns it into a choice of its own.
+/// The picture-subtitle preference to save: the row's, unless the server
+/// has no OCR and the row only shows what it does instead; then the
+/// user's own choice stays, for their other servers.
 fn bitmap_saved(
     original: Option<BitmapPreference>,
-    shown: u32,
     selected: u32,
     ocr_offered: bool,
 ) -> Option<BitmapPreference> {
     match BITMAP.get(selected as usize) {
-        Some((choice, _)) if ocr_offered && selected != shown => Some(*choice),
+        Some((choice, _)) if ocr_offered => *choice,
         _ => original,
+    }
+}
+
+/// How picture subtitles show for the user now: the server's word
+/// (`bitmap_in_effect`), or from a server before 0.20, which does not
+/// say, whether it reads them as text (`reads_as_text`).
+fn bitmap_in_effect(said: Option<BitmapPreference>, reads_as_text: bool) -> BitmapPreference {
+    said.unwrap_or(if reads_as_text {
+        BitmapPreference::AsText
+    } else {
+        BitmapPreference::Pictures
+    })
+}
+
+/// The picture-subtitle row's subtitle: what the row picked does. The
+/// server default does what the server said was in effect (`in_effect`)
+/// while the user had no choice when the page opened (`choice`); picked
+/// in place of a choice, it is the server's to say, on the next open.
+fn bitmap_line(
+    pick: Option<BitmapPreference>,
+    choice: Option<BitmapPreference>,
+    in_effect: BitmapPreference,
+    ocr_offered: bool,
+) -> &'static str {
+    if !ocr_offered {
+        return "This server doesn't read picture subtitles as text";
+    }
+    let effect = match (pick, choice) {
+        (Some(pick), _) => pick,
+        (None, None) => in_effect,
+        (None, Some(_)) => return "Now: as the server decides",
+    };
+    match effect {
+        BitmapPreference::Pictures => "Now: shown as pictures",
+        BitmapPreference::IfNotSupported => {
+            "Now: pictures on devices that draw them, text on others"
+        }
+        BitmapPreference::AsText | BitmapPreference::LegacyText => {
+            "Now: read as text on every device"
+        }
     }
 }
 
@@ -522,7 +566,6 @@ struct PlaybackRows {
     sdh: adw::ComboRow,
     forced: adw::ComboRow,
     bitmap: adw::ComboRow,
-    bitmap_shown: u32,
     ocr_offered: bool,
 }
 
@@ -554,7 +597,6 @@ impl PlaybackRows {
         }
         preferences.subtitles.bitmap = bitmap_saved(
             self.original.subtitles.bitmap,
-            self.bitmap_shown,
             self.bitmap.selected(),
             self.ocr_offered,
         );
@@ -1543,7 +1585,8 @@ fn profiles_here(server: &Server, servers: &Rc<Servers>) -> adw::PreferencesGrou
 /// "Audio & subtitles", kept on the server for all the user's devices,
 /// then its Audio and Subtitles groups.
 fn track_groups(info: TrackPreferencesInfo, set_tracks: SetTracks) -> [adw::PreferencesGroup; 3] {
-    let reads_as_text = info.reads_as_text();
+    let choice = info.bitmap_choice();
+    let in_effect = bitmap_in_effect(info.bitmap_in_effect, info.reads_as_text());
     let TrackPreferencesInfo {
         preferences,
         ocr_offered,
@@ -1617,7 +1660,7 @@ fn track_groups(info: TrackPreferencesInfo, set_tracks: SetTracks) -> [adw::Pref
     // How picture subtitles (PGS, VobSub, DVB) show (PX-13). Without OCR
     // on the server they can only be pictures: the row says so and keeps
     // the user's choice for a server that has it.
-    let (selected, sensitive) = bitmap_row(reads_as_text, ocr_offered);
+    let (selected, sensitive) = bitmap_row(choice, ocr_offered);
     let bitmap = adw::ComboRow::builder()
         .use_markup(false)
         .title("Picture subtitles")
@@ -1625,11 +1668,13 @@ fn track_groups(info: TrackPreferencesInfo, set_tracks: SetTracks) -> [adw::Pref
         .selected(selected)
         .sensitive(sensitive)
         .build();
-    bitmap.set_subtitle(if ocr_offered {
-        "Subtitles stored as pictures: read as text, or shown as they are"
-    } else {
-        "This server doesn't read picture subtitles as text"
-    });
+    // The subtitle says what the row's choice does now, and follows it.
+    let line = move |row: &adw::ComboRow| {
+        let pick = BITMAP.get(row.selected() as usize).and_then(|(b, _)| *b);
+        row.set_subtitle(bitmap_line(pick, choice, in_effect, ocr_offered));
+    };
+    line(&bitmap);
+    bitmap.connect_selected_notify(line);
     subtitles.add(&mode);
     subtitles.add(&subtitle_languages);
     subtitles.add(&sdh);
@@ -1646,7 +1691,6 @@ fn track_groups(info: TrackPreferencesInfo, set_tracks: SetTracks) -> [adw::Pref
         sdh,
         forced,
         bitmap,
-        bitmap_shown: selected,
         ocr_offered,
     };
     let save = {
@@ -2086,32 +2130,124 @@ mod tests {
 
     #[test]
     fn without_ocr_the_choice_shows_pictures_and_cannot_change() {
-        assert_eq!(bitmap_row(true, false), (1, false));
+        assert_eq!(
+            bitmap_row(Some(BitmapPreference::AsText), false),
+            (3, false)
+        );
     }
 
     #[test]
-    fn with_ocr_what_is_in_effect_shows() {
-        assert_eq!(bitmap_row(true, true), (0, true));
+    fn no_choice_of_their_own_shows_the_server_default() {
+        assert_eq!(bitmap_row(None, true), (0, true));
+    }
+
+    #[test]
+    fn pictures_where_drawn_shows_its_own_row() {
+        assert_eq!(
+            bitmap_row(Some(BitmapPreference::IfNotSupported), true),
+            (1, true)
+        );
+    }
+
+    #[test]
+    fn read_as_text_shows_its_own_row() {
+        assert_eq!(bitmap_row(Some(BitmapPreference::AsText), true), (2, true));
     }
 
     #[test]
     fn saving_without_ocr_keeps_the_users_choice() {
         assert_eq!(
-            bitmap_saved(Some(BitmapPreference::AsText), 0, 1, false),
+            bitmap_saved(Some(BitmapPreference::AsText), 3, false),
             Some(BitmapPreference::AsText)
         );
     }
 
     #[test]
-    fn saving_with_ocr_takes_the_row_once_moved() {
+    fn saving_the_server_default_row_saves_no_choice() {
+        assert_eq!(bitmap_saved(Some(BitmapPreference::AsText), 0, true), None);
+    }
+
+    #[test]
+    fn saving_pictures_where_drawn_saves_if_not_supported() {
         assert_eq!(
-            bitmap_saved(Some(BitmapPreference::AsText), 0, 1, true),
+            bitmap_saved(None, 1, true),
+            Some(BitmapPreference::IfNotSupported)
+        );
+    }
+
+    #[test]
+    fn saving_show_as_pictures_saves_pictures() {
+        assert_eq!(
+            bitmap_saved(None, 3, true),
             Some(BitmapPreference::Pictures)
         );
     }
 
     #[test]
-    fn saving_another_row_keeps_the_server_default() {
-        assert_eq!(bitmap_saved(None, 0, 0, true), None);
+    fn every_offered_row_saves_what_it_shows_again() {
+        for index in 0..BITMAP.len() as u32 {
+            let saved = bitmap_saved(None, index, true);
+            assert_eq!(bitmap_row(saved, true), (index, true));
+        }
+    }
+
+    #[test]
+    fn the_server_default_row_says_what_the_server_does_now() {
+        assert_eq!(
+            bitmap_line(None, None, BitmapPreference::IfNotSupported, true),
+            "Now: pictures on devices that draw them, text on others"
+        );
+    }
+
+    #[test]
+    fn a_picked_row_says_what_it_does() {
+        assert_eq!(
+            bitmap_line(
+                Some(BitmapPreference::AsText),
+                None,
+                BitmapPreference::Pictures,
+                true
+            ),
+            "Now: read as text on every device"
+        );
+    }
+
+    #[test]
+    fn the_server_default_picked_from_a_choice_waits_for_the_server() {
+        assert_eq!(
+            bitmap_line(
+                None,
+                Some(BitmapPreference::AsText),
+                BitmapPreference::AsText,
+                true
+            ),
+            "Now: as the server decides"
+        );
+    }
+
+    #[test]
+    fn without_ocr_the_line_says_so() {
+        assert_eq!(
+            bitmap_line(None, None, BitmapPreference::Pictures, false),
+            "This server doesn't read picture subtitles as text"
+        );
+    }
+
+    #[test]
+    fn an_old_server_reading_as_text_is_in_effect_as_text() {
+        assert_eq!(bitmap_in_effect(None, true), BitmapPreference::AsText);
+    }
+
+    #[test]
+    fn an_old_server_not_reading_as_text_is_in_effect_pictures() {
+        assert_eq!(bitmap_in_effect(None, false), BitmapPreference::Pictures);
+    }
+
+    #[test]
+    fn a_new_server_says_what_is_in_effect() {
+        assert_eq!(
+            bitmap_in_effect(Some(BitmapPreference::IfNotSupported), false),
+            BitmapPreference::IfNotSupported
+        );
     }
 }
