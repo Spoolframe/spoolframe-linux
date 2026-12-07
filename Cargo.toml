@@ -32,16 +32,16 @@ spoolframe-linux-core = { path = "crates/spoolframe-linux-core" }
 # The client-facing media model. The permissive spoolframe crates come from
 # crates.io, where Spoolframe/spoolframe-server publishes them. The five
 # move together: one version for all of them, the server's release.
-spoolframe-types = { version = "=0.19.0" }
+spoolframe-types = { version = "=0.20.1" }
 # The client protocol's types (home screen, playback plans and handles,
 # artwork sizes), which the SDK returns too.
-spoolframe-protocol = { version = "=0.19.0" }
+spoolframe-protocol = { version = "=0.20.1" }
 # The client side of the protocol: Iroh transport, saved servers, sessions.
-spoolframe-client-sdk = { version = "=0.19.0", features = ["media-readers"] }
-spoolframe-policy = { version = "=0.19.0" }
+spoolframe-client-sdk = { version = "=0.20.1", features = ["media-readers"] }
+spoolframe-policy = { version = "=0.20.1" }
 # Telemetry export over OTLP (Proposal 3), shared with the server: HTTP
 # only (its default), so no ring and no gRPC stack.
-spoolframe-telemetry = { version = "=0.19.0" }
+spoolframe-telemetry = { version = "=0.20.1" }
 # A span's OpenTelemetry context, which the SDK sends with each request
 # (its `TraceSource`) so the server's spans join the client's trace. The
 # versions spoolframe-telemetry exports with.
@@ -86,7 +86,7 @@ clapper = { package = "clapper-player", version = "0.10.1", features = ["v0_10"]
 qrcode ={ version = "0.15", default-features = false, features = ["std"] }
 # A test's own directory under a random name, removed with it, so tests
 # running at once never share one (core's `testing` feature).
-spoolframe-test-dir = { version = "=0.19.0" }
+spoolframe-test-dir = { version = "=0.20.1" }
 # The play queue saved per profile (P1-23), as JSON beside the SDK's data.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

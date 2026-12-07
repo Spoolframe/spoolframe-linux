@@ -426,15 +426,17 @@ fn paint_swatch(
 
 /// The picture-subtitle choices, in the row's order.
 const BITMAP: [(BitmapPreference, &str); 2] = [
-    (BitmapPreference::Text, "Read as text (OCR)"),
+    (BitmapPreference::AsText, "Read as text (OCR)"),
     (BitmapPreference::Pictures, "Show as pictures"),
 ];
 
 /// The picture-subtitle row as it shows: which choice, and whether it can
-/// change. Without OCR on the server only pictures can be.
-fn bitmap_row(preference: BitmapPreference, ocr_offered: bool) -> (u32, bool) {
-    let shown = if ocr_offered {
-        preference
+/// change. The row shows what is in effect (`reads_as_text`), so a user
+/// with no choice of their own sees what the server does. Without OCR on
+/// the server only pictures can be.
+fn bitmap_row(reads_as_text: bool, ocr_offered: bool) -> (u32, bool) {
+    let shown = if ocr_offered && reads_as_text {
+        BitmapPreference::AsText
     } else {
         BitmapPreference::Pictures
     };
@@ -442,12 +444,18 @@ fn bitmap_row(preference: BitmapPreference, ocr_offered: bool) -> (u32, bool) {
     (index as u32, ocr_offered)
 }
 
-/// The picture-subtitle preference to save: the row's, unless the server
-/// has no OCR and the row only shows what it does instead; then the
-/// user's own choice stays, for their other servers.
-fn bitmap_saved(original: BitmapPreference, selected: u32, ocr_offered: bool) -> BitmapPreference {
+/// The picture-subtitle preference to save: the row's once the user moved
+/// it from what it first showed (`shown`); else, and when the server has
+/// no OCR, the user's own choice stays, "server default" included, so a
+/// save from another row never turns it into a choice of its own.
+fn bitmap_saved(
+    original: Option<BitmapPreference>,
+    shown: u32,
+    selected: u32,
+    ocr_offered: bool,
+) -> Option<BitmapPreference> {
     match BITMAP.get(selected as usize) {
-        Some((choice, _)) if ocr_offered => *choice,
+        Some((choice, _)) if ocr_offered && selected != shown => Some(*choice),
         _ => original,
     }
 }
@@ -514,6 +522,7 @@ struct PlaybackRows {
     sdh: adw::ComboRow,
     forced: adw::ComboRow,
     bitmap: adw::ComboRow,
+    bitmap_shown: u32,
     ocr_offered: bool,
 }
 
@@ -545,6 +554,7 @@ impl PlaybackRows {
         }
         preferences.subtitles.bitmap = bitmap_saved(
             self.original.subtitles.bitmap,
+            self.bitmap_shown,
             self.bitmap.selected(),
             self.ocr_offered,
         );
@@ -1533,9 +1543,11 @@ fn profiles_here(server: &Server, servers: &Rc<Servers>) -> adw::PreferencesGrou
 /// "Audio & subtitles", kept on the server for all the user's devices,
 /// then its Audio and Subtitles groups.
 fn track_groups(info: TrackPreferencesInfo, set_tracks: SetTracks) -> [adw::PreferencesGroup; 3] {
+    let reads_as_text = info.reads_as_text();
     let TrackPreferencesInfo {
         preferences,
         ocr_offered,
+        ..
     } = info;
     let audio_languages = adw::EntryRow::builder()
         .use_markup(false)
@@ -1605,7 +1617,7 @@ fn track_groups(info: TrackPreferencesInfo, set_tracks: SetTracks) -> [adw::Pref
     // How picture subtitles (PGS, VobSub, DVB) show (PX-13). Without OCR
     // on the server they can only be pictures: the row says so and keeps
     // the user's choice for a server that has it.
-    let (selected, sensitive) = bitmap_row(preferences.subtitles.bitmap, ocr_offered);
+    let (selected, sensitive) = bitmap_row(reads_as_text, ocr_offered);
     let bitmap = adw::ComboRow::builder()
         .use_markup(false)
         .title("Picture subtitles")
@@ -1634,6 +1646,7 @@ fn track_groups(info: TrackPreferencesInfo, set_tracks: SetTracks) -> [adw::Pref
         sdh,
         forced,
         bitmap,
+        bitmap_shown: selected,
         ocr_offered,
     };
     let save = {
@@ -2073,27 +2086,32 @@ mod tests {
 
     #[test]
     fn without_ocr_the_choice_shows_pictures_and_cannot_change() {
-        assert_eq!(bitmap_row(BitmapPreference::Text, false), (1, false));
+        assert_eq!(bitmap_row(true, false), (1, false));
     }
 
     #[test]
-    fn with_ocr_the_users_choice_shows() {
-        assert_eq!(bitmap_row(BitmapPreference::Pictures, true), (1, true));
+    fn with_ocr_what_is_in_effect_shows() {
+        assert_eq!(bitmap_row(true, true), (0, true));
     }
 
     #[test]
     fn saving_without_ocr_keeps_the_users_choice() {
         assert_eq!(
-            bitmap_saved(BitmapPreference::Text, 1, false),
-            BitmapPreference::Text
+            bitmap_saved(Some(BitmapPreference::AsText), 0, 1, false),
+            Some(BitmapPreference::AsText)
         );
     }
 
     #[test]
-    fn saving_with_ocr_takes_the_row() {
+    fn saving_with_ocr_takes_the_row_once_moved() {
         assert_eq!(
-            bitmap_saved(BitmapPreference::Text, 1, true),
-            BitmapPreference::Pictures
+            bitmap_saved(Some(BitmapPreference::AsText), 0, 1, true),
+            Some(BitmapPreference::Pictures)
         );
+    }
+
+    #[test]
+    fn saving_another_row_keeps_the_server_default() {
+        assert_eq!(bitmap_saved(None, 0, 0, true), None);
     }
 }

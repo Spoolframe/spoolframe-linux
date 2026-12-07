@@ -6250,9 +6250,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -6582,9 +6582,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-client-sdk"
-version = "0.19.0"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f26abf447fcbb31591b3c8834339e608e088a3b58abed135558532c84ed1963"
+checksum = "8a48da01c067b22b2dd8bf1d3b2341e42f896d5ac2bbaee598354b97c854d4d8"
 dependencies = [
  "argon2 0.6.0",
  "async-trait",
@@ -6695,9 +6695,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-policy"
-version = "0.19.0"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64a9be8f34599b57cec1a8083771102f224db85cba8138515122cc2587f181e0"
+checksum = "a4a612043dc6eb16c154dac9ee64f9180ce35f803760a178a4f3ec48f521a4e6"
 dependencies = [
  "serde",
  "spoolframe-protocol",
@@ -6706,9 +6706,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-protocol"
-version = "0.19.0"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e93d2f5d315f228665482f0367295dc0fb9df4c14351e1fd3a1996b9137f5fa"
+checksum = "2b0c13bd1c39af9be3ca834d6b417769430f194ed22dc037df1d7322e908ccf5"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -6723,13 +6723,14 @@ dependencies = [
  "spoolframe-types",
  "thiserror 2.0.21",
  "tokio",
+ "url",
 ]
 
 [[package]]
 name = "spoolframe-telemetry"
-version = "0.19.0"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c470599240c9728082c3e4e6d4f56895b07e7c68af3d23b808470facf4201e39"
+checksum = "f8b5b6f5bc896d3248486d68ae8fbba781583ea807feb6755e23bbdb2c16e3c3"
 dependencies = [
  "async-trait",
  "axum",
@@ -6755,9 +6756,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-test-dir"
-version = "0.19.0"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb6e1344b65ed1a2239fe2650b08cd6e4961c685ed2282ea17b77e61f1745bbc"
+checksum = "c244c5b26b5360080b825388e23d120eb55333275d5910a2dddd9f377004184a"
 dependencies = [
  "tmpdir",
  "tokio",
@@ -6765,9 +6766,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-types"
-version = "0.19.0"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eba30b02741d8726e7893057a0ac7054af72e07679e692da6956f8403a2d26e2"
+checksum = "04c7584a8119802109497e24ff1d964245bcbbea0d6b6a90692820f12dc5563d"
 dependencies = [
  "serde",
  "serde_json",
