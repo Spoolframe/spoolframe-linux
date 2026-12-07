@@ -167,6 +167,15 @@ pub enum BackendError {
     /// a media mount), in the server's words.
     #[error("{0}")]
     Unavailable(String),
+    /// A domain typed to add a server by (RFC-003) has no Spoolframe
+    /// record at `_spoolframe.<domain>`: mistyped, or its server's admin
+    /// has not published one.
+    #[error("{0} has no Spoolframe record")]
+    NoDomainRecord(String),
+    /// A domain's Spoolframe record could not be used, or DNS did not
+    /// answer; the reason in the SDK's words.
+    #[error("{domain}: {reason}")]
+    DomainLookupFailed { domain: String, reason: String },
     /// The server is not saved on this device yet: its fingerprint has to
     /// be checked and the server pinned first (P1-21).
     #[error("{0} is not saved on this device yet")]
@@ -631,6 +640,18 @@ pub enum InviteOutcome {
     Unknown,
 }
 
+/// What a domain's `_spoolframe` record names (RFC-003): the server's
+/// key, its fingerprint for the user to compare before connecting, and
+/// the pkarr server it is looked up at. Nothing is saved or dialled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainLookup {
+    /// As looked up: lowercase, no trailing dot.
+    pub domain: String,
+    pub key: ServerKey,
+    pub fingerprint: String,
+    pub pkarr: Option<String>,
+}
+
 /// An invite looked up: who answered, and what its code is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InviteLookup {
@@ -802,6 +823,19 @@ pub trait Client: Send + Sync {
         _typed: &'a str,
     ) -> BoxFuture<'a, Result<InviteLookup, BackendError>> {
         Box::pin(async { Err(BackendError::Unsupported("look_up_invite_code".into())) })
+    }
+
+    /// What `domain`'s Spoolframe record names (RFC-003), to show before
+    /// connecting: [`Client::connect`] with its key then proves the
+    /// server holds it, and [`Client::pin`] keeps the domain with it. A
+    /// domain a saved server was pinned from that now names another key
+    /// is [`BackendError::IdentityChanged`]; no record is
+    /// [`BackendError::NoDomainRecord`].
+    fn look_up_domain<'a>(
+        &'a self,
+        _domain: &'a str,
+    ) -> BoxFuture<'a, Result<DomainLookup, BackendError>> {
+        Box::pin(async { Err(BackendError::Unsupported("look_up_domain".into())) })
     }
 
     /// What `server`, heard on this network, says of itself: connects,

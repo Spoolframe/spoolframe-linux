@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use spoolframe_linux_core::backend::{LanServerInfo, Profile, ProfileSignIn, Server, ServerKey};
+use spoolframe_linux_core::backend::{
+    BackendError, DomainLookup, LanServerInfo, Profile, ProfileSignIn, Server, ServerKey,
+};
 
 use crate::markup::{Markup, markup};
 use crate::remote_sign_in::Via;
@@ -1330,27 +1332,90 @@ fn or_rule() -> gtk::Box {
     row
 }
 
+/// What the "Add a server" dialog's first field holds: a server's key, or
+/// a domain whose `_spoolframe` record names one (RFC-003).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerInput {
+    Key(String),
+    /// Lowercase, without a trailing dot.
+    Domain(String),
+}
+
+/// Reads the first field: 64 hex digits are a key; a name with a dot and
+/// nothing an address or a link has (a colon, a slash, a space) is a
+/// domain; anything else is neither.
+pub fn server_input(text: &str) -> Option<ServerInput> {
+    let text = text.trim();
+    if text.len() == 64 && text.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(ServerInput::Key(text.to_owned()));
+    }
+    let domain = text.trim_end_matches('.').to_ascii_lowercase();
+    let usable = domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.contains("..")
+        && domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    usable.then_some(ServerInput::Domain(domain))
+}
+
+/// Why a domain gave no server, to show under the field.
+pub fn domain_refusal(error: &BackendError) -> String {
+    match error {
+        BackendError::NoDomainRecord(domain) => format!(
+            "{domain} has no Spoolframe record. Check the name, or ask the server’s admin \
+             to publish it: the server’s Server page shows it."
+        ),
+        BackendError::DomainLookupFailed { domain, reason } => {
+            crate::app::sentence(&format!("Couldn’t look up {domain}: {reason}"))
+        }
+        other => crate::app::sentence(&other.to_string()),
+    }
+}
+
+/// What the dialog shows of a domain's server before connecting: what
+/// names it, and its fingerprint to compare with the server's own.
+pub fn domain_found(found: &DomainLookup) -> (String, String) {
+    (
+        format!("{} names the server with this code:", found.domain),
+        found.fingerprint.clone(),
+    )
+}
+
 /// The "Add a server" dialog: the server's key, which the first connect
-/// pins, and an address to dial it at. For servers mDNS does not show: on
-/// another subnet, or behind a firewall that drops multicast.
+/// pins, and an address to dial it at; or a domain whose DNS record names
+/// the server (RFC-003), shown with its fingerprint before Connect. For
+/// servers mDNS does not show: on another subnet, or behind a firewall
+/// that drops multicast.
 pub struct AddServer {
     pub dialog: adw::Dialog,
     error: gtk::Label,
     button: gtk::Button,
+    /// What a domain looked up names, shown until the field changes.
+    found: gtk::Box,
+    found_line: gtk::Label,
+    found_code: gtk::Label,
+    found_key: Rc<std::cell::RefCell<Option<ServerKey>>>,
 }
 
 impl AddServer {
-    pub fn new(submit: Rc<dyn Fn(String, String)>) -> Self {
+    /// `submit` takes the first field and the address; `connect` the key
+    /// a domain named, once the user saw its fingerprint.
+    pub fn new(submit: Rc<dyn Fn(String, String)>, connect: Rc<dyn Fn(ServerKey)>) -> Self {
         let key = adw::EntryRow::builder()
             .use_markup(false)
-            .title("Server key")
+            .title("Server key or domain")
             .build();
         let address = adw::EntryRow::builder()
             .use_markup(false)
             .title("Address, such as 192.168.1.20:4433")
             .build();
         let fields = adw::PreferencesGroup::builder()
-            .description("The key is what `spoolframe-server id` prints on the server.")
+            .description(
+                "The key is what `spoolframe-server id` prints on the server; it needs an \
+                 address. A domain, such as sf.example.org, needs none: its DNS record names \
+                 the server.",
+            )
             .build();
         fields.add(&key);
         fields.add(&address);
@@ -1359,23 +1424,63 @@ impl AddServer {
             .wrap(true)
             .css_classes(["error"])
             .build();
+        let found_line = gtk::Label::builder().wrap(true).xalign(0.0).build();
+        let found_code = gtk::Label::builder()
+            .xalign(0.0)
+            .selectable(true)
+            .css_classes(["monospace", "identity-code", "identity-new"])
+            .build();
+        let found_hint = gtk::Label::builder()
+            .label("Compare it with the code on the server’s Server page before you connect.")
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(["dim-label", "caption"])
+            .build();
+        let found = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .visible(false)
+            .build();
+        found.append(&found_line);
+        found.append(&found_code);
+        found.append(&found_hint);
         let button = gtk::Button::builder()
             .label("Add")
             .halign(gtk::Align::Center)
             .css_classes(["suggested-action", "pill"])
             .build();
+        let found_key: Rc<std::cell::RefCell<Option<ServerKey>>> = Rc::default();
         let send = {
-            let (key, address) = (key.clone(), address.clone());
-            move || {
-                submit(
+            let (key, address, found_key) = (key.clone(), address.clone(), found_key.clone());
+            move || match found_key.borrow().clone() {
+                Some(found) => connect(found),
+                None => submit(
                     key.text().trim().to_owned(),
                     address.text().trim().to_owned(),
-                )
+                ),
             }
         };
         let send_ = send.clone();
         button.connect_clicked(move |_| send_());
-        address.connect_entry_activated(move |_| send());
+        let send_ = send.clone();
+        address.connect_entry_activated(move |_| send_());
+        key.connect_entry_activated(move |_| send());
+        // Another key or domain: what was found was for the one before.
+        {
+            let (found, found_key, button, error) = (
+                found.clone(),
+                found_key.clone(),
+                button.clone(),
+                error.clone(),
+            );
+            key.connect_changed(move |_| {
+                found_key.replace(None);
+                found.set_visible(false);
+                error.set_visible(false);
+                button.set_label("Add");
+                button.set_sensitive(true);
+            });
+        }
 
         let body = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -1386,6 +1491,7 @@ impl AddServer {
             .margin_end(24)
             .build();
         body.append(&fields);
+        body.append(&found);
         body.append(&error);
         body.append(&button);
         let toolbar = adw::ToolbarView::new();
@@ -1401,6 +1507,10 @@ impl AddServer {
             dialog,
             error,
             button,
+            found,
+            found_line,
+            found_code,
+            found_key,
         }
     }
 
@@ -1415,6 +1525,18 @@ impl AddServer {
         self.set_busy(false);
         self.error.set_label(reason);
         self.error.set_visible(true);
+    }
+
+    /// What `found`'s domain names: its fingerprint, and Connect.
+    /// Nothing is dialled until the user presses it.
+    pub fn found(&self, found: &DomainLookup) {
+        let (line, code) = domain_found(found);
+        self.found_line.set_label(&line);
+        self.found_code.set_label(&code);
+        self.found.set_visible(true);
+        self.found_key.replace(Some(found.key.clone()));
+        self.button.set_label("Connect");
+        self.set_busy(false);
     }
 }
 
@@ -1594,7 +1716,7 @@ mod not_set_up_tests {
 
 #[cfg(test)]
 mod tests {
-    use spoolframe_linux_core::backend::{ServerKey, Trust};
+    use spoolframe_linux_core::backend::Trust;
 
     use super::*;
 
@@ -1843,5 +1965,75 @@ mod tests {
         let mut server = nimble("10.10.0.6:7440");
         server.addresses.clear();
         assert_eq!(nearby_subtitle(&server), "VVWT-BWMQ-SZ8C-6ZDC");
+    }
+
+    const KEY: &str = "9e80325910d054d2b7f4f2e50bb5fa0fd197b71c58e7441a660ada1c3ee522d3";
+
+    #[test]
+    fn a_servers_key_is_taken_as_a_key() {
+        assert_eq!(server_input(KEY), Some(ServerInput::Key(KEY.to_owned())));
+    }
+
+    #[test]
+    fn a_name_with_a_dot_is_taken_as_a_domain() {
+        assert_eq!(
+            server_input("sf.coldsteel.casa"),
+            Some(ServerInput::Domain("sf.coldsteel.casa".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_domain_is_taken_lowercase_without_its_trailing_dot() {
+        assert_eq!(
+            server_input("SF.Coldsteel.Casa."),
+            Some(ServerInput::Domain("sf.coldsteel.casa".to_owned()))
+        );
+    }
+
+    #[test]
+    fn an_address_is_neither_a_key_nor_a_domain() {
+        assert_eq!(server_input("192.168.1.20:4433"), None);
+    }
+
+    #[test]
+    fn a_word_is_neither_a_key_nor_a_domain() {
+        assert_eq!(server_input("nimble"), None);
+    }
+
+    #[test]
+    fn a_domain_with_no_record_says_so_and_what_to_do() {
+        assert_eq!(
+            domain_refusal(&BackendError::NoDomainRecord("example.com".into())),
+            "example.com has no Spoolframe record. Check the name, or ask the \
+             server’s admin to publish it: the server’s Server page shows it."
+        );
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_used_says_why() {
+        assert_eq!(
+            domain_refusal(&BackendError::DomainLookupFailed {
+                domain: "sf.example.org".into(),
+                reason: "DNS did not answer".into(),
+            }),
+            "Couldn’t look up sf.example.org: DNS did not answer."
+        );
+    }
+
+    #[test]
+    fn a_domain_found_shows_the_fingerprint_to_check_before_connecting() {
+        let found = DomainLookup {
+            domain: "sf.coldsteel.casa".into(),
+            key: ServerKey(KEY.into()),
+            fingerprint: "VVWT-BWMQ-SZ8C-6ZDC".into(),
+            pkarr: None,
+        };
+        assert_eq!(
+            domain_found(&found),
+            (
+                "sf.coldsteel.casa names the server with this code:".to_owned(),
+                "VVWT-BWMQ-SZ8C-6ZDC".to_owned()
+            )
+        );
     }
 }

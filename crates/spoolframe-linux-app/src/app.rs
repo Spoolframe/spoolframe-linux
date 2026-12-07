@@ -16,11 +16,11 @@ use gtk::glib;
 use relm4::{Component, ComponentParts, ComponentSender};
 use spoolframe_linux_core::backend::Copies;
 use spoolframe_linux_core::backend::{
-    BackendError, ChosenTracks, Client, ConnectionState, EntryId, HomeScreen, Invite, InviteLookup,
-    ItemDetail, Kinds, LanServerInfo, Liked, Person, PlaySettings, PlaylistEdit, PlaylistEvent,
-    PlaylistList, PlaylistNext, PlaylistPage, PlaylistRef, PlaylistSummary, PlaylistUpdate,
-    Profile, ProfileChange, ProfileEvent, ProfileSignIn, RecentlyPlayedPreferences, SearchScope,
-    Selection, Server, ServerKey, Session, TrackPreferencesInfo, Visibility,
+    BackendError, ChosenTracks, Client, ConnectionState, DomainLookup, EntryId, HomeScreen, Invite,
+    InviteLookup, ItemDetail, Kinds, LanServerInfo, Liked, Person, PlaySettings, PlaylistEdit,
+    PlaylistEvent, PlaylistList, PlaylistNext, PlaylistPage, PlaylistRef, PlaylistSummary,
+    PlaylistUpdate, Profile, ProfileChange, ProfileEvent, ProfileSignIn, RecentlyPlayedPreferences,
+    SearchScope, Selection, Server, ServerKey, Session, TrackPreferencesInfo, Visibility,
 };
 use spoolframe_linux_core::backend::{
     DownloadEvent, DownloadOptionsInfo, DownloadSource, DownloadSpace, DownloadTracks,
@@ -407,6 +407,8 @@ pub enum Msg {
     LookUpInvite(crate::invite::Lookup),
     /// The way without an invite: a server's key and an address.
     OpenAddServerByKey,
+    /// Connect to the server a domain named, once its fingerprint showed.
+    ConnectDomainServer(ServerKey),
     AddServer(String, String),
     /// Read the invite link pasted; nothing is sent.
     ReadInvite(String),
@@ -643,6 +645,8 @@ impl Completion {
 pub enum Loaded {
     Servers(Result<Vec<Server>, BackendError>),
     ServerAdded(Result<Server, BackendError>),
+    /// What a domain's record names (RFC-003), for the domain typed.
+    DomainFound(String, Result<DomainLookup, BackendError>),
     /// What a pasted link says, for the link it was read from (P6-01).
     InviteRead(String, Result<Invite, BackendError>),
     /// What an invite's code is, for the link it was looked up by.
@@ -1533,9 +1537,42 @@ impl Component for App {
                     let sender = sender.clone();
                     Rc::new(move |key, address| sender.input(Msg::AddServer(key, address)))
                 };
-                let dialog = start::AddServer::new(submit);
+                let connect: Rc<dyn Fn(ServerKey)> = {
+                    let sender = sender.clone();
+                    Rc::new(move |key| sender.input(Msg::ConnectDomainServer(key)))
+                };
+                let dialog = start::AddServer::new(submit, connect);
                 dialog.dialog.present(Some(root));
                 widgets.add_server = Some(dialog);
+            }
+            // A domain needs no address: its record names the server, and
+            // its fingerprint shows before anything is dialled.
+            Msg::AddServer(text, _)
+                if matches!(
+                    start::server_input(&text),
+                    Some(start::ServerInput::Domain(_))
+                ) =>
+            {
+                let Some(start::ServerInput::Domain(domain)) = start::server_input(&text) else {
+                    return;
+                };
+                if let Some(dialog) = &widgets.add_server {
+                    dialog.set_busy(true);
+                }
+                let client = self.client.clone();
+                self.command(&sender, async move {
+                    let found = client.look_up_domain(&domain).await;
+                    Loaded::DomainFound(domain, found)
+                });
+            }
+            Msg::ConnectDomainServer(key) => {
+                if let Some(dialog) = &widgets.add_server {
+                    dialog.set_busy(true);
+                }
+                let client = self.client.clone();
+                self.command(&sender, async move {
+                    Loaded::ServerAdded(client.connect(&key).await)
+                });
             }
             Msg::AddServer(key, address) => {
                 if let Some(dialog) = &widgets.add_server {
@@ -3028,6 +3065,29 @@ impl Component for App {
                     dialog.join_refused(&e, &username);
                 }
             }
+            Loaded::DomainFound(domain, found) => match (found, &widgets.add_server) {
+                (Ok(found), Some(dialog)) => dialog.found(&found),
+                (Ok(_), None) => {}
+                // A domain a saved server was added by now names another
+                // key: both codes, and only an explicit Trust takes it.
+                (Err(BackendError::IdentityChanged { saved, now }), _) => {
+                    if let Some(dialog) = widgets.add_server.take() {
+                        dialog.dialog.close();
+                    }
+                    let trust: Rc<dyn Fn()> = {
+                        let (sender, saved, now) = (sender.clone(), saved.clone(), now.clone());
+                        Rc::new(move || {
+                            sender.input(Msg::TrustIdentity(
+                                ServerKey(saved.clone()),
+                                ServerKey(now.clone()),
+                            ))
+                        })
+                    };
+                    start::identity_changed(&domain, &saved, &now, None, trust).present(Some(root));
+                }
+                (Err(e), Some(dialog)) => dialog.refuse(&start::domain_refusal(&e)),
+                (Err(e), None) => toast(widgets, &e),
+            },
             Loaded::ServerAdded(Err(e)) => match &widgets.add_server {
                 Some(dialog) if !matches!(e, BackendError::IdentityChanged { .. }) => {
                     dialog.refuse(&e.to_string())

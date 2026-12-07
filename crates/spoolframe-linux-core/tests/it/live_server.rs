@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use spoolframe_client_sdk as sdk;
 use spoolframe_linux_core::backend::{
-    Client, ConnectionState, SearchRequest, SearchScope, ServerKey, TopResult,
+    BackendError, Client, ConnectionState, SearchRequest, SearchScope, ServerKey, TopResult,
 };
 use spoolframe_linux_core::reader::{MediaReader, Spawn};
 use spoolframe_linux_core::sdk::SdkClient;
@@ -459,4 +459,62 @@ fn the_app_backend_works_against_a_live_server() {
     let now = client.connection(&key).borrow().clone();
     eprintln!("connection: {state:?} at first, {now:?} after use");
     assert_eq!(now, ConnectionState::Connected);
+}
+
+/// Adding a server by domain (RFC-003) against the Coldsteel test
+/// records: each names its server's key and fingerprint before anything
+/// is dialled, the pkarr one its pkarr server too, and connecting to the
+/// key answers with the fingerprint shown. A name with no record says so.
+/// Needs DNS and the Internet only:
+///
+/// ```sh
+/// cargo test -p spoolframe-linux-core --test it a_domain -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "needs DNS and the sf.coldsteel.casa test records"]
+fn a_domain_names_its_server_before_connecting() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let device = sdk::Device {
+        platform: sdk::types::Platform::Linux,
+        name: "spoolframe-linux domain test".into(),
+        client_name: "spoolframe-linux".into(),
+        client_version: env!("CARGO_PKG_VERSION").into(),
+        capabilities: capabilities(),
+    };
+    let client = runtime
+        .block_on(sdk::Client::open(
+            Arc::new(sdk::MemoryStorage::default()),
+            device,
+        ))
+        .unwrap();
+    let client = SdkClient::new(client, runtime.handle().clone());
+    for (domain, pkarr) in [
+        ("sf.coldsteel.casa", None),
+        (
+            "sf-pkarr.coldsteel.casa",
+            Some("https://dns.iroh.link/pkarr"),
+        ),
+    ] {
+        let found = run(&runtime, client.look_up_domain(domain))
+            .unwrap_or_else(|e| panic!("{domain}: {e}"));
+        eprintln!(
+            "{domain}: key {} fingerprint {} pkarr {:?}",
+            found.key.0, found.fingerprint, found.pkarr
+        );
+        assert_eq!(
+            (found.domain.as_str(), found.pkarr.as_deref()),
+            (domain, pkarr)
+        );
+        let server = run(&runtime, client.connect(&found.key))
+            .unwrap_or_else(|e| panic!("{domain}: connect: {e}"));
+        assert_eq!(
+            server.fingerprint, found.fingerprint,
+            "{domain}: the server answered with another fingerprint"
+        );
+    }
+    let none = run(&runtime, client.look_up_domain("example.com"));
+    assert!(
+        matches!(&none, Err(BackendError::NoDomainRecord(d)) if d == "example.com"),
+        "{none:?}"
+    );
 }

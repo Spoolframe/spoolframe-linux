@@ -31,6 +31,10 @@ use crate::backend::{
     Selection, Server, ServerKey, Session,
 };
 use crate::backend::{
+    DomainLookup, InviteKind, InviteLookup, InviteOrigin, InviteOutcome, InviteSpec, InviteSummary,
+    LanServerInfo, MintedInvite,
+};
+use crate::backend::{
     DownloadEvent, DownloadOptionsInfo, DownloadSource, DownloadSpace, DownloadTracks, LibraryPage,
     LocalDownload, MetaScope, SyncedWatch,
 };
@@ -41,10 +45,6 @@ use crate::backend::{
 use crate::backend::{
     FinishPasskeyRegistration, FinishPasskeySignIn, PasskeyCreation, PasskeyInfo, PasskeyRequest,
     TrackPreferencesInfo, Trust, TrustedProfile,
-};
-use crate::backend::{
-    InviteKind, InviteLookup, InviteOrigin, InviteOutcome, InviteSpec, InviteSummary,
-    LanServerInfo, MintedInvite,
 };
 use crate::backend::{ItemFilter, ItemFilterValues, ItemSort};
 use crate::backend::{SubtitleDownloaded, SubtitleSearch, SubtitleTiming};
@@ -215,6 +215,14 @@ pub fn backend_error(error: sdk::SdkError) -> BackendError {
         E::LastSignInMethod => BackendError::LastSignInMethod,
         E::UpdateRequired { server_protocol } => BackendError::UpdateRequired { server_protocol },
         E::NotAnInvite => BackendError::NotAnInvite,
+        E::DomainLookupFailed {
+            domain,
+            reason: sdk::DnsFailure::NoRecord,
+        } => BackendError::NoDomainRecord(domain),
+        E::DomainLookupFailed { domain, reason } => BackendError::DomainLookupFailed {
+            domain,
+            reason: reason.to_string(),
+        },
         E::NotAnInviteCode => BackendError::NotAnInviteCode,
         E::InviteInvalid => BackendError::InviteInvalid,
         E::InviteExpired => BackendError::InviteExpired,
@@ -617,6 +625,26 @@ impl Client for SdkClient {
             )
             .await
             .map(server)
+        })
+    }
+
+    fn look_up_domain<'a>(
+        &'a self,
+        domain: &'a str,
+    ) -> BoxFuture<'a, Result<DomainLookup, BackendError>> {
+        Box::pin(async move {
+            let (client, domain) = (self.client.clone(), domain.to_owned());
+            let found = on_runtime(
+                &self.handle,
+                async move { client.look_up_domain(&domain).await },
+            )
+            .await?;
+            Ok(DomainLookup {
+                domain: found.domain,
+                key: ServerKey(found.endpoint_id),
+                fingerprint: found.fingerprint,
+                pkarr: found.pkarr,
+            })
         })
     }
 
