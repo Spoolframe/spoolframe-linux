@@ -347,4 +347,111 @@ mod tests {
             )
         );
     }
+
+    /// A PGS track picked as playback starts, once GstPlay lists it (as
+    /// the controller picks the plan's track), is drawn with VA-API
+    /// decoding into GL, and nothing fails. The case e2869ab met with an
+    /// external subtitle: subtitleoverlay put between a VA-API decoder
+    /// and a GL sink mid-start, the decoder refused it
+    /// ("DMABuf caps negotiated without the mandatory support of
+    /// VideoMeta"). Since SDK 0.20 the server sends PGS in the stream to
+    /// this client. GL without a window: run with
+    /// GST_GL_WINDOW=surfaceless GST_GL_PLATFORM=egl.
+    #[test]
+    #[ignore = "needs a VA-API device, EGL and ffmpeg"]
+    fn a_pgs_track_picked_as_it_starts_is_drawn_from_va_api_into_gl() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        crate::playback_backend::gst_common::init().unwrap();
+        let dir = TestDir::new_blocking("spoolframe-pgs-gl");
+        let path = dir.join("pgs.mkv");
+        crate::playback_backend::gst_common::tests::pgs_clip(&path);
+        let play = gst_play::Play::new(None::<gst_play::PlayVideoRenderer>);
+        let sink = gst::parse::bin_from_description(
+            "glupload name=up ! glcolorconvert ! gldownload ! videoconvert \
+             ! video/x-raw,format=RGBA ! fakesink name=out sync=true signal-handoffs=true",
+            true,
+        )
+        .unwrap();
+        let (picked, boxed, frames) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        {
+            let (picked, boxed, frames) = (picked.clone(), boxed.clone(), frames.clone());
+            sink.by_name("out")
+                .unwrap()
+                .connect("handoff", false, move |values| {
+                    if picked.load(Ordering::SeqCst) {
+                        let buffer = values[1].get::<gst::Buffer>().unwrap();
+                        let map = buffer.map_readable().unwrap();
+                        let p = (280 * 640 + 320) * 4;
+                        if map[p..p + 3].iter().all(|c| *c > 200) {
+                            boxed.store(true, Ordering::SeqCst);
+                        }
+                        frames.fetch_add(1, Ordering::SeqCst);
+                    }
+                    None
+                });
+        }
+        let caps = Arc::new(Mutex::new(Vec::new()));
+        {
+            let caps = caps.clone();
+            sink.by_name("up")
+                .unwrap()
+                .static_pad("sink")
+                .unwrap()
+                .connect_notify(Some("caps"), move |pad, _| {
+                    if let Some(c) = pad.current_caps() {
+                        caps.lock().unwrap().push(c.to_string());
+                    }
+                });
+        }
+        let pipeline = play.pipeline();
+        pipeline.set_property("video-sink", &sink);
+        pipeline.set_property(
+            "audio-sink",
+            gst::ElementFactory::make("fakesink").build().unwrap(),
+        );
+        enable_subtitles(&play, false);
+        play.set_uri(Some(&gst::glib::filename_to_uri(&path, None).unwrap()));
+        play.play();
+        let bus = play.message_bus();
+        let (mut errors, mut ended) = (Vec::new(), false);
+        let started = std::time::Instant::now();
+        while !ended && started.elapsed() < Duration::from_secs(15) {
+            if !picked.load(Ordering::SeqCst)
+                && let Some(id) = play.media_info().and_then(|i| {
+                    i.subtitle_streams()
+                        .first()
+                        .map(|s| PlayStreamInfoExt::stream_id(s).to_string())
+                })
+            {
+                enable_subtitles(&play, true);
+                play.set_subtitle_track_id(Some(&id)).unwrap();
+                picked.store(true, Ordering::SeqCst);
+            }
+            let Some(message) = bus.timed_pop(gst::ClockTime::from_mseconds(20)) else {
+                continue;
+            };
+            match gst_play::PlayMessage::parse(&message) {
+                Ok(gst_play::PlayMessage::Error(e)) => errors.push(format!("{:?}", e.error())),
+                Ok(gst_play::PlayMessage::EndOfStream(_)) => ended = true,
+                _ => {}
+            }
+        }
+        play.stop();
+        eprintln!("caps into GL upload: {:#?}", caps.lock().unwrap());
+        assert_eq!(
+            (
+                errors,
+                ended,
+                frames.load(Ordering::SeqCst) > 0,
+                boxed.load(Ordering::SeqCst)
+            ),
+            (Vec::<String>::new(), true, true, true),
+            "(errors, played to the end, frames after the pick, the PGS box drawn)"
+        );
+    }
 }

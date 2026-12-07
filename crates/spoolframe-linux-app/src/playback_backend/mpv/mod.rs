@@ -2203,6 +2203,7 @@ mod tests {
         tracks_are_picked_by_their_place,
         a_reload_is_a_new_load_and_it_tears_down,
         a_retired_load_tells_nothing_more,
+        a_pgs_subtitle_is_drawn,
     );
 
     use std::sync::atomic::Ordering;

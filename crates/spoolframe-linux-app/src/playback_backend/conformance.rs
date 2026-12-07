@@ -297,3 +297,94 @@ pub fn a_reload_is_a_new_load_and_it_tears_down(backend: &dyn PlaybackBackend, c
         }
     });
 }
+
+/// Whether each of `points` (on a 640-wide frame) is white
+/// (`Some(true)`), dark (`Some(false)`) or neither (`None`) in the picture
+/// `paintable` shows now, drawn at its own size. All `None` while it has
+/// no picture.
+fn picture_at(paintable: &gtk::gdk::Paintable, points: &[(usize, usize)]) -> Vec<Option<bool>> {
+    use gtk::prelude::*;
+    let (width, height) = (paintable.intrinsic_width(), paintable.intrinsic_height());
+    if width <= 0 || height <= 0 {
+        return vec![None; points.len()];
+    }
+    let snapshot = gtk::Snapshot::new();
+    paintable.snapshot(&snapshot, f64::from(width), f64::from(height));
+    let Some(node) = snapshot.to_node() else {
+        return vec![None; points.len()];
+    };
+    let renderer = gtk::gsk::CairoRenderer::new();
+    renderer
+        .realize(None::<&gtk::gdk::Surface>)
+        .expect("a software renderer");
+    let texture = renderer.render_texture(&node, None);
+    renderer.unrealize();
+    let (width, height) = (texture.width() as usize, texture.height() as usize);
+    let mut pixels = vec![0u8; width * height * 4];
+    texture.download(&mut pixels, width * 4);
+    points
+        .iter()
+        .map(|(x, y)| {
+            let (x, y) = (x * width / 640, y * width / 640);
+            let p = (y.min(height - 1) * width + x.min(width - 1)) * 4;
+            let rgb = &pixels[p..p + 3];
+            if rgb.iter().all(|c| *c > 200) {
+                Some(true)
+            } else if rgb.iter().all(|c| *c < 40) {
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// A picture subtitle (PGS) in the file is drawn into the picture once
+/// picked. Since SDK 0.20 the server sends PGS in the stream, not read as
+/// text, to a device that says it plays PGS (`Decoders.subtitles`), as
+/// every engine here does. The clip ([`super::gst_common::tests::pgs_clip`],
+/// written beside `clip`) is black, with a white box over (320, 280) from
+/// 1 s to 2.5 s.
+pub fn a_pgs_subtitle_is_drawn(backend: &dyn PlaybackBackend, clip: &Path) {
+    let pgs = clip.with_file_name("pgs.mkv");
+    super::gst_common::tests::pgs_clip(&pgs);
+    let heard = Heard::on(backend);
+    let load = open(backend, &pgs);
+    backend.pause();
+    let info = heard
+        .wait(WAIT, |events| {
+            events.iter().rev().find_map(|e| match e {
+                BackendEvent::MediaInfo(info)
+                    if info.load == load && !info.subtitles.is_empty() =>
+                {
+                    Some(info.clone())
+                }
+                _ => None,
+            })
+        })
+        .expect("the PGS track was never listed");
+    backend
+        .select_subtitle(&info, Some(0))
+        .expect("the PGS track");
+    backend.play();
+    let paintable = backend.paintable();
+    // (a picture was seen, the box was white, outside it was ever white)
+    let seen = std::cell::Cell::new((false, false, false));
+    heard.wait(WAIT, |events| {
+        let at = picture_at(&paintable, &[(320, 280), (320, 100)]);
+        let (mut any, mut boxed, mut lit) = seen.get();
+        any |= at[1].is_some();
+        boxed |= at[0] == Some(true);
+        lit |= at[1] == Some(true);
+        seen.set((any, boxed, lit));
+        events
+            .iter()
+            .any(|e| matches!(e, BackendEvent::Ended(l) if *l == load))
+            .then_some(())
+    });
+    assert_eq!(
+        seen.get(),
+        (true, true, false),
+        "(a picture was seen, the PGS box was drawn, anything was drawn outside it)"
+    );
+}

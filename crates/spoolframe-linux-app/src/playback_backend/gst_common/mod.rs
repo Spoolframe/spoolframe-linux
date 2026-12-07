@@ -110,6 +110,90 @@ pub(crate) mod tests {
         }
     }
 
+    /// PGS as a `.sup` stream: one white `w`×`h` box at (`x`, `y`) on a
+    /// 640×360 frame, shown from `from` to `to` (90 kHz ticks). The
+    /// smallest display sets the format allows: PCS, WDS, PDS, ODS, END.
+    pub(crate) fn pgs_box(x: u16, y: u16, w: u16, h: u16, from: u32, to: u32) -> Vec<u8> {
+        fn segment(out: &mut Vec<u8>, pts: u32, kind: u8, data: &[u8]) {
+            out.extend_from_slice(b"PG");
+            out.extend_from_slice(&pts.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.push(kind);
+            out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            out.extend_from_slice(data);
+        }
+        let be = |v: u16| v.to_be_bytes();
+        let window = [&[1u8, 0][..], &be(x), &be(y), &be(w), &be(h)].concat();
+        let mut out = Vec::new();
+        // Shown: an epoch start with one object.
+        let pcs = [
+            &be(640)[..],
+            &be(360),
+            &[0x10],
+            &be(0),
+            &[0x80, 0, 0, 1],
+            &be(0),
+            &[0, 0],
+            &be(x),
+            &be(y),
+        ]
+        .concat();
+        segment(&mut out, from, 0x16, &pcs);
+        segment(&mut out, from, 0x17, &window);
+        // Palette entry 1: white (Y, Cr, Cb, alpha).
+        segment(&mut out, from, 0x14, &[0, 0, 1, 235, 128, 128, 255]);
+        let mut rle = Vec::new();
+        for _ in 0..h {
+            // A run of colour 1, then the end of the line.
+            rle.extend_from_slice(&[0x00, 0xC0 | (w >> 8) as u8, (w & 0xff) as u8, 0x01, 0, 0]);
+        }
+        let length = (rle.len() + 4) as u32;
+        let ods = [
+            &be(0)[..],
+            &[0, 0xC0],
+            &length.to_be_bytes()[1..],
+            &be(w),
+            &be(h),
+            &rle,
+        ]
+        .concat();
+        segment(&mut out, from, 0x15, &ods);
+        segment(&mut out, from, 0x80, &[]);
+        // Cleared: no objects.
+        let clear = [&be(640)[..], &be(360), &[0x10], &be(1), &[0, 0, 0, 0]].concat();
+        segment(&mut out, to, 0x16, &clear);
+        segment(&mut out, to, 0x17, &window);
+        segment(&mut out, to, 0x80, &[]);
+        out
+    }
+
+    /// Three seconds of black 640×360 H.264 in Matroska with one PGS
+    /// track: a white 240×40 box at (200, 260) from 1 s to 2.5 s, so
+    /// (320, 280) is white then and (320, 100) always dark. Muxed by
+    /// ffmpeg, as GStreamer's matroskamux takes no PGS.
+    pub(crate) fn pgs_clip(path: &Path) {
+        let (video, sup) = (path.with_extension("video.mkv"), path.with_extension("sup"));
+        let pipeline = gst::parse::launch(&format!(
+            "videotestsrc pattern=black num-buffers=90 ! video/x-raw,width=640,height=360,framerate=30/1 \
+             ! videoconvert ! video/x-raw,format=I420 ! x264enc ! h264parse ! matroskamux ! filesink location={}",
+            video.display()
+        ))
+        .unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        wait_for_eos(&pipeline);
+        std::fs::write(&sup, pgs_box(200, 260, 240, 40, 90_000, 225_000)).unwrap();
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-y", "-copyts", "-i"])
+            .arg(&video)
+            .arg("-i")
+            .arg(&sup)
+            .args(["-map", "0", "-map", "1", "-c", "copy"])
+            .arg(path)
+            .status()
+            .expect("ffmpeg runs");
+        assert!(status.success(), "ffmpeg muxed the PGS clip");
+    }
+
     pub(crate) fn wait_for_eos(pipeline: &impl IsA<gst::Element>) {
         let bus = pipeline.bus().unwrap();
         let mut failed = None;
