@@ -944,9 +944,17 @@ fn tls() -> Result<(), String> {
         .fill(&mut nonce)
         .map_err(|e| format!("random: {e:?}"))?;
     let group = *provider.kx_groups.first().ok_or("no key exchange")?;
-    let ours = group.start().map_err(|e| format!("key exchange: {e}"))?;
-    let theirs = group.start().map_err(|e| format!("key exchange: {e}"))?;
-    ours.complete(theirs.pub_key())
+    // Both sides as a handshake runs them: the client starts, and the
+    // server answers its share with start_and_complete. The first group is
+    // X25519MLKEM768, a KEM, where the server encapsulates against the
+    // client's share; two start() calls only pair up for plain
+    // Diffie-Hellman, and a KEM rejects them with InvalidKeyShare.
+    let client = group.start().map_err(|e| format!("key exchange: {e}"))?;
+    let server = group
+        .start_and_complete(client.pub_key())
+        .map_err(|e| format!("key exchange: {e}"))?;
+    client
+        .complete(&server.pub_key)
         .map_err(|e| format!("key exchange: {e}"))?;
     Ok(())
 }
