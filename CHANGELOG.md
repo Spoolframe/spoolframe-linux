@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.8.3 — 2026-12-10
+
+Built with the Spoolframe SDK crates 0.21.1, for the server's 0.21.
+
+- **Sound level:** the player remembers how loud you set it, with its
+  volume slider or your desktop's media controls. The next video or
+  song, and the next start of Spoolframe, play at that level. Before,
+  every video and song started at full volume.
+- **Library:** a sorted or filtered library page follows changes on the
+  server, as an unsorted page does. It stayed as it was until the
+  library was opened again.
+- **Connections:** the post-quantum key exchange (X25519MLKEM768) comes
+  with the SDK.
+- Security: dependency updates from the SDK (p521/ecdsa, a yanked
+  serde), iroh 1.6, rustls 0.23.48.
+
 ## 0.8.2 — 2026-12-07
 
 Built with the Spoolframe SDK crates 0.20.2, for the server's 0.20.
