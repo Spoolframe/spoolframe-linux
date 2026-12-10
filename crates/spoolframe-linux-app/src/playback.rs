@@ -443,6 +443,9 @@ pub struct Playback {
     position: Cell<Duration>,
     length: Cell<Duration>,
     stopped: Cell<bool>,
+    /// The SDK controllers' futures on the main loop, dropped when it stops
+    /// ([`LocalTasks`]).
+    local_tasks: LocalTasks,
     /// The mute a resume waiting for its subtitle put on (see
     /// [`Self::resume_waits_for_subtitle`]): the mute to give back, and the
     /// load whose wait gives it. Kept here, not on the item, so leaving the
@@ -762,12 +765,73 @@ impl PlaybackDriver for Driver {
     }
 }
 
-/// The controller's own work runs on the main loop, beside the backend's
-/// events. Its timers run on the playback's runtime.
-fn local_spawn() -> LocalSpawn {
-    Rc::new(|future| {
-        glib::spawn_future_local(future);
-    })
+/// The SDK controllers' own work, run on the main loop beside the
+/// backend's events (their timers run on the playback's runtime), and
+/// held here so that a stop drops it, on the main thread.
+///
+/// Left to end on its own, it ends on the runtime: one of these futures
+/// waits on the server playback's changes, a tokio watch, until the
+/// playback is gone, and the session's end drops the playback there
+/// (`PlayerSession::end`). That wake, racing a main loop being freed (a
+/// test's own), can drop the last hold on the future's glib task off its
+/// thread, and glib aborts on a local future dropped off its thread.
+#[derive(Default)]
+struct LocalTasks(Rc<RefCell<Vec<Weak<LocalTask>>>>);
+
+/// One of [`LocalTasks`]: its future, `None` once done or dropped, and
+/// its glib task's waker, to end that task once the future is dropped.
+#[derive(Default)]
+struct LocalTask {
+    future: RefCell<Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>>>,
+    waker: RefCell<Option<std::task::Waker>>,
+    /// Dropped while it was being polled: it goes after the poll.
+    dropped: Cell<bool>,
+}
+
+impl LocalTasks {
+    /// Runs each future on the thread's main loop, held here.
+    fn spawn(&self) -> LocalSpawn {
+        let tasks = Rc::downgrade(&self.0);
+        Rc::new(move |future| {
+            let task = Rc::new(LocalTask {
+                future: RefCell::new(Some(future)),
+                ..LocalTask::default()
+            });
+            if let Some(tasks) = tasks.upgrade() {
+                let mut tasks = tasks.borrow_mut();
+                tasks.retain(|t| t.strong_count() > 0);
+                tasks.push(Rc::downgrade(&task));
+            }
+            glib::spawn_future_local(std::future::poll_fn(move |cx| {
+                let mut slot = task.future.borrow_mut();
+                let Some(future) = slot.as_mut() else {
+                    return std::task::Poll::Ready(());
+                };
+                let poll = future.as_mut().poll(cx);
+                if poll.is_ready() || task.dropped.get() {
+                    slot.take();
+                    return std::task::Poll::Ready(());
+                }
+                task.waker.replace(Some(cx.waker().clone()));
+                poll
+            }));
+        })
+    }
+
+    /// Drops every future still running, here, with whatever it waits on,
+    /// and ends its glib task. One being polled now (a stop from inside
+    /// it) goes once its poll returns, on this thread too.
+    fn drop_all(&self) {
+        let tasks = self.0.take();
+        for task in tasks.iter().filter_map(Weak::upgrade) {
+            task.dropped.set(true);
+            let future = task.future.try_borrow_mut().ok().and_then(|mut f| f.take());
+            drop(future);
+            if let Some(waker) = task.waker.take() {
+                waker.wake();
+            }
+        }
+    }
 }
 
 impl Current {
@@ -1444,6 +1508,7 @@ impl Playback {
             position: Cell::new(Duration::ZERO),
             length: Cell::new(Duration::ZERO),
             stopped: Cell::new(false),
+            local_tasks: LocalTasks::default(),
             muted_for_subtitle: Cell::new(None),
             volume_chosen: RefCell::new(None),
             listeners: RefCell::new(Vec::new()),
@@ -2787,6 +2852,8 @@ impl Playback {
         let report = self.keep_place();
         // The item goes: answers still on their way find nothing.
         self.current.take();
+        // Before the end, which drops the server playback on the runtime.
+        self.local_tasks.drop_all();
         // The engine lets go of its renderer and threads now, not whenever
         // the last reference goes (see `shutdown`), off the main thread.
         [report, self.end(), self.backend.dismantle()]
@@ -3130,9 +3197,14 @@ impl Playback {
             playback: Rc::downgrade(self),
             current: Rc::downgrade(current),
         });
-        let controller =
-            PlaybackController::new(managed, driver, local_spawn(), from, self.autoplay.get())
-                .with_markers(markers);
+        let controller = PlaybackController::new(
+            managed,
+            driver,
+            self.local_tasks.spawn(),
+            from,
+            self.autoplay.get(),
+        )
+        .with_markers(markers);
         // A converted output being encoded has no length of its own yet,
         // and the engine may say none at all: the catalog's stands in for the
         // markers and for the views.
@@ -7453,6 +7525,69 @@ mod tests {
     /// [`started_on_a_fake`] for a film.
     fn film_started_on_a_fake(told: impl FnOnce(&FakeEngine, &dyn Fn(Duration))) -> usize {
         started_on_a_fake(films, film(), |_, engine, pass| told(engine, pass))
+    }
+
+    /// A server playback whose end comes as the main loop it played on is
+    /// freed leaves nothing of that loop to the runtime. The end drops the
+    /// last of the playback on the runtime, whose watch woke the SDK
+    /// controller's future there; racing the loop's free, that wake held
+    /// the last of the future's glib task, which was dropped off its
+    /// thread, and glib aborted the process. The end is let go at a
+    /// different moment before the free each round, to meet the race.
+    #[test]
+    fn a_playback_ending_as_its_main_loop_is_freed_aborts_nothing() {
+        let dir = TestDir::new_blocking("spoolframe-late-end");
+        let path = dir.join("clip.mkv");
+        std::fs::write(&path, [0u8; 1024]).unwrap();
+        for round in 0..500u64 {
+            let go = Arc::new(tokio::sync::Notify::new());
+            let server = Arc::new(films(path.clone()).holding_stops(go.clone()));
+            let context = glib::MainContext::new();
+            let ends = context
+                .with_thread_default(|| {
+                    let backend = FakeBackend::new();
+                    let engine = backend.engine();
+                    let queue = Queue::new(vec![film()], 0, None, Vec::new());
+                    let start = Start {
+                        from: None,
+                        selection: None,
+                        tracks: None,
+                        quality: Default::default(),
+                        display: None,
+                    };
+                    let session: Arc<dyn Session> = server.clone();
+                    let playback = Playback::build_on(
+                        Box::new(backend),
+                        Some(session),
+                        None,
+                        queue,
+                        start,
+                        true,
+                        None,
+                    );
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while loads(&engine) == 0 && std::time::Instant::now() < deadline {
+                        context.iteration(false);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    assert!(loads(&engine) > 0, "the film was never loaded");
+                    while context.iteration(false) {}
+                    playback.stop_waitable()
+                })
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+            go.notify_one();
+            let spin = std::time::Instant::now() + Duration::from_micros(round % 100);
+            while std::time::Instant::now() < spin {}
+            drop(context);
+            let ended = ready(async {
+                for end in ends {
+                    end.await.is_ok().then_some(()).ok_or("an end failed")?;
+                }
+                Ok::<_, &str>(())
+            });
+            assert_eq!(ended, Ok(()), "round {round}");
+        }
     }
 
     /// A reader of the fake's that has `ready_bytes` ready and `in_flight`

@@ -99,6 +99,8 @@ pub struct MockPlayback {
     changing_audio: bool,
     previews: PreviewsAnswer,
     preview_asks: AtomicU32,
+    /// A stop waits for this before it is taken.
+    stops_held: Option<std::sync::Arc<tokio::sync::Notify>>,
     next_handle: AtomicU64,
     state: Mutex<State>,
 }
@@ -153,6 +155,7 @@ impl MockPlayback {
             changing_audio: false,
             previews: PreviewsAnswer::None,
             preview_asks: AtomicU32::new(0),
+            stops_held: None,
             next_handle: AtomicU64::new(1),
             state: Mutex::default(),
         }
@@ -221,6 +224,13 @@ impl MockPlayback {
     /// Serves `change_audio`, as a server from 0.20 does.
     pub fn changing_audio(mut self) -> Self {
         self.changing_audio = true;
+        self
+    }
+
+    /// A stop is taken once `go` is notified: the end of a playback
+    /// comes as late as a test needs it to.
+    pub fn holding_stops(mut self, go: std::sync::Arc<tokio::sync::Notify>) -> Self {
+        self.stops_held = Some(go);
         self
     }
 
@@ -703,6 +713,9 @@ impl Session for MockPlayback {
         handle: &'a PlaybackHandle,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         Box::pin(async move {
+            if let Some(go) = &self.stops_held {
+                go.notified().await;
+            }
             self.lock().playbacks.remove(handle);
             Ok(())
         })
