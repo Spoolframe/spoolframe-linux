@@ -90,6 +90,11 @@ pub fn retryable(download: &LocalDownload) -> bool {
             | DownloadFailure::ServerStoppedConverting => true,
             DownloadFailure::SourceMissing | DownloadFailure::NoLongerAvailable => false,
             DownloadFailure::Other | DownloadFailure::Unknown => download.size.is_some(),
+            // A cause from a later server is judged as an unknown one.
+            other => {
+                tracing::debug!(cause = ?other, "a download failure this build does not know");
+                download.size.is_some()
+            }
         },
         _ => false,
     }
@@ -364,6 +369,10 @@ pub fn version(source: &DownloadSource) -> String {
         DownloadSource::Profile { name } => name.clone(),
         DownloadSource::Aac256 => "AAC 256 kbit/s".to_owned(),
         DownloadSource::Unknown => "Another version".to_owned(),
+        other => {
+            tracing::debug!(source = ?other, "a download source this build does not know");
+            "Another version".to_owned()
+        }
     }
 }
 

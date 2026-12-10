@@ -148,6 +148,10 @@ pub fn ref_line(kind: PlaylistOwnerKind) -> &'static str {
         PlaylistOwnerKind::Mine => "Yours",
         PlaylistOwnerKind::ServerWide => "Server-wide",
         PlaylistOwnerKind::SharedWithMe | PlaylistOwnerKind::Unknown => "Shared with you",
+        other => {
+            tracing::debug!(owner = ?other, "a playlist owner kind this build does not know");
+            "Shared with you"
+        }
     }
 }
 
@@ -544,6 +548,10 @@ fn repeat_label(repeat: Repeat) -> (&'static str, &'static str) {
         Repeat::All => "Repeat all",
         Repeat::One => "Repeat one",
         Repeat::Off | Repeat::Unknown => "Repeat",
+        other => {
+            tracing::debug!(repeat = ?other, "a repeat this build does not know");
+            "Repeat"
+        }
     };
     (text, crate::queue::repeat_icon(repeat))
 }

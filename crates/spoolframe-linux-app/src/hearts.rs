@@ -192,10 +192,15 @@ fn draw(button: &gtk::Button, liked: Liked) {
         Liked::All => (crate::icons::HEART_FULL, "Unlike"),
         Liked::Some => (crate::icons::HEART_HALF, "Like the rest"),
         Liked::None | Liked::Unknown => (crate::icons::HEART, "Like"),
+        // A state from a later server draws as not liked.
+        other => {
+            tracing::debug!(liked = ?other, "a liked state this build does not know");
+            (crate::icons::HEART, "Like")
+        }
     };
     button.set_icon_name(icon);
     button.set_tooltip_text(Some(tooltip));
-    if matches!(liked, Liked::None | Liked::Unknown) {
+    if !matches!(liked, Liked::All | Liked::Some) {
         button.remove_css_class("liked");
     } else {
         button.add_css_class("liked");

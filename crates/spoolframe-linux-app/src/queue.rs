@@ -30,6 +30,11 @@ pub fn next_repeat(repeat: Repeat) -> Repeat {
         Repeat::Off | Repeat::Unknown => Repeat::All,
         Repeat::All => Repeat::One,
         Repeat::One => Repeat::Off,
+        // One from a later server goes on from off, as an unknown one.
+        other => {
+            tracing::debug!(repeat = ?other, "a repeat this build does not know");
+            Repeat::All
+        }
     }
 }
 

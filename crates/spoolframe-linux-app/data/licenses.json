@@ -45,7 +45,7 @@
 "Copyright (c) 2019 The RustCrypto Project Developers",
 "Copyright (c) 2019 MobileCoin, LLC"
 ],
-"group": "sdk",
+"group": "app",
 "license": "MIT OR Apache-2.0",
 "name": "aead",
 "texts": {
@@ -56,9 +56,23 @@
 },
 {
 "copyright": [
-"Copyright (c) 2018 Artyom Pavlov"
+"Copyright (c) 2019-2026 The RustCrypto Project Developers",
+"Copyright (c) 2019 MobileCoin, LLC"
 ],
 "group": "sdk",
+"license": "MIT OR Apache-2.0",
+"name": "aead",
+"texts": {
+"Apache-2.0": 5,
+"MIT": 1
+},
+"version": "0.6.1"
+},
+{
+"copyright": [
+"Copyright (c) 2018 Artyom Pavlov"
+],
+"group": "app",
 "license": "MIT OR Apache-2.0",
 "name": "aes",
 "texts": {
@@ -69,7 +83,34 @@
 },
 {
 "copyright": [
+"Copyright (c) 2018-2024 The RustCrypto Project Developers",
+"Copyright (c) 2018 Artyom Pavlov"
+],
+"group": "sdk",
+"license": "MIT OR Apache-2.0",
+"name": "aes",
+"texts": {
+"Apache-2.0": 5,
+"MIT": 1
+},
+"version": "0.9.4"
+},
+{
+"copyright": [
 "Copyright (c) 2019 The RustCrypto Project Developers"
+],
+"group": "app",
+"license": "Apache-2.0 OR MIT",
+"name": "aes-gcm",
+"texts": {
+"Apache-2.0": 5,
+"MIT": 1
+},
+"version": "0.10.3"
+},
+{
+"copyright": [
+"Copyright (c) 2019-2026 The RustCrypto Project Developers"
 ],
 "group": "sdk",
 "license": "Apache-2.0 OR MIT",
@@ -78,7 +119,7 @@
 "Apache-2.0": 5,
 "MIT": 1
 },
-"version": "0.10.3"
+"version": "0.11.1"
 },
 {
 "copyright": [
@@ -584,7 +625,7 @@
 "copyright": [
 "Copyright (c) 2018-2019 The RustCrypto Project Developers"
 ],
-"group": "sdk",
+"group": "app",
 "license": "MIT OR Apache-2.0",
 "name": "block-padding",
 "texts": {
@@ -765,7 +806,7 @@
 "copyright": [
 "Copyright (c) 2016-2020 RustCrypto Developers"
 ],
-"group": "sdk",
+"group": "app",
 "license": "MIT OR Apache-2.0",
 "name": "cipher",
 "texts": {
@@ -773,6 +814,19 @@
 "MIT": 1
 },
 "version": "0.4.4"
+},
+{
+"copyright": [
+"Copyright (c) 2016-2025 RustCrypto Developers"
+],
+"group": "sdk",
+"license": "MIT OR Apache-2.0",
+"name": "cipher",
+"texts": {
+"Apache-2.0": 5,
+"MIT": 1
+},
+"version": "0.5.2"
 },
 {
 "copyright": [
@@ -983,7 +1037,7 @@
 "copyright": [
 "Copyright (c) 2020-2025 The RustCrypto Project Developers"
 ],
-"group": "sdk",
+"group": "app",
 "license": "MIT OR Apache-2.0",
 "name": "cpufeatures",
 "texts": {
@@ -1100,7 +1154,7 @@
 "copyright": [
 "Copyright (c) 2021 RustCrypto Developers"
 ],
-"group": "sdk",
+"group": "app",
 "license": "MIT OR Apache-2.0",
 "name": "crypto-common",
 "texts": {
@@ -1140,6 +1194,20 @@
 "Copyright (c) 2018 Artyom Pavlov"
 ],
 "group": "sdk",
+"license": "MIT OR Apache-2.0",
+"name": "ctr",
+"texts": {
+"Apache-2.0": 5,
+"MIT": 1
+},
+"version": "0.10.1"
+},
+{
+"copyright": [
+"Copyright (c) 2018-2022 RustCrypto Developers",
+"Copyright (c) 2018 Artyom Pavlov"
+],
+"group": "app",
 "license": "MIT OR Apache-2.0",
 "name": "ctr",
 "texts": {
@@ -2169,7 +2237,7 @@
 "copyright": [
 "Copyright (c) 2015 Bartłomiej Kamiński"
 ],
-"group": "sdk",
+"group": "app",
 "license": "MIT",
 "name": "generic-array",
 "texts": {
@@ -2182,7 +2250,7 @@
 "Copyright (c) 2018-2024 The rust-random Project Developers",
 "Copyright (c) 2014 The Rust Project Developers"
 ],
-"group": "sdk",
+"group": "app",
 "license": "MIT OR Apache-2.0",
 "name": "getrandom",
 "texts": {
@@ -2223,7 +2291,7 @@
 "copyright": [
 "Copyright (c) 2019 RustCrypto Developers"
 ],
-"group": "sdk",
+"group": "app",
 "license": "Apache-2.0 OR MIT",
 "name": "ghash",
 "texts": {
@@ -2231,6 +2299,19 @@
 "MIT": 1
 },
 "version": "0.5.1"
+},
+{
+"copyright": [
+"Copyright (c) 2019-2026 The RustCrypto Project Developers"
+],
+"group": "sdk",
+"license": "Apache-2.0 OR MIT",
+"name": "ghash",
+"texts": {
+"Apache-2.0": 5,
+"MIT": 1
+},
+"version": "0.6.0"
 },
 {
 "copyright": [
@@ -3015,7 +3096,7 @@
 "Copyright (c) 2022 The RustCrypto Project Developers",
 "Copyright (c) 2022 Artyom Pavlov"
 ],
-"group": "sdk",
+"group": "app",
 "license": "MIT OR Apache-2.0",
 "name": "inout",
 "texts": {
@@ -3023,6 +3104,20 @@
 "MIT": 1
 },
 "version": "0.1.4"
+},
+{
+"copyright": [
+"Copyright (c) 2022-2025 The RustCrypto Project Developers",
+"Copyright (c) 2022 Artyom Pavlov"
+],
+"group": "sdk",
+"license": "MIT OR Apache-2.0",
+"name": "inout",
+"texts": {
+"Apache-2.0": 5,
+"MIT": 1
+},
+"version": "0.2.6"
 },
 {
 "copyright": [
@@ -3076,7 +3171,7 @@
 "Apache-2.0": 0,
 "MIT": 1
 },
-"version": "1.5.0"
+"version": "1.6.0"
 },
 {
 "copyright": [
@@ -3089,7 +3184,7 @@
 "Apache-2.0": 0,
 "MIT": 1
 },
-"version": "1.5.0"
+"version": "1.6.0"
 },
 {
 "copyright": [
@@ -3102,7 +3197,7 @@
 "Apache-2.0": 0,
 "MIT": 1
 },
-"version": "1.5.0"
+"version": "1.6.0"
 },
 {
 "copyright": [
@@ -3142,7 +3237,7 @@
 "Apache-2.0": 0,
 "MIT": 1
 },
-"version": "1.5.0"
+"version": "1.6.0"
 },
 {
 "copyright": [
@@ -3696,7 +3791,7 @@
 "texts": {
 "MIT": 102
 },
-"version": "0.47.0"
+"version": "0.48.1"
 },
 {
 "copyright": [
@@ -3757,7 +3852,7 @@
 "Apache-2.0": 0,
 "MIT": 1
 },
-"version": "0.20.2"
+"version": "0.20.3"
 },
 {
 "copyright": [
@@ -3809,7 +3904,7 @@
 "Apache-2.0": 106,
 "MIT": 107
 },
-"version": "1.5.0"
+"version": "1.7.0"
 },
 {
 "copyright": [
@@ -3825,7 +3920,7 @@
 "Apache-2.0": 106,
 "MIT": 107
 },
-"version": "1.5.0"
+"version": "1.7.0"
 },
 {
 "copyright": [
@@ -3841,7 +3936,7 @@
 "Apache-2.0": 106,
 "MIT": 107
 },
-"version": "1.5.0"
+"version": "1.7.0"
 },
 {
 "copyright": [
@@ -4004,7 +4099,7 @@
 "copyright": [
 "Copyright (c) 2018-2024 The RustCrypto Project Developers"
 ],
-"group": "sdk",
+"group": "app",
 "license": "MIT OR Apache-2.0",
 "name": "opaque-debug",
 "texts": {
@@ -4457,7 +4552,7 @@
 "copyright": [
 "Copyright (c) 2019-2023 RustCrypto Developers"
 ],
-"group": "sdk",
+"group": "app",
 "license": "Apache-2.0 OR MIT",
 "name": "polyval",
 "texts": {
@@ -4465,6 +4560,19 @@
 "MIT": 1
 },
 "version": "0.6.2"
+},
+{
+"copyright": [
+"Copyright (c) 2019-2026 The RustCrypto Project Developers"
+],
+"group": "sdk",
+"license": "Apache-2.0 OR MIT",
+"name": "polyval",
+"texts": {
+"Apache-2.0": 5,
+"MIT": 1
+},
+"version": "0.7.3"
 },
 {
 "copyright": [],
@@ -4707,7 +4815,7 @@
 "Copyright 2018 Developers of the Rand project",
 "Copyright (c) 2014 The Rust Project Developers"
 ],
-"group": "sdk",
+"group": "app",
 "license": "MIT OR Apache-2.0",
 "name": "rand_core",
 "texts": {
@@ -4955,7 +5063,7 @@
 "ISC": 13,
 "MIT": 1
 },
-"version": "0.23.46"
+"version": "0.23.48"
 },
 {
 "copyright": [
@@ -5137,7 +5245,7 @@
 "Apache-2.0": 7,
 "MIT": 1
 },
-"version": "1.0.229"
+"version": "1.0.230"
 },
 {
 "copyright": [
@@ -5188,7 +5296,7 @@
 "Apache-2.0": 7,
 "MIT": 1
 },
-"version": "1.0.229"
+"version": "1.0.230"
 },
 {
 "copyright": [],
@@ -5477,20 +5585,6 @@
 },
 {
 "copyright": [
-"Copyright [2025] [N0, INC]",
-"Copyright 2025 N0, INC."
-],
-"group": "sdk",
-"license": "MIT OR Apache-2.0",
-"name": "sorted-index-buffer",
-"texts": {
-"Apache-2.0": 99,
-"MIT": 1
-},
-"version": "0.2.1"
-},
-{
-"copyright": [
 "Copyright (c) 2014 Mathijs van de Nes"
 ],
 "group": "sdk",
@@ -5562,7 +5656,7 @@
 "Apache-2.0": 11,
 "MIT": 137
 },
-"version": "0.20.2"
+"version": "0.21.1"
 },
 {
 "copyright": [
@@ -5599,7 +5693,7 @@
 "Apache-2.0": 11,
 "MIT": 137
 },
-"version": "0.20.2"
+"version": "0.21.1"
 },
 {
 "copyright": [
@@ -5612,7 +5706,7 @@
 "Apache-2.0": 11,
 "MIT": 137
 },
-"version": "0.20.2"
+"version": "0.21.1"
 },
 {
 "copyright": [
@@ -5625,7 +5719,7 @@
 "Apache-2.0": 11,
 "MIT": 137
 },
-"version": "0.20.2"
+"version": "0.21.1"
 },
 {
 "copyright": [
@@ -6368,7 +6462,7 @@
 "copyright": [
 "Copyright (c) 2019-2020 RustCrypto Developers"
 ],
-"group": "sdk",
+"group": "app",
 "license": "MIT OR Apache-2.0",
 "name": "universal-hash",
 "texts": {
@@ -6376,6 +6470,19 @@
 "MIT": 1
 },
 "version": "0.5.1"
+},
+{
+"copyright": [
+"Copyright (c) 2019-2025 RustCrypto Developers"
+],
+"group": "sdk",
+"license": "MIT OR Apache-2.0",
+"name": "universal-hash",
+"texts": {
+"Apache-2.0": 5,
+"MIT": 1
+},
+"version": "0.6.1"
 },
 {
 "copyright": [

@@ -31,6 +31,11 @@ pub fn row_cards(cards: Vec<RecentCard>) -> Vec<RowCard> {
                 RecentCard::Track { track } => Item::Track(track),
                 RecentCard::Playlist { playlist } => return Some(RowCard::Playlist(playlist)),
                 RecentCard::Unknown => return None,
+                // A card kind from a later server is left out too.
+                other => {
+                    tracing::debug!(card = ?other, "a recent card this build does not know");
+                    return None;
+                }
             };
             Some(RowCard::Item(Box::new(item)))
         })

@@ -89,6 +89,11 @@ pub fn owner_line(playlist: &PlaylistSummary) -> String {
         }
         (PlaylistOwnerKind::ServerWide, _) => "Server-wide".to_owned(),
         (PlaylistOwnerKind::Unknown, _) => "Shared with you".to_owned(),
+        // An owner kind from a later server reads as an unknown one.
+        (other, _) => {
+            tracing::debug!(owner = ?other, "a playlist owner kind this build does not know");
+            "Shared with you".to_owned()
+        }
     }
 }
 
@@ -289,6 +294,11 @@ pub fn pin_note_text(notes: &[crate::backend::PinNote]) -> Option<String> {
                 note.name
             ),
             PinNoteReason::Unknown => format!("{} left Pinned.", note.name),
+            // A reason from a later server reads as an unknown one.
+            other => {
+                tracing::debug!(reason = ?other, "a pin note reason this build does not know");
+                format!("{} left Pinned.", note.name)
+            }
         })
         .collect();
     (!lines.is_empty()).then(|| lines.join("\n"))
@@ -448,6 +458,11 @@ pub fn user_kind_badge(kind: UserKind) -> Option<&'static str> {
         UserKind::Local => Some("Local"),
         UserKind::Portable => Some("Portable"),
         UserKind::Unknown => None,
+        // A kind from a later server gets no badge either.
+        other => {
+            tracing::debug!(kind = ?other, "a user kind this build does not know");
+            None
+        }
     }
 }
 

@@ -99,6 +99,11 @@ pub fn original_line(original: &OriginalDownload) -> String {
             (true, n) => format!("The server converts the video and {} first", tracks(n)),
         },
         OriginalDownload::Unknown => "The source, as close as this computer plays it".into(),
+        // A kind from a later server reads as an unknown one.
+        other => {
+            tracing::debug!(original = ?other, "an original download this build does not know");
+            "The source, as close as this computer plays it".into()
+        }
     }
 }
 
@@ -131,6 +136,10 @@ pub fn readiness_line(readiness: DownloadReadiness) -> Option<&'static str> {
         DownloadReadiness::Ready => Some("Ready on the server"),
         DownloadReadiness::ConvertsFirst => Some("The server converts it first"),
         DownloadReadiness::Unknown => None,
+        other => {
+            tracing::debug!(readiness = ?other, "a download readiness this build does not know");
+            None
+        }
     }
 }
 

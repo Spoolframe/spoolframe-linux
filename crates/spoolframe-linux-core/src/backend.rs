@@ -306,6 +306,11 @@ fn kind_name(kind: ItemKind) -> &'static str {
         ItemKind::Show | ItemKind::Season | ItemKind::Episode => "episodes",
         ItemKind::Artist | ItemKind::Album | ItemKind::Track => "music",
         ItemKind::Unknown => "this kind of item",
+        // A kind from a later server: named as an unknown one is.
+        other => {
+            tracing::debug!(kind = ?other, "an item kind this build does not know");
+            "this kind of item"
+        }
     }
 }
 

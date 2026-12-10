@@ -4245,6 +4245,10 @@ fn playback_reader(
         PlaybackPlan::Unknown => {
             Err("the server planned playback this version cannot take; update it".into())
         }
+        other => {
+            tracing::debug!(plan = ?other, "a playback plan this build does not know");
+            Err("the server planned playback this version cannot take; update it".into())
+        }
     }
 }
 

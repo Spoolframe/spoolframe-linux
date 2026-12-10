@@ -837,6 +837,10 @@ fn loop_status(repeat: Repeat) -> LoopStatus {
         Repeat::Off | Repeat::Unknown => LoopStatus::None,
         Repeat::All => LoopStatus::Playlist,
         Repeat::One => LoopStatus::Track,
+        other => {
+            tracing::debug!(repeat = ?other, "a repeat this build does not know");
+            LoopStatus::None
+        }
     }
 }
 

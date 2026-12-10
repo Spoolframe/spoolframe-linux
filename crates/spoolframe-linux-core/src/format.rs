@@ -182,6 +182,11 @@ pub fn track_reason(reason: spoolframe_protocol::TrackReason) -> Option<&'static
         R::NotWanted => "not wanted by your preferences",
         R::NoneMatched => "nothing matched your preferences",
         R::NoTracks | R::Unknown => return None,
+        // A reason from a later server: no line, as for an unknown one.
+        other => {
+            tracing::debug!(reason = ?other, "a track reason this build does not know");
+            return None;
+        }
     })
 }
 

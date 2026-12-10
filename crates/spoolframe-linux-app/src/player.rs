@@ -1266,6 +1266,10 @@ impl PlanSummary {
                         parts.push(part);
                     }
                     Some(ConvertedVideo::Unknown) => parts.push("video: ?".into()),
+                    Some(other) => {
+                        tracing::debug!(video = ?other, "a converted video this build does not know");
+                        parts.push("video: ?".into())
+                    }
                     None => {}
                 }
                 match audio.map(|a| a.action) {
@@ -1281,6 +1285,10 @@ impl PlanSummary {
                         bitrate / 1000
                     )),
                     Some(AudioAction::Unknown) => parts.push("audio: ?".into()),
+                    Some(other) => {
+                        tracing::debug!(audio = ?other, "an audio action this build does not know");
+                        parts.push("audio: ?".into())
+                    }
                     None => {}
                 }
                 match subtitle.map(|s| s.action) {
@@ -1297,6 +1305,10 @@ impl PlanSummary {
                         parts.push(format!("subtitle ({from}) read as text"))
                     }
                     Some(SubtitleAction::Unknown) => parts.push("subtitle: ?".into()),
+                    Some(other) => {
+                        tracing::debug!(subtitle = ?other, "a subtitle action this build does not know");
+                        parts.push("subtitle: ?".into())
+                    }
                     None => {}
                 }
                 Self {
@@ -1319,6 +1331,10 @@ impl PlanSummary {
                 ..Self::default()
             },
             PlaybackPlan::Unknown => Self::default(),
+            other => {
+                tracing::debug!(plan = ?other, "a playback plan this build does not know");
+                Self::default()
+            }
         }
     }
 }

@@ -48,6 +48,12 @@ pub fn stream_tracks(
             SubtitleAction::BurnIn { .. } | SubtitleAction::Unknown => {
                 (None, Box::new(std::iter::empty()))
             }
+            // An action from a later server: no stream of the output is
+            // taken for the subtitle, as for an unknown one.
+            other => {
+                tracing::debug!(action = ?other, "a subtitle action this build does not know");
+                (None, Box::new(std::iter::empty()))
+            }
         },
         _ => (None, Box::new(std::iter::empty())),
     };
