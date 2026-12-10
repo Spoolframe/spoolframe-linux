@@ -467,9 +467,12 @@ impl Cache {
         );
     }
 
-    /// The SDK's re-read of `library`'s plain page at `offset` came back
-    /// different: that page is fetched again, if it was fetched before,
-    /// and gets the new value the SDK keeps.
+    /// The SDK's re-read of one of `library`'s pages at `offset` came back
+    /// different: every page held for `library` that was fetched at that
+    /// position is fetched again, plain or sorted or filtered, and gets
+    /// the new value the SDK keeps. The SDK's key words the order its own
+    /// way, so which of the pages it was is not told; a sorted page
+    /// fetches again with its own sort and filter.
     #[tracing::instrument(
         parent = None,
         target = "spoolframe_perf",
@@ -479,14 +482,46 @@ impl Cache {
         fields(interaction_id = perf::interaction_id(), cause = Cause::Refresh.as_str(), offset, refetched = Empty)
     )]
     pub fn changed(&self, library: &LibraryId, offset: u32) {
-        let pages = self.libraries.borrow().get(&library.to_string()).cloned();
-        let Some(pages) = pages else { return };
         let page = offset / page_size();
-        let refetch = pages.asked.borrow().contains(&page);
-        tracing::Span::current().record("refetched", refetch);
-        if refetch {
-            pages.fetch(page, Asker::Changed);
+        let mut refetched = 0;
+        for pages in self.held(library) {
+            let refetch = pages.asked.borrow().contains(&page);
+            if refetch {
+                pages.fetch(page, Asker::Changed);
+                refetched += 1;
+            }
         }
+        tracing::Span::current().record("refetched", refetched);
+    }
+
+    /// The pages held for `library`: the plain ones the cache keeps, and
+    /// the sorted or filtered ones its grid shows, if it is showing them.
+    /// A sorted list the grid left is not held: it is fetched again when
+    /// chosen again.
+    fn held(&self, library: &LibraryId) -> Vec<Rc<Pages>> {
+        let mut held: Vec<Rc<Pages>> = self
+            .libraries
+            .borrow()
+            .get(&library.to_string())
+            .cloned()
+            .into_iter()
+            .collect();
+        let shown = self
+            .shown
+            .borrow()
+            .as_ref()
+            .filter(|view| view.shared.base.library.id == *library)
+            .and_then(|view| {
+                let grid = view.shared.base.grid.borrow();
+                let (_, shown) = grid.as_ref()?;
+                shown.pages.borrow().clone()
+            });
+        if let Some(shown) = shown
+            && !held.iter().any(|pages| Rc::ptr_eq(pages, &shown))
+        {
+            held.push(shown);
+        }
+        held
     }
 
     /// Opens `library` in `slots`: its grid, sorted and filtered as it was
@@ -3437,6 +3472,91 @@ mod tests {
         crate::saved_queue::written();
         let (again, _) = open_in(&cache(saved()), LibraryKind::Movies);
         assert_eq!(again.widgets.sort_label.label(), "Added · Newest");
+    }
+
+    /// A cache over a catalog that counts the sorted or filtered pages it
+    /// is asked for.
+    fn counting() -> (Rc<Cache>, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        gtk::init().unwrap();
+        adw::init().unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        let catalog = catalog().with_sorted(move |_, _, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(films())
+        });
+        (
+            Cache::new(Arc::new(catalog), SavedChoices::default()),
+            asked,
+        )
+    }
+
+    /// Spins the main loop until `asked` reaches `count`, or a while passes.
+    fn spin_to(asked: &std::sync::atomic::AtomicUsize, count: usize) -> bool {
+        crate::ui_test::spin_until(std::time::Duration::from_secs(2), || {
+            asked.load(std::sync::atomic::Ordering::SeqCst) >= count
+        })
+    }
+
+    /// Spins until the Movies grid shows a sorted or filtered list, held
+    /// besides the plain one the cache keeps.
+    fn shows_a_list_of_its_own(cache: &Rc<Cache>) -> bool {
+        let movies = library_of(cache, LibraryKind::Movies).id;
+        crate::ui_test::spin_until(std::time::Duration::from_secs(2), || {
+            cache.held(&movies).len() == 2
+        })
+    }
+
+    fn sort_by_added(view: &Rc<View>) {
+        view.change(Cause::Filter, |c| {
+            c.sort = ItemSort {
+                key: SortKey::Added,
+                descending: true,
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_change_to_a_library_fetches_its_sorted_page_again() {
+        let (cache, asked) = counting();
+        let (view, _) = open_in(&cache, LibraryKind::Movies);
+        sort_by_added(&view);
+        assert!(
+            shows_a_list_of_its_own(&cache),
+            "the sorted page was not shown"
+        );
+        cache.changed(&library_of(&cache, LibraryKind::Movies).id, 0);
+        assert!(spin_to(&asked, 2), "the sorted page was not fetched again");
+    }
+
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_change_to_a_library_fetches_its_filtered_page_again() {
+        let (cache, asked) = counting();
+        let (view, _) = open_in(&cache, LibraryKind::Movies);
+        check(&view, &Value::Genre("Drama".into())).set_active(true);
+        assert!(
+            shows_a_list_of_its_own(&cache),
+            "the filtered page was not shown"
+        );
+        cache.changed(&library_of(&cache, LibraryKind::Movies).id, 0);
+        assert!(
+            spin_to(&asked, 2),
+            "the filtered page was not fetched again"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn a_change_to_another_library_leaves_the_sorted_page() {
+        let (cache, asked) = counting();
+        let (view, _) = open_in(&cache, LibraryKind::Movies);
+        sort_by_added(&view);
+        assert!(shows_a_list_of_its_own(&cache));
+        cache.changed(&library_of(&cache, LibraryKind::Music).id, 0);
+        assert!(!spin_to(&asked, 2), "a page of another library was fetched");
     }
 
     fn grid_length(scroller: &gtk::ScrolledWindow) -> u32 {

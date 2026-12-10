@@ -5952,21 +5952,17 @@ enum Refresh {
 }
 
 /// What reads again for a change to `key`, given what `shown`: only what
-/// shows it. The libraries and a library's fetched plain pages are kept by
-/// the sidebar and the grids, shown or not; a sorted or filtered page is
-/// read again when its grid is opened.
+/// shows it. The libraries and a library's fetched pages are kept by the
+/// sidebar and the grids, shown or not, whatever their order.
 fn refresh_for(key: &CatalogKey, shown: &Shown) -> Option<Refresh> {
     match key {
         CatalogKey::Home => shown.home.then_some(Refresh::Home),
         CatalogKey::Libraries => Some(Refresh::Libraries),
+        // Whatever its order: the SDK words it its own way, and the pages
+        // held for the library ([`Cache::changed`]) are all read again.
         CatalogKey::Items {
-            library,
-            offset,
-            order,
-            ..
-        } => order
-            .is_empty()
-            .then(|| Refresh::LibraryPage(library.clone(), *offset)),
+            library, offset, ..
+        } => Some(Refresh::LibraryPage(library.clone(), *offset)),
         CatalogKey::Item(id) => shown
             .item
             .as_ref()
@@ -7587,12 +7583,23 @@ mod tests {
         );
     }
 
-    /// The grids keep plain pages only: a sorted page at that offset
-    /// holds other items.
+    /// The SDK words a page's order its own way, so any order is a page
+    /// the grids may hold: it is read again for its own library.
     #[test]
-    fn a_change_to_a_sorted_library_page_fetches_no_plain_page() {
+    fn a_change_to_a_sorted_or_filtered_library_page_reads_that_library_s_pages() {
         let sorted = page_of_movies(r#"[{"key":"added","descending":true},null]"#);
-        assert_eq!(refresh_for(&sorted, &nothing_shown()), None);
+        let filtered = page_of_movies(r#"[null,{"genres":["Drama"]}]"#);
+        let movies = LibraryId::new(spoolframe_types::Namespace::Plex, "movies").unwrap();
+        assert_eq!(
+            (
+                refresh_for(&sorted, &nothing_shown()),
+                refresh_for(&filtered, &nothing_shown())
+            ),
+            (
+                Some(Refresh::LibraryPage(movies.clone(), 100)),
+                Some(Refresh::LibraryPage(movies, 100))
+            )
+        );
     }
 
     /// Started in a quarter of an ultrawide, where the pane collapses,
