@@ -28,6 +28,7 @@ const QUALITY: &str = "quality";
 const SHOW_HDR: &str = "show-hdr";
 const PLAYBACK: &str = "playback";
 const SKIP_INTROS: &str = "skip-intros";
+const VOLUME: &str = "volume";
 /// The playback engine, by its name ([`crate::playback_backend::Engine`]).
 const ENGINE: &str = "engine";
 const DIAGNOSTICS: &str = "show-diagnostics";
@@ -230,6 +231,29 @@ impl Settings {
         self.save();
     }
 
+    /// The volume last chosen, 0 to 1 as the player's slider has it; full
+    /// until one is chosen. Kept on this device, not on the server: it is
+    /// this computer's speakers', as the engine is. A value past 0 to 1
+    /// (edited by hand) reads as the nearer end.
+    pub fn volume(&self) -> f64 {
+        self.file
+            .double(PLAYBACK, VOLUME)
+            .ok()
+            .filter(|volume| !volume.is_nan())
+            .map_or(1.0, |volume| volume.clamp(0.0, 1.0))
+    }
+
+    /// Keeps `volume` for the next playback and the next start. Written
+    /// only when it changed: a slider's drag chooses many in a row.
+    pub fn set_volume(&mut self, volume: f64) {
+        let volume = volume.clamp(0.0, 1.0);
+        if self.file.double(PLAYBACK, VOLUME).ok() == Some(volume) {
+            return;
+        }
+        self.file.set_double(PLAYBACK, VOLUME, volume);
+        self.save();
+    }
+
     /// Whether the player opens with its diagnostics showing; off by
     /// default. The player's own button still toggles them while it plays.
     pub fn show_diagnostics(&self) -> bool {
@@ -397,6 +421,34 @@ mod tests {
             (defaults, (kept.page_size(), kept.texture_cache_mib())),
             ((100, 192), (250, 256))
         );
+    }
+
+    /// A volume chosen is kept for the next start.
+    #[test]
+    fn a_chosen_volume_is_kept_for_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        Settings::at(&path).set_volume(0.35);
+        assert_eq!(Settings::at(&path).volume(), 0.35);
+    }
+
+    /// Silence chosen is kept as silence, not read as no volume chosen.
+    #[test]
+    fn a_volume_of_zero_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        Settings::at(&path).set_volume(0.0);
+        assert_eq!(Settings::at(&path).volume(), 0.0);
+    }
+
+    /// A volume past 0 to 1 in the file (edited by hand) reads as the
+    /// nearer end.
+    #[test]
+    fn a_volume_out_of_range_reads_as_the_nearer_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        std::fs::write(&path, "[playback]\nvolume=-2\n").unwrap();
+        assert_eq!(Settings::at(&path).volume(), 0.0);
     }
 
     /// Clapper plays when the file names no engine, in a build that has

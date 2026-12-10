@@ -399,6 +399,9 @@ pub const QUALITY_FAILED: &str = "Couldn't change the quality";
 /// reports a server playback's ([`ManagedPlayback::PROGRESS_EVERY`]).
 const PROGRESS_EVERY: u32 = 10;
 
+/// Told each volume the user chooses ([`Playback::keep_volume`]).
+type VolumeChosen = Box<dyn Fn(f64)>;
+
 pub struct Playback {
     /// The engine and what it plays through; nothing else touches them.
     backend: Box<dyn PlaybackBackend>,
@@ -446,6 +449,9 @@ pub struct Playback {
     /// item before the wait ends still gives it back; the user's own mute
     /// clears it.
     muted_for_subtitle: Cell<Option<(bool, engine::LoadId)>>,
+    /// Told each volume the user chooses, to keep it for the next
+    /// playback ([`Self::keep_volume`]).
+    volume_chosen: RefCell<Option<VolumeChosen>>,
     listeners: RefCell<Vec<Listener>>,
     /// The server's playlist being played; `None` while what plays
     /// follows the queue and the context alone.
@@ -1439,6 +1445,7 @@ impl Playback {
             length: Cell::new(Duration::ZERO),
             stopped: Cell::new(false),
             muted_for_subtitle: Cell::new(None),
+            volume_chosen: RefCell::new(None),
             listeners: RefCell::new(Vec::new()),
             playlist: RefCell::new(playlist),
             asking_playlist: Cell::new(false),
@@ -2598,8 +2605,24 @@ impl Playback {
         self.backend.volume()
     }
 
+    /// The user's volume (the slider, MPRIS), told to whoever keeps it
+    /// ([`Self::keep_volume`]). What the engine says of its own volume is
+    /// not kept: only a choice is.
     pub fn set_volume(&self, volume: f64) {
+        let volume = volume.clamp(0.0, 1.0);
+        self.backend.set_volume(volume);
+        if let Some(chosen) = self.volume_chosen.borrow().as_ref() {
+            chosen(volume);
+        }
+    }
+
+    /// Plays at `volume`, the one last chosen, and tells `chosen` each
+    /// volume chosen from now on. Each playback has an engine of its own,
+    /// which starts at full volume; the engines keep it from one load to
+    /// the next, so it is set once, here.
+    pub fn keep_volume(&self, volume: f64, chosen: impl Fn(f64) + 'static) {
         self.backend.set_volume(volume.clamp(0.0, 1.0));
+        self.volume_chosen.replace(Some(Box::new(chosen)));
     }
 
     pub fn is_muted(&self) -> bool {
@@ -5815,6 +5838,76 @@ mod tests {
         playback.stop();
     }
 
+    /// The volume chosen stays when the next film loads, and the next
+    /// playback, on an engine of its own, starts at it. Run through each
+    /// engine (`the_volume_chosen_is_kept_through_*`): one that sets its
+    /// own volume on a load would lose it there.
+    #[test]
+    #[ignore = "needs a display for gtk4paintablesink"]
+    fn the_volume_chosen_is_kept_on_the_next_film_and_the_next_playback() {
+        gtk::init().unwrap();
+        init().unwrap();
+        let dir = TestDir::new_blocking("spoolframe-kept-volume");
+        let path = dir.join("clip.mkv");
+        clip_lasting(&path, 12);
+        let server = Arc::new(films(path));
+        // Where the app keeps it: the settings file.
+        let kept = Rc::new(Cell::new(1.0));
+        let keep = |playback: &Rc<Playback>| {
+            let kept = kept.clone();
+            playback.keep_volume(kept.get(), move |volume| kept.set(volume));
+        };
+        let first = Playback::start(Playlist {
+            session: server.clone(),
+            items: vec![film(), second_film()],
+            index: 0,
+            queued: Vec::new(),
+            from: None,
+            selection: None,
+            tracks: None,
+            album: None,
+            quality: Default::default(),
+            display: None,
+            from_playlist: None,
+        })
+        .unwrap();
+        keep(&first);
+        assert!(
+            run_until(Duration::from_secs(20), || first.position()
+                > Duration::from_secs(1)),
+            "the first film never played"
+        );
+        first.set_volume(0.3);
+        first.next();
+        let second = second_film().id().clone();
+        assert!(
+            run_until(Duration::from_secs(20), || first
+                .current()
+                .is_some_and(|i| *i.id() == second)
+                && first.position() > Duration::from_millis(500)),
+            "the second film never played"
+        );
+        let on_the_next_film = first.volume();
+        first.stop();
+        drop(first);
+        let next = start_film(&server, None);
+        keep(&next);
+        assert!(
+            run_until(Duration::from_secs(20), || next.position()
+                > Duration::from_millis(500)),
+            "the next playback never played"
+        );
+        let on_the_next_playback = next.volume();
+        next.stop();
+        assert_eq!(
+            (
+                (on_the_next_film * 100.).round(),
+                (on_the_next_playback * 100.).round()
+            ),
+            (30., 30.)
+        );
+    }
+
     /// `seconds` of H.264 in Matroska with two FLAC audio tracks and a
     /// text subtitle stream of its own, a cue each second ("inside N"),
     /// as an episode with tracks of its own has.
@@ -8213,6 +8306,7 @@ mod tests {
         a_carried_subtitle_through_clapper => a_carried_subtitle_is_named_as_the_server_names_it_and_a_pick_shows_it,
         the_menu_offers_a_track_the_stream_lacks_through_clapper => the_menu_offers_a_track_the_stream_lacks_and_shows_it,
         the_external_subtitle_shows_beside_the_files_own_subtitles_through_clapper => the_external_subtitle_shows_beside_the_files_own_subtitles,
+        the_volume_chosen_is_kept_through_clapper => the_volume_chosen_is_kept_on_the_next_film_and_the_next_playback,
     );
 
     /// The external-subtitle display tests on SpoolframeGst, which is no
@@ -8240,6 +8334,7 @@ mod tests {
         the_next_film_starts_at_its_start_through_spoolframe_gst => the_next_film_starts_at_its_start_though_its_subtitle_is_ready_at_once,
         a_subtitle_failing_once_through_spoolframe_gst => a_subtitle_failing_once_plays_on_with_it_and_twice_says_so_once,
         the_external_subtitle_shows_beside_the_files_own_subtitles_through_spoolframe_gst => the_external_subtitle_shows_beside_the_files_own_subtitles,
+        the_volume_chosen_is_kept_through_spoolframe_gst => the_volume_chosen_is_kept_on_the_next_film_and_the_next_playback,
     );
 
     /// The same display tests on mpv, which reads the reader through its
@@ -8273,5 +8368,6 @@ mod tests {
         a_subtitle_chosen_mid_play_through_mpv => a_subtitle_chosen_mid_play_shows_from_the_converted_output,
         a_carried_subtitle_through_mpv => a_carried_subtitle_is_named_as_the_server_names_it_and_a_pick_shows_it,
         the_menu_offers_a_track_the_stream_lacks_through_mpv => the_menu_offers_a_track_the_stream_lacks_and_shows_it,
+        the_volume_chosen_is_kept_through_mpv => the_volume_chosen_is_kept_on_the_next_film_and_the_next_playback,
     );
 }

@@ -620,6 +620,8 @@ pub enum Msg {
     /// Back to the full player from the bar.
     ExpandPlayer,
     StopPlayback,
+    /// The user chose this volume: kept for the next playback and start.
+    VolumeChosen(f64),
 }
 
 /// How many search results to show.
@@ -2626,6 +2628,7 @@ impl Component for App {
                         .cover(&player_page(playback, &sender, &self.cards));
                 }
             }
+            Msg::VolumeChosen(volume) => self.settings.set_volume(volume),
             Msg::StopPlayback => {
                 self.stop_playback(widgets);
                 self.refresh_home(&sender);
@@ -5058,6 +5061,12 @@ impl App {
         playback.set_server_name(&self.server_name());
         playback.set_servers(self.cards.servers.clone());
         playback.set_skip_intros(self.settings.skip_intros());
+        // Each playback's engine starts at full volume: it plays at the
+        // one last chosen, and a new choice is kept for the next.
+        let chosen = sender.clone();
+        playback.keep_volume(self.settings.volume(), move |volume| {
+            chosen.input(Msg::VolumeChosen(volume));
+        });
         // A queued item that cannot play is passed over with a word, not
         // a stop (P1-23).
         // Music has no page that shows an error (the video player does):
