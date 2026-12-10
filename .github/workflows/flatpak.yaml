@@ -69,6 +69,13 @@ jobs:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
       # flatpak-builder needs to make namespaces for its sandbox.
       options: --privileged
+      # The image ships its runtimes in a lower overlay layer, and flatpak
+      # cannot rename those directories when Flathub has newer commits
+      # (EXDEV, "Invalid cross-device link"), so the job failed before
+      # building. A volume here makes docker copy the installation onto a
+      # normal filesystem, where updates apply.
+      volumes:
+        - /var/lib/flatpak
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: flatpak/flatpak-github-actions/flatpak-builder@v6.8
