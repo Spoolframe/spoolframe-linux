@@ -1832,7 +1832,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2564,7 +2564,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps 9.0.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2738,7 +2738,7 @@ dependencies = [
  "gstreamer-gl-wayland",
  "gstreamer-video",
  "gtk4",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3312,7 +3312,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.61.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -4645,7 +4645,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5621,7 +5621,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6016,7 +6016,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6074,7 +6074,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6658,9 +6658,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-client-sdk"
-version = "0.21.1"
+version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "145fa03f295badea4fb855593b1e3d697463c2fbe61d8b661e8ed27a001e1e25"
+checksum = "6ce5fd0a70bc76bb0acf11801274911c01a12f85aaed5094d2d4240446c44a79"
 dependencies = [
  "argon2 0.6.0",
  "async-trait",
@@ -6771,9 +6771,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-policy"
-version = "0.21.1"
+version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "535150b06f4f6a978ea498cebccfecc971096c7cac1fd9913bca3c086fd84740"
+checksum = "3424eaca202ffc1a74cfa36a9efab9c7164bd203003f9756fed158f095b0c6fe"
 dependencies = [
  "serde",
  "spoolframe-protocol",
@@ -6782,9 +6782,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-protocol"
-version = "0.21.1"
+version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcc9cc8121288aa0a53492690f26878d8c1414aa4f7b7e11d44893b8d9fd4b9b"
+checksum = "cea5ab3ae6709cade4005da7f5c9510b6f67cdb92683fdd69bdde9285869bb8c"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -6804,9 +6804,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-telemetry"
-version = "0.21.1"
+version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8701fdf336bb3343ed437085b646a97928e052c45a28a92a31c11a8772cdfc98"
+checksum = "6f1ad8bea8c889e7a819be09ad925412179ba3e8f1093b2c1d87204d7e619054"
 dependencies = [
  "async-trait",
  "axum",
@@ -6832,9 +6832,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-test-dir"
-version = "0.21.1"
+version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a66510c25f8c92004149c0e27736def8df7143613607bc7e36344b2fb78a8048"
+checksum = "f1f338aed154744f008ae50c7d13f4fb736fef7a34089bdfe6734a82a884d772"
 dependencies = [
  "tmpdir",
  "tokio",
@@ -6842,9 +6842,9 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-types"
-version = "0.21.1"
+version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2decb715853a3aa2d6802883779a9e438069cde2e013de7db7936200c71a8f1e"
+checksum = "f584fd854d0193d07c2a367ffdf70e5fc26e736f3c4b4c3ff966e7d5c5a06423"
 dependencies = [
  "serde",
  "serde_json",
@@ -7271,10 +7271,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8170,7 +8170,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8769,8 +8769,8 @@ dependencies = [
  "log",
  "serde",
  "thiserror 2.0.21",
- "windows 0.61.3",
- "windows-core 0.61.2",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
