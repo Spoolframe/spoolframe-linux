@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.4 — 2026-12-13
+
+Built with the Spoolframe SDK crates 0.21.2, for the server's 0.21.
+
+- **Seeking:** a jump in a video that plays as it is, without
+  conversion, starts playing again sooner: about 1.5 to 2 times faster
+  in our tests.
+- **Where you stopped:** the place you stop is kept to the second, so
+  the next start resumes there. With a server before 0.21.2, a stop
+  could keep an earlier place, as far back as where you started. The
+  fix is on the server, so update the server too.
+- **Automatic quality:** a change of quality while you watch no longer
+  moves the kept place back.
+- The SDK no longer writes credentials into the logs.
+
 ## 0.8.3 — 2026-12-10
 
 Built with the Spoolframe SDK crates 0.21.1, for the server's 0.21.
