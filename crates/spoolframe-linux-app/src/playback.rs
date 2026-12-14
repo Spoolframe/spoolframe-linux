@@ -3902,6 +3902,16 @@ impl Playback {
         if state == BackendState::Paused
             && let Some(current) = &current
         {
+            // A file's length is the engine's once it has prerolled, though
+            // it may not have said so yet: Clapper tells a download's Paused
+            // before its duration, and the resume was dropped for a start
+            // from 0. A converted output's is not yet the film's.
+            if self.length.get().is_zero()
+                && !current.is_converted()
+                && let Some(length) = self.backend.duration().filter(|d| !d.is_zero())
+            {
+                self.length.set(length);
+            }
             self.length_known(current);
             if current.resume.take().is_some() && self.autoplay.get() {
                 self.play_player();
@@ -6906,6 +6916,59 @@ mod tests {
             Some(&DownloadCall::Watched(true)),
             "stopping at the end undid it ({calls:?}, watched at {watched:?})"
         );
+    }
+
+    /// A download resumed offline plays from where it was left, not from
+    /// its start: thirty seconds of film resumed at twenty is past fifteen
+    /// (the keyframe before twenty) within ten seconds, which from its
+    /// start it could not be. The engine's own position, not the one the
+    /// views are shown while the seek is in flight.
+    fn a_download_resumes_where_it_was_left(engine: engine::Engine) {
+        #[cfg(any(feature = "clapper", feature = "mpv"))]
+        engine::choose_for_this_test(engine);
+        #[cfg(not(any(feature = "clapper", feature = "mpv")))]
+        let _ = engine;
+        gtk::init().unwrap();
+        init().unwrap();
+        let dir = TestDir::new_blocking("spoolframe-download-resume");
+        let path = dir.join("clip.mkv");
+        clip_lasting(&path, 30);
+        let download = mock::playback::download("clip", film(), path);
+        let client = Arc::new(MockDownloads::new(download.clone()));
+        let item = LocalItem::of(&download, client).unwrap();
+        let playback =
+            Playback::play_local(item, Some(Duration::from_secs(20)), None, None).unwrap();
+        let resumed = run_until(Duration::from_secs(10), || {
+            playback.is_playing()
+                && playback
+                    .backend
+                    .position()
+                    .is_some_and(|at| at > Duration::from_secs(15))
+        });
+        let at = playback.backend.position();
+        playback.stop();
+        assert!(resumed, "the download did not resume at 20 s (at {at:?})");
+    }
+
+    #[test]
+    #[ignore = "needs a display for gtk4paintablesink"]
+    fn a_download_resumes_where_it_was_left_through_spoolframe_gst() {
+        a_download_resumes_where_it_was_left(engine::Engine::SpoolframeGst);
+    }
+
+    #[cfg(feature = "clapper")]
+    #[test]
+    #[ignore = "needs a display for gtk4paintablesink"]
+    fn a_download_resumes_where_it_was_left_through_clapper() {
+        a_download_resumes_where_it_was_left(engine::Engine::Clapper);
+    }
+
+    #[cfg(feature = "mpv")]
+    #[test]
+    #[ignore = "needs a display for the paintable"]
+    fn a_download_resumes_where_it_was_left_through_mpv() {
+        gst::init().unwrap();
+        a_download_resumes_where_it_was_left(engine::Engine::Mpv);
     }
 
     /// A download playing through the fake backend, on a main loop of the
