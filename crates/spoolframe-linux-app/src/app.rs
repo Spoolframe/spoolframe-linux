@@ -204,9 +204,9 @@ pub struct App {
     playlist_watch: Option<glib::JoinHandle<()>>,
     /// Hears the server's subtitle timing changes (PX-03).
     timing_watch: Option<glib::JoinHandle<()>>,
-    /// The playlist whose page is loading, and where it goes: only the
-    /// last asked for opens.
-    opening_playlist: Option<(String, PlaylistPlace)>,
+    /// The playlist whose page is loading, pushed already: only the last
+    /// asked for fills its page.
+    opening_playlist: Option<OpeningPlaylist>,
     /// The playlist page pushed, if one is.
     shown_playlist: Option<ShownPlaylist>,
     /// What a pinned row's menu and a drag in Pinned do.
@@ -287,6 +287,16 @@ struct ShownPlaylist {
     place: PlaylistPlace,
     /// Shown in the editor.
     editing: bool,
+}
+
+/// A playlist's page pushed at the click, before its entries are in: the
+/// server can take seconds over a long playlist's first read, and a click
+/// that changes nothing until then looks lost.
+struct OpeningPlaylist {
+    id: String,
+    body: adw::Bin,
+    page: adw::NavigationPage,
+    place: PlaylistPlace,
 }
 
 /// How a playlist is asked to play.
@@ -457,6 +467,8 @@ pub enum Msg {
     Select(Row),
     /// A playlist's page (PX-40).
     OpenPlaylist(String),
+    /// The page of playlist `id` that failed to load, read again.
+    RetryPlaylist(String),
     BrowsePlaylists,
     /// A playlist's page over the item page on top: a show's playlist
     /// tab's, so Back returns to the show.
@@ -1938,7 +1950,9 @@ impl Component for App {
                 widgets.content.append(&page.widget);
                 self.downloads_page = Some(page);
             }
-            Msg::Select(Row::Pinned(id)) => self.open_playlist(id, PlaylistPlace::Library, &sender),
+            Msg::Select(Row::Pinned(id)) => {
+                self.open_playlist(id, PlaylistPlace::Library, widgets, &sender)
+            }
             Msg::Select(Row::NothingPinned) => {}
             // A server's heading folds or unfolds its libraries (P8).
             Msg::Select(Row::Server(key)) => {
@@ -2013,9 +2027,23 @@ impl Component for App {
                     .instrument(root),
                 ));
             }
-            Msg::OpenPlaylist(id) => self.open_playlist(id, PlaylistPlace::Library, &sender),
+            Msg::OpenPlaylist(id) => {
+                self.open_playlist(id, PlaylistPlace::Library, widgets, &sender)
+            }
+            Msg::RetryPlaylist(id) => {
+                if let Some(opening) = &self.opening_playlist
+                    && opening.id == id
+                {
+                    opening
+                        .body
+                        .set_child(Some(&playlists::loading(&opening.page.title())));
+                    self.load_opening_playlist(id, &sender);
+                }
+            }
             Msg::BrowsePlaylists => self.show_playlist_list(widgets, &sender, true),
-            Msg::OpenPlaylistOver(id) => self.open_playlist(id, PlaylistPlace::OverItem, &sender),
+            Msg::OpenPlaylistOver(id) => {
+                self.open_playlist(id, PlaylistPlace::OverItem, widgets, &sender)
+            }
             Msg::MorePlaylist(id, offset) => {
                 let Some(session) = self.playlist_session() else {
                     return;
@@ -3817,70 +3845,45 @@ impl Component for App {
                 }
             }
             Loaded::PlaylistPage(id, false, Ok(page)) => {
-                let place = match self.opening_playlist.take() {
-                    Some((opening, place)) if opening == id => place,
-                    other => {
-                        self.opening_playlist = other;
-                        return;
-                    }
+                let Some(opening) = self.opening_playlist.take_if(|o| o.id == id) else {
+                    return;
                 };
+                // Gone back from while it loaded: nothing left to fill.
+                if !opening_shown(&widgets.layers, &opening) {
+                    return;
+                }
                 let view = PlaylistView::new(
                     &page,
                     playlist_actions(&id, &sender, self.session.as_ref()),
                     self.cards.clone(),
                     Mode::View,
                 );
-                let body = adw::Bin::builder().child(&view.widget).build();
-                let nav_page = pages::page(&page.playlist.name, &body);
-                nav_page.set_tag(Some(PLAYLIST_TAG));
-                // One playlist page at a time. The one shown before keeps
-                // no tag, which is one per stack; under an item page it is
-                // left as it was.
-                if let Some(old) = self.shown_playlist.take() {
-                    old.page.set_tag(None);
-                }
-                let stack = &widgets.layers.stack;
-                match place {
-                    // Over the sidebar's choice (or All playlists, opened
-                    // from it), the item pages over it dropped.
-                    PlaylistPlace::Library => {
-                        let browser = stack.find_page(PLAYLIST_BROWSER_TAG).filter(|browser| {
-                            stack.visible_page().is_some_and(|visible| {
-                                &visible == browser
-                                    || stack.previous_page(&visible).as_ref() == Some(browser)
-                            })
-                        });
-                        match browser {
-                            Some(browser) => {
-                                stack.pop_to_page(&browser);
-                            }
-                            None => widgets.layers.to_root(),
-                        }
-                        widgets.layers.push(&nav_page);
-                    }
-                    // Over the item page it was opened from, left as it is.
-                    PlaylistPlace::OverItem => widgets.layers.push(&nav_page),
-                }
+                opening.body.set_child(Some(&view.widget));
+                opening.page.set_title(&page.playlist.name);
                 self.shown_playlist = Some(ShownPlaylist {
                     view,
-                    body,
-                    page: nav_page,
-                    place,
+                    body: opening.body,
+                    page: opening.page,
+                    place: opening.place,
                     editing: false,
                 });
                 self.sync_playlist_view();
             }
-            Loaded::PlaylistPage(id, refresh, Err(e)) => {
-                if !refresh
-                    && self
-                        .opening_playlist
-                        .as_ref()
-                        .is_some_and(|(o, _)| o == &id)
+            Loaded::PlaylistPage(id, false, Err(e)) => {
+                // Said on the page it was to fill, with a way to ask again;
+                // kept, so that a retry fills the same page.
+                if let Some(opening) = self.opening_playlist.take_if(|o| o.id == id)
+                    && opening_shown(&widgets.layers, &opening)
                 {
-                    self.opening_playlist = None;
+                    let retry = {
+                        let sender = sender.clone();
+                        Rc::new(move || sender.input(Msg::RetryPlaylist(id.clone())))
+                    };
+                    opening.body.set_child(Some(&error_status(&e, Some(retry))));
+                    self.opening_playlist = Some(opening);
                 }
-                toast(widgets, &e);
             }
+            Loaded::PlaylistPage(_, true, Err(e)) => toast(widgets, &e),
             Loaded::PlaylistMore(id, Ok(page)) => {
                 if let Some(shown) = &self.shown_playlist
                     && shown.view.id == id
@@ -3894,7 +3897,7 @@ impl Component for App {
                 match item {
                     // Made from an item's "Add to playlist": it goes in.
                     Some(item) => sender.input(Msg::AddItemTo(made.id, made.name, item)),
-                    None => self.open_playlist(made.id, PlaylistPlace::Library, &sender),
+                    None => self.open_playlist(made.id, PlaylistPlace::Library, widgets, &sender),
                 }
             }
             Loaded::PlaylistCreated(Err(e), _) => toast(widgets, &e),
@@ -4990,11 +4993,59 @@ impl App {
     }
 
     /// Loads a playlist's first page, then pushes its page in `place`.
-    fn open_playlist(&mut self, id: String, place: PlaylistPlace, sender: &ComponentSender<Self>) {
+    /// Pushes playlist `id`'s page at once, saying it loads, and fills it
+    /// once its first page is in.
+    fn open_playlist(
+        &mut self,
+        id: String,
+        place: PlaylistPlace,
+        widgets: &AppWidgets,
+        sender: &ComponentSender<Self>,
+    ) {
+        if self.playlist_session().is_none() {
+            return;
+        }
+        // Asked again while its page says it loads: that load fills it.
+        if self
+            .opening_playlist
+            .as_ref()
+            .is_some_and(|o| o.id == id && opening_shown(&widgets.layers, o))
+        {
+            return;
+        }
+        // Named from the list while it loads, if the list is in.
+        let name = self
+            .playlists
+            .iter()
+            .flat_map(|list| &list.playlists)
+            .find(|playlist| playlist.id == id)
+            .map_or("Playlist", |playlist| playlist.name.as_str());
+        let body = adw::Bin::builder().child(&playlists::loading(name)).build();
+        let page = pages::page(name, &body);
+        // One playlist page at a time. The one shown before keeps no tag,
+        // which is one per stack; under an item page it is left as it was.
+        if let Some(old) = self.shown_playlist.take() {
+            old.page.set_tag(None);
+        }
+        if let Some(old) = self.opening_playlist.take() {
+            old.page.set_tag(None);
+        }
+        page.set_tag(Some(PLAYLIST_TAG));
+        push_playlist(&widgets.layers, &page, place);
+        self.opening_playlist = Some(OpeningPlaylist {
+            id: id.clone(),
+            body,
+            page,
+            place,
+        });
+        self.load_opening_playlist(id, sender);
+    }
+
+    /// Reads the first page of playlist `id`, for the page pushed for it.
+    fn load_opening_playlist(&self, id: String, sender: &ComponentSender<Self>) {
         let Some(session) = self.playlist_session() else {
             return;
         };
-        self.opening_playlist = Some((id.clone(), place));
         self.command(sender, async move {
             let page = session.playlist(&id, 0, PLAYLIST_PAGE).await;
             Loaded::PlaylistPage(id, false, page)
@@ -6421,6 +6472,37 @@ fn plain_header(widgets: &AppWidgets) {
         .set_title_widget(Some(&widgets.root_title));
 }
 
+/// Pushes a playlist's `page` where `place` says.
+fn push_playlist(layers: &Layers, page: &adw::NavigationPage, place: PlaylistPlace) {
+    let stack = &layers.stack;
+    match place {
+        // Over the sidebar's choice (or All playlists, opened from it),
+        // the item pages over it dropped.
+        PlaylistPlace::Library => {
+            let browser = stack.find_page(PLAYLIST_BROWSER_TAG).filter(|browser| {
+                stack.visible_page().is_some_and(|visible| {
+                    &visible == browser || stack.previous_page(&visible).as_ref() == Some(browser)
+                })
+            });
+            match browser {
+                Some(browser) => {
+                    stack.pop_to_page(&browser);
+                }
+                None => layers.to_root(),
+            }
+            layers.push(page);
+        }
+        // Over the item page it was opened from, left as it is.
+        PlaylistPlace::OverItem => layers.push(page),
+    }
+}
+
+/// Whether the page pushed for a loading playlist is still on the stack:
+/// gone back from, it is not, and its load is let go.
+fn opening_shown(layers: &Layers, opening: &OpeningPlaylist) -> bool {
+    layers.stack.find_page(PLAYLIST_TAG).as_ref() == Some(&opening.page)
+}
+
 /// Leaves a playlist's page that is deleted or gone. In the library the
 /// sidebar's choice shows again; over an item page, that page shows
 /// again, and what was opened from the playlist goes with it.
@@ -7627,6 +7709,51 @@ mod tests {
                 .build()
         };
         Layers::new(&blank("Spoolframe"), &blank("Movies"))
+    }
+
+    /// Playlist `id`'s page as the click pushes it, before its entries.
+    fn opening(layers: &Layers, id: &str, place: PlaylistPlace) -> OpeningPlaylist {
+        let body = adw::Bin::builder().child(&playlists::loading(id)).build();
+        let page = pages::page(id, &body);
+        page.set_tag(Some(PLAYLIST_TAG));
+        push_playlist(layers, &page, place);
+        OpeningPlaylist {
+            id: id.into(),
+            body,
+            page,
+            place,
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn a_pinned_playlist_s_page_shows_before_it_loads() {
+        let layers = movies_layers();
+        let heists = opening(&layers, "Heists", PlaylistPlace::Library);
+        assert!(layers.on_top(&heists.page) && opening_shown(&layers, &heists));
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn a_playlist_gone_back_from_while_it_loads_is_not_filled() {
+        let layers = movies_layers();
+        let heists = opening(&layers, "Heists", PlaylistPlace::Library);
+        layers.to_root();
+        assert!(!opening_shown(&layers, &heists));
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn the_next_pinned_playlist_takes_the_loading_one_s_place() {
+        let layers = movies_layers();
+        let heists = opening(&layers, "Heists", PlaylistPlace::Library);
+        heists.page.set_tag(None);
+        let road_trip = opening(&layers, "Road trip", PlaylistPlace::Library);
+        // One playlist page over the library, not one over the other.
+        assert_eq!(
+            layers.stack.previous_page(&road_trip.page),
+            Some(layers.root_page.clone())
+        );
     }
 
     #[test]

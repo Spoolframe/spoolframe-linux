@@ -27,6 +27,25 @@ const HEADER: i32 = 150;
 /// An entry's still.
 const THUMB: (i32, i32) = (112, 63);
 
+/// Playlist `name`'s page while its entries load: a spinner where they
+/// will be, so the click is seen to have done something. Its accessible
+/// label says what loads.
+pub fn loading(name: &str) -> gtk::Widget {
+    let spinner = adw::Spinner::builder()
+        .width_request(48)
+        .height_request(48)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .vexpand(true)
+        .hexpand(true)
+        .build()
+        .upcast::<gtk::Widget>();
+    spinner.update_property(&[gtk::accessible::Property::Label(&format!(
+        "{name}, loading"
+    ))]);
+    spinner
+}
+
 /// A playlist's picture until it has one: four squares in hues picked
 /// from its id, so it keeps its colours from one screen to the next.
 pub fn mosaic(id: &str, size: i32) -> gtk::Widget {
