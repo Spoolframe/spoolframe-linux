@@ -2043,14 +2043,14 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/ecdsa/ecdsa-0.17.0.crate",
-        "sha256": "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0",
-        "dest": "cargo/vendor/ecdsa-0.17.0"
+        "url": "https://static.crates.io/crates/ecdsa/ecdsa-0.17.1.crate",
+        "sha256": "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53",
+        "dest": "cargo/vendor/ecdsa-0.17.1"
     },
     {
         "type": "inline",
-        "contents": "{\"package\": \"c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0\", \"files\": {}}",
-        "dest": "cargo/vendor/ecdsa-0.17.0",
+        "contents": "{\"package\": \"b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53\", \"files\": {}}",
+        "dest": "cargo/vendor/ecdsa-0.17.1",
         "dest-filename": ".cargo-checksum.json"
     },
     {
@@ -6164,14 +6164,14 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/pin-project-lite/pin-project-lite-0.2.18.crate",
-        "sha256": "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752",
-        "dest": "cargo/vendor/pin-project-lite-0.2.18"
+        "url": "https://static.crates.io/crates/pin-project-lite/pin-project-lite-0.2.19.crate",
+        "sha256": "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe",
+        "dest": "cargo/vendor/pin-project-lite-0.2.19"
     },
     {
         "type": "inline",
-        "contents": "{\"package\": \"c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752\", \"files\": {}}",
-        "dest": "cargo/vendor/pin-project-lite-0.2.18",
+        "contents": "{\"package\": \"f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe\", \"files\": {}}",
+        "dest": "cargo/vendor/pin-project-lite-0.2.19",
         "dest-filename": ".cargo-checksum.json"
     },
     {
