@@ -81,13 +81,8 @@ pub fn page(playback: &Rc<Playback>, actions: Actions) -> adw::NavigationPage {
         }
     }));
     video.add_overlay(&holdup.panel);
-    let error = adw::StatusPage::builder()
-        .icon_name(crate::icons::ERROR)
-        .title("Cannot play")
-        .visible(false)
-        .css_classes(["osd"])
-        .build();
-    video.add_overlay(&error);
+    let error = ErrorPanel::new(playback);
+    video.add_overlay(&error.page);
 
     let top = TopBar::new();
     let top_revealer = fade(&top.bar, gtk::Align::Start);
@@ -256,6 +251,109 @@ pub fn page(playback: &Rc<Playback>, actions: Actions) -> adw::NavigationPage {
     page
 }
 
+/// What the player says of a failure: a sentence for the viewer, and the
+/// engine's own words, if that is what it was, kept under Details.
+#[derive(Debug, PartialEq, Eq)]
+struct FailureText {
+    description: String,
+    details: Option<String>,
+}
+
+/// The longest message said as it is: past that it is a log line.
+const PLAIN_FAILURE: usize = 160;
+
+/// [`FailureText`] for `error`. The app's own failures ("this profile is
+/// locked; enter its PIN") are sentences already. An engine's are not:
+/// GStreamer's name the element path, the source file and line, and the
+/// server's id, which said nothing to a viewer and buried the one thing
+/// they can do, try again.
+fn failure_text(error: &str) -> FailureText {
+    let technical = error.starts_with("Error from element ")
+        || error.contains('\n')
+        || error.len() > PLAIN_FAILURE;
+    match technical {
+        true => FailureText {
+            description: "Playback stopped with an error.".to_owned(),
+            details: Some(error.trim().to_owned()),
+        },
+        false => FailureText {
+            description: crate::app::sentence(error),
+            details: None,
+        },
+    }
+}
+
+/// Over the video once the item fails: what went wrong, Try again, and
+/// the engine's words folded away.
+struct ErrorPanel {
+    page: adw::StatusPage,
+    details: gtk::Expander,
+    details_text: gtk::Label,
+}
+
+impl ErrorPanel {
+    fn new(playback: &Rc<Playback>) -> Self {
+        let retry = gtk::Button::builder()
+            .label("Try Again")
+            .halign(gtk::Align::Center)
+            .css_classes(["pill", "suggested-action"])
+            .build();
+        let weak = Rc::downgrade(playback);
+        retry.connect_clicked(move |_| {
+            if let Some(playback) = weak.upgrade() {
+                playback.retry();
+            }
+        });
+        let details_text = gtk::Label::builder()
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .selectable(true)
+            .xalign(0.0)
+            .css_classes(["monospace", "caption", "dim-label"])
+            .build();
+        let details = gtk::Expander::builder()
+            .label("Details")
+            .child(&details_text)
+            .halign(gtk::Align::Center)
+            .build();
+        let body = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(18)
+            .halign(gtk::Align::Center)
+            .width_request(360)
+            .build();
+        body.append(&retry);
+        body.append(&details);
+        let page = adw::StatusPage::builder()
+            .icon_name(crate::icons::ERROR)
+            .title("Cannot play")
+            .child(&body)
+            .visible(false)
+            .css_classes(["osd"])
+            .build();
+        Self {
+            page,
+            details,
+            details_text,
+        }
+    }
+
+    fn show(&self, text: &FailureText) {
+        // The description is markup; the error's text is not.
+        self.page
+            .set_description(Some(&crate::markup::plain(&text.description)));
+        let details = text.details.as_deref().unwrap_or_default();
+        self.details_text.set_label(details);
+        self.details.set_expanded(false);
+        self.details.set_visible(text.details.is_some());
+        self.page.set_visible(true);
+    }
+
+    fn hide(&self) {
+        self.page.set_visible(false);
+    }
+}
+
 /// The widgets the playback's changes reach.
 struct View {
     page: glib::WeakRef<adw::NavigationPage>,
@@ -263,7 +361,7 @@ struct View {
     controls: Controls,
     diagnostics: Diagnostics,
     holdup: Rc<Holdup>,
-    error: adw::StatusPage,
+    error: ErrorPanel,
     /// Skip Intro, Skip Credits or Next Episode (P2-10).
     offer: gtk::Button,
     undo: UndoSkip,
@@ -279,12 +377,12 @@ impl View {
                 self.item(playback, item);
             }
             Change::Starting => {
-                self.error.set_visible(false);
+                self.error.hide();
                 self.holdup.show(Wait::Start, STARTING);
             }
             // Said plainly: a minute of a spinner looks like a hang.
             Change::WaitingForSubtitles => {
-                self.error.set_visible(false);
+                self.error.hide();
                 self.holdup.show(Wait::Subtitles, WAITING_FOR_SUBTITLES);
             }
             Change::Playing(playing) => {
@@ -306,6 +404,9 @@ impl View {
             // "Starting playback…" stays until a picture arrives: from
             // opening, or a resume seek, the screen is black until then.
             Change::FirstFrame => self.holdup.frame(),
+            // A failed read's last word: the reader said 0% as it waited
+            // for the server, and that showed through the error.
+            Change::Buffering(_) if self.error.page.is_visible() => {}
             Change::Buffering(percent) => {
                 // The picture freezes or stays black meanwhile: say why.
                 if *percent < 100 {
@@ -317,9 +418,7 @@ impl View {
             }
             Change::Failed(error) => {
                 self.holdup.hide();
-                self.error
-                    .set_description(Some(&crate::markup::plain(error)));
-                self.error.set_visible(true);
+                self.error.show(&failure_text(error));
             }
             Change::Volume(_) | Change::Muted(_) => self.controls.volume.show(change),
             Change::Offer(offer) => self.show_offer(playback, *offer),
@@ -1486,8 +1585,39 @@ pub fn with_playlist(detail: Option<String>, line: Option<String>) -> Option<Str
 
 #[cfg(test)]
 mod tests {
-    use super::{Diagnostics, Holdup, STARTING, WAITING_FOR_SUBTITLES, Wait};
+    use super::{
+        Diagnostics, FailureText, Holdup, STARTING, WAITING_FOR_SUBTITLES, Wait, failure_text,
+    };
     use crate::playback_backend::{AudioTrack, LoadId, MediaInfo, PlaybackDiagnostics, TrackId};
+
+    /// GStreamer's error as the player showed it in a server's restart
+    /// (2026-12-14): element paths, a source line and the server's id.
+    const GSTREAMER_FAILURE: &str = "Error from element /GstPlayBin3:playbin3-3/\
+        GstURIDecodeBin3:uridecodebin3/GstURISourceBin:urisourcebin3/SpoolframeSrc:spoolframesrc4: \
+        Could not read from resource.\ncrates/spoolframe-linux-app/src/playback_backend/\
+        gst_common/source.rs(359): fill (): 9e80325910d054d2: not back within 10s cannot be reached";
+
+    #[test]
+    fn an_engine_s_error_is_said_plainly_with_its_words_under_details() {
+        assert_eq!(
+            failure_text(GSTREAMER_FAILURE),
+            FailureText {
+                description: "Playback stopped with an error.".into(),
+                details: Some(GSTREAMER_FAILURE.into()),
+            }
+        );
+    }
+
+    #[test]
+    fn the_app_s_own_failure_is_said_as_it_is() {
+        assert_eq!(
+            failure_text("this profile is locked; enter its PIN"),
+            FailureText {
+                description: "This profile is locked; enter its PIN.".into(),
+                details: None,
+            }
+        );
+    }
 
     /// The panel names the engine that plays, as Settings shows it.
     #[test]

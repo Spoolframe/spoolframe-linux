@@ -4086,6 +4086,26 @@ impl Playback {
         self.emit(&Change::Failed(error));
     }
 
+    /// Starts the item that failed again, from where it was, with the
+    /// tracks it played: the player's Try again. Nothing if it has not
+    /// failed.
+    pub fn retry(self: &Rc<Self>) {
+        let Some(current) = self.now() else { return };
+        if current.failure.borrow().is_none() {
+            return;
+        }
+        let at = self.position.get();
+        tracing::info!(at = at.as_secs(), "trying the failed item again");
+        let start = Start {
+            from: (!at.is_zero()).then_some(at),
+            selection: current.selected.get().or(current.requested),
+            tracks: current.track_list.borrow().clone(),
+            quality: self.quality.get(),
+            display: self.display.borrow().clone(),
+        };
+        self.step_starting(|_| true, Some(start));
+    }
+
     /// New readers the backend was given after the item's first: a converted
     /// restart, a re-plan, or a reader read anew.
     #[cfg(test)]
@@ -8207,6 +8227,49 @@ mod tests {
             let retired = playback.has_failed();
             engine.tell(error(engine.load()));
             assert_eq!((retired, playback.has_failed()), (false, true));
+        });
+    }
+
+    /// Try again starts the failed item anew from where it was.
+    #[test]
+    fn a_failed_item_tried_again_loads_from_where_it_was() {
+        on_a_fake(|playback, engine| {
+            let at = Duration::from_secs(90);
+            engine.tell(BackendEvent::Position(engine.load(), at));
+            engine.tell(BackendEvent::Error(
+                engine.load(),
+                engine::BackendError::media("cannot be reached"),
+            ));
+            playback.retry();
+            let resumed_from = engine
+                .calls()
+                .into_iter()
+                .rev()
+                .find_map(|call| match call {
+                    FakeCall::Load(_, _, _, from) => Some(from),
+                    _ => None,
+                });
+            assert_eq!(
+                (resumed_from, playback.has_failed()),
+                (Some(Some(at)), false)
+            );
+        });
+    }
+
+    /// Try again does nothing to an item that plays.
+    #[test]
+    fn an_item_that_plays_is_not_tried_again() {
+        on_a_fake(|playback, engine| {
+            let loads = || {
+                engine
+                    .calls()
+                    .iter()
+                    .filter(|c| matches!(c, FakeCall::Load(..)))
+                    .count()
+            };
+            let before = loads();
+            playback.retry();
+            assert_eq!(loads(), before);
         });
     }
 
