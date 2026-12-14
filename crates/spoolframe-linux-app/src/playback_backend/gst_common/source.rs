@@ -42,6 +42,10 @@ pub const RESUMED: &str = "spoolframe-playback-resumed";
 /// The app builds a new reader for the new plan, where the viewer is.
 pub const REPLANNED: &str = "spoolframe-playback-replanned";
 
+/// The same, when the server could not be reached: the item waits for it
+/// and starts again once the connection is back.
+pub const UNREACHABLE: &str = "spoolframe-server-unreachable";
+
 /// Where the resumed playback starts, in milliseconds (a `u64`).
 pub const RESUMED_AT: &str = "at-ms";
 
@@ -53,6 +57,7 @@ fn marked(notice: SourceNotice) -> gst::Structure {
         SourceNotice::SignedOut => SIGNED_OUT,
         SourceNotice::Resumed(_) => RESUMED,
         SourceNotice::Replanned => REPLANNED,
+        SourceNotice::Unreachable => UNREACHABLE,
     };
     let mut details = gst::Structure::new_empty(name);
     if let SourceNotice::Resumed(at) = notice {
@@ -72,6 +77,7 @@ pub fn notice(name: &str, at: Option<Duration>) -> Option<SourceNotice> {
         (SIGNED_OUT, _) => Some(SourceNotice::SignedOut),
         (RESUMED, Some(at)) => Some(SourceNotice::Resumed(at)),
         (REPLANNED, _) => Some(SourceNotice::Replanned),
+        (UNREACHABLE, _) => Some(SourceNotice::Unreachable),
         _ => None,
     }
 }
@@ -353,6 +359,9 @@ mod imp {
                                 SourceNotice::Replanned => {
                                     (gst::ResourceError::Read, "the playback was planned again")
                                 }
+                                SourceNotice::Unreachable => {
+                                    (gst::ResourceError::Read, "the server cannot be reached")
+                                }
                             };
                             gst::element_imp_error!(self, code, ["{text}"], details: marked(notice));
                         }
@@ -508,6 +517,7 @@ pub(crate) mod tests {
             SourceNotice::SignedOut,
             SourceNotice::Resumed(Duration::from_millis(7250)),
             SourceNotice::Replanned,
+            SourceNotice::Unreachable,
         ];
         let read = notices.map(|n| {
             let details = marked(n);

@@ -27,8 +27,8 @@ use spoolframe_client_sdk::{MarkerAction, MarkerOffer, MarkerTracker, Markers};
 use spoolframe_client_sdk::{PlaybackOptions, PlayerState};
 use spoolframe_client_sdk::{PlaylistCursor, UpNext as PlaylistUpNext, UpNextNote};
 use spoolframe_linux_core::backend::{
-    BackendError, Client, DownloadPhase, EntryId, LocalDownload, Marker, PlaySettings,
-    PlaybackPlan, PlaylistEntry, PlaylistNext, Selection, Session, SubtitleTiming,
+    BackendError, Client, ConnectionState, DownloadPhase, EntryId, LocalDownload, Marker,
+    PlaySettings, PlaybackPlan, PlaylistEntry, PlaylistNext, Selection, Session, SubtitleTiming,
 };
 use spoolframe_linux_core::playback::{self as managed, ManagedPlayback};
 use spoolframe_linux_core::playlists::{Advance, Playing};
@@ -480,6 +480,24 @@ pub struct Playback {
     server_name: RefCell<String>,
     /// The servers a paired item plays from (P8-04), by name.
     servers: RefCell<Option<Rc<crate::federation::Servers>>>,
+    /// The item failed because the server could not be reached: it starts
+    /// again by itself once the connection is back.
+    waiting_for_server: Cell<bool>,
+    /// The connection to the server it plays from, as last heard, and the
+    /// task that follows it ([`Self::follow_connection`]).
+    connection: RefCell<Option<ConnectionFollow>>,
+}
+
+/// [`Playback::follow_connection`]'s state.
+struct ConnectionFollow {
+    connected: Rc<Cell<bool>>,
+    task: glib::JoinHandle<()>,
+}
+
+impl Drop for ConnectionFollow {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// What belongs to the item playing now, and lives exactly as long as it
@@ -503,6 +521,9 @@ struct Current {
     played_on: Cell<bool>,
     /// The engine's buffering, as it last said, for the stall's watch.
     buffering: Cell<Option<i32>>,
+    /// Where it was asked to start: where a retry starts it when it failed
+    /// before it told a position.
+    started_from: Cell<Option<Duration>>,
     /// The SDK's controller of the item, once it plays; `None` while the
     /// server is asked.
     control: RefCell<Option<Control>>,
@@ -760,7 +781,10 @@ impl PlaybackDriver for Driver {
 
     fn failed(&self, error: SdkError) {
         if let Some((playback, _)) = self.playing() {
-            playback.failed(&backend_error(error).to_string());
+            match unreachable(&error) {
+                true => playback.lost_server(),
+                false => playback.failed(&backend_error(error).to_string()),
+            }
         }
     }
 }
@@ -845,6 +869,7 @@ impl Current {
             first_position: Cell::new(None),
             played_on: Cell::new(false),
             buffering: Cell::new(None),
+            started_from: Cell::new(None),
             control: RefCell::new(None),
             loads: Cell::new(0),
             resume: Cell::new(None),
@@ -1520,6 +1545,8 @@ impl Playback {
             progress_calls: Serial::default(),
             server_name: RefCell::new("the server".to_owned()),
             servers: RefCell::new(None),
+            waiting_for_server: Cell::new(false),
+            connection: RefCell::new(None),
         });
         {
             let weak = Rc::downgrade(&playback);
@@ -2916,7 +2943,10 @@ impl Playback {
             None => (None, None, None),
         };
         tracing::debug!(item = %item.id(), resume = ?from, "starting");
+        // Whatever starts now, the last item's wait for the server is over.
+        self.waiting_for_server.set(false);
         let current = Rc::new(Current::new(item.clone(), selection, tracks));
+        current.started_from.set(from);
         self.current.replace(Some(current.clone()));
         self.subtitles_on.set(false);
         self.position.set(Duration::ZERO);
@@ -3043,6 +3073,8 @@ impl Playback {
             Ok((Ok(start), tracks)) => (start, tracks),
             // Overtaken by a later start or end: that one is what plays.
             Ok((Err(SdkError::PlaybackClosed), _)) => return,
+            // Not passed over for the next: that would fail the same way.
+            Ok((Err(e), _)) if unreachable(&e) => return self.lost_server(),
             Ok((Err(e), _)) => return self.could_not_start(item, &backend_error(e).to_string()),
             Err(e) => {
                 return self.could_not_start(item, &format!("starting playback failed: {e}"));
@@ -4094,16 +4126,80 @@ impl Playback {
         if current.failure.borrow().is_none() {
             return;
         }
-        let at = self.position.get();
-        tracing::info!(at = at.as_secs(), "trying the failed item again");
+        let at = Some(self.position.get())
+            .filter(|at| !at.is_zero())
+            .or(current.started_from.get());
+        tracing::info!(?at, "trying the failed item again");
         let start = Start {
-            from: (!at.is_zero()).then_some(at),
+            from: at,
             selection: current.selected.get().or(current.requested),
             tracks: current.track_list.borrow().clone(),
             quality: self.quality.get(),
             display: self.display.borrow().clone(),
         };
         self.step_starting(|_| true, Some(start));
+    }
+
+    /// The server could not be reached under the item (it restarts for an
+    /// update, say): it fails, said plainly, and starts again from where
+    /// it was once the connection is back. The SDK dials again by itself;
+    /// what was missing was anything to start the item again after.
+    fn lost_server(self: &Rc<Self>) {
+        tracing::info!("the server went away under the playback; waiting for it");
+        self.failed(SERVER_LOST);
+        self.waiting_for_server.set(true);
+        // Back already: the SDK waited for it before it gave up, and it
+        // may have come back since. A moment's wait, not at once: a
+        // connection just closed may still read as connected.
+        let back = self
+            .connection
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.connected.get());
+        if back {
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_local_once(TRY_AGAIN_WHEN_BACK, move || {
+                if let Some(playback) = weak.upgrade() {
+                    playback.server_back();
+                }
+            });
+        }
+    }
+
+    /// The connection to the server is back: an item that failed because
+    /// it went away starts again.
+    fn server_back(self: &Rc<Self>) {
+        if self.waiting_for_server.replace(false) {
+            self.retry();
+        }
+    }
+
+    /// Follows `states`, the connection to the server it plays from, so an
+    /// item that failed because the server went away starts again once it
+    /// is back. Replaces what it followed before.
+    pub fn follow_connection(
+        self: &Rc<Self>,
+        mut states: tokio::sync::watch::Receiver<ConnectionState>,
+    ) {
+        let up = |states: &mut tokio::sync::watch::Receiver<ConnectionState>| {
+            *states.borrow_and_update() == ConnectionState::Connected
+        };
+        let connected = Rc::new(Cell::new(up(&mut states)));
+        let (weak, seen) = (Rc::downgrade(self), connected.clone());
+        let task = glib::spawn_future_local(async move {
+            while states.changed().await.is_ok() {
+                let now = up(&mut states);
+                seen.set(now);
+                let Some(playback) = weak.upgrade() else {
+                    break;
+                };
+                if now {
+                    playback.server_back();
+                }
+            }
+        });
+        self.connection
+            .replace(Some(ConnectionFollow { connected, task }));
     }
 
     /// New readers the backend was given after the item's first: a converted
@@ -4132,6 +4228,22 @@ enum TimingCall {
     Sync,
     Original,
     Offset,
+}
+
+/// What the player says when the server went away under the item: the
+/// reason, and that nothing needs doing. GStreamer's own text for it was
+/// element paths, a source line and the server's id.
+pub const SERVER_LOST: &str = "Can't reach the server. It may be restarting; \
+    playback starts again by itself once it's back.";
+
+/// How long after the connection reads as back a failed item is started
+/// again, when it read so as the item failed.
+const TRY_AGAIN_WHEN_BACK: Duration = Duration::from_secs(2);
+
+/// Whether `error` says the server could not be reached, rather than that
+/// it refused.
+fn unreachable(error: &SdkError) -> bool {
+    matches!(SourceNotice::of(error), Some(SourceNotice::Unreachable))
 }
 
 /// What the player says when a timing change is refused.
@@ -4267,6 +4379,7 @@ impl Playback {
                 tracing::info!("the server's admin stopped the playback");
                 self.emit(&Change::Stopped);
             }
+            BackendEvent::Source(_, SourceNotice::Unreachable) => self.lost_server(),
             BackendEvent::Source(_, SourceNotice::SignedOut) => {
                 tracing::info!("the session ended under the playback");
                 self.emit(&Change::SignedOut);
@@ -8253,6 +8366,111 @@ mod tests {
                 (resumed_from, playback.has_failed()),
                 (Some(Some(at)), false)
             );
+        });
+    }
+
+    /// The loads `engine` was asked for, and where each starts.
+    fn load_starts(engine: &FakeEngine) -> Vec<Option<Duration>> {
+        engine
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                FakeCall::Load(_, _, _, from) => Some(from),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Runs the thread's main context until it has nothing ready.
+    fn settle() {
+        let context = glib::MainContext::ref_thread_default();
+        while context.iteration(false) {}
+    }
+
+    /// `playback` following a connection that is reconnecting, at 1:30
+    /// when the server goes away: the sender of the connection's state.
+    fn lost_at_90s(
+        playback: &Rc<Playback>,
+        engine: &FakeEngine,
+    ) -> tokio::sync::watch::Sender<ConnectionState> {
+        let (states, followed) =
+            tokio::sync::watch::channel(ConnectionState::Reconnecting { attempt: 1 });
+        playback.follow_connection(followed);
+        engine.tell(BackendEvent::Position(
+            engine.load(),
+            Duration::from_secs(90),
+        ));
+        engine.tell(BackendEvent::Source(
+            engine.load(),
+            SourceNotice::Unreachable,
+        ));
+        settle();
+        states
+    }
+
+    #[test]
+    fn a_server_gone_under_the_item_says_so_plainly() {
+        on_a_fake(|playback, engine| {
+            let said = Rc::new(RefCell::new(None));
+            let kept = said.clone();
+            playback.subscribe(move |change| {
+                if let Change::Failed(error) = change {
+                    kept.replace(Some(error.to_string()));
+                }
+                true
+            });
+            let _states = lost_at_90s(playback, engine);
+            assert_eq!(said.borrow().as_deref(), Some(SERVER_LOST));
+        });
+    }
+
+    #[test]
+    fn the_item_starts_again_from_where_it_was_once_the_server_is_back() {
+        on_a_fake(|playback, engine| {
+            let states = lost_at_90s(playback, engine);
+            let before = load_starts(engine).len();
+            states.send(ConnectionState::Connected).unwrap();
+            settle();
+            let after = load_starts(engine);
+            assert_eq!(
+                (after.len() - before, after.last().copied()),
+                (1, Some(Some(Duration::from_secs(90))))
+            );
+        });
+    }
+
+    #[test]
+    fn the_item_waits_while_the_server_is_away() {
+        on_a_fake(|playback, engine| {
+            let states = lost_at_90s(playback, engine);
+            let before = load_starts(engine).len();
+            states
+                .send(ConnectionState::Reconnecting { attempt: 2 })
+                .unwrap();
+            settle();
+            assert_eq!(
+                (load_starts(engine).len(), playback.has_failed()),
+                (before, true)
+            );
+        });
+    }
+
+    /// A damaged file fails for good: the connection coming back does
+    /// not start it again.
+    #[test]
+    fn another_failure_is_not_started_again_when_the_connection_is_back() {
+        on_a_fake(|playback, engine| {
+            let (states, followed) =
+                tokio::sync::watch::channel(ConnectionState::Reconnecting { attempt: 1 });
+            playback.follow_connection(followed);
+            engine.tell(BackendEvent::Error(
+                engine.load(),
+                engine::BackendError::media("the file is damaged"),
+            ));
+            let before = load_starts(engine).len();
+            states.send(ConnectionState::Connected).unwrap();
+            settle();
+            assert_eq!(load_starts(engine).len(), before);
         });
     }
 

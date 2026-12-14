@@ -448,6 +448,10 @@ pub enum SourceNotice {
     Resumed(Duration),
     /// The playback was planned again under its reader.
     Replanned,
+    /// The server could not be reached: it restarts, or the network went.
+    /// The SDK dials again by itself; the item can start again once it is
+    /// back, which a failure would not say.
+    Unreachable,
 }
 
 impl SourceNotice {
@@ -460,6 +464,7 @@ impl SourceNotice {
             SdkError::SignInRequired => Some(Self::SignedOut),
             SdkError::PlaybackResumed { at } => Some(Self::Resumed(*at)),
             SdkError::PlaybackRestarted { .. } | SdkError::Replanned => Some(Self::Replanned),
+            SdkError::Unreachable(_) | SdkError::TimedOut(_) => Some(Self::Unreachable),
             _ => None,
         }
     }

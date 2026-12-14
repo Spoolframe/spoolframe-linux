@@ -5111,6 +5111,13 @@ impl App {
     ) {
         playback.set_server_name(&self.server_name());
         playback.set_servers(self.cards.servers.clone());
+        // An item that failed because the server went away (a restart for
+        // an update) starts again once the SDK has it back.
+        if !playback.is_local()
+            && let Some(profile) = &self.profile
+        {
+            playback.follow_connection(self.client.connection(&profile.server));
+        }
         playback.set_skip_intros(self.settings.skip_intros());
         // Each playback's engine starts at full volume: it plays at the
         // one last chosen, and a new choice is kept for the next.

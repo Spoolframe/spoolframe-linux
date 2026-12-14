@@ -406,12 +406,14 @@ mod tests {
                     at: Duration::from_secs(7)
                 }),
                 note_of(&SdkError::Replanned),
+                note_of(&SdkError::Unreachable("s: not back within 10s".into())),
             ],
             [
                 ReaderNote::Notice(SourceNotice::Stopped),
                 ReaderNote::Notice(SourceNotice::SignedOut),
                 ReaderNote::Notice(SourceNotice::Resumed(Duration::from_secs(7))),
                 ReaderNote::Notice(SourceNotice::Replanned),
+                ReaderNote::Notice(SourceNotice::Unreachable),
             ]
         );
     }
