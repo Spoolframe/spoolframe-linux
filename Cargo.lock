@@ -6694,7 +6694,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-linux-app"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -6738,7 +6738,7 @@ dependencies = [
 
 [[package]]
 name = "spoolframe-linux-core"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "async-trait",

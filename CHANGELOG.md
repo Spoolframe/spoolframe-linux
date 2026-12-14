@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.5 — 2026-12-14
+
+Built with the Spoolframe SDK crates 0.21.3, for the server's 0.21.
+
+- **Downloads played offline** resume where you left them. With the
+  Clapper engine they started from the beginning.
+- **Offline PIN:** turning on a profile's PIN for this device locks it
+  offline at once. A locked profile's video or music does not start, and
+  the player says to enter the profile's PIN.
+- **Downloads:** deleting or cancelling a download always finishes, even
+  if the app moves on before it is done.
+- Smaller playback fixes from the SDK.
+
 ## 0.8.4 — 2026-12-13
 
 Built with the Spoolframe SDK crates 0.21.2, for the server's 0.21.
