@@ -7893,79 +7893,79 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/spoolframe-client-sdk/spoolframe-client-sdk-0.21.2.crate",
-        "sha256": "6ce5fd0a70bc76bb0acf11801274911c01a12f85aaed5094d2d4240446c44a79",
-        "dest": "cargo/vendor/spoolframe-client-sdk-0.21.2"
+        "url": "https://static.crates.io/crates/spoolframe-client-sdk/spoolframe-client-sdk-0.21.3.crate",
+        "sha256": "0fcaa284524ebc708f4cf7c991362e328c9d905ea0bccbaf2ef7bae0b2e06e0c",
+        "dest": "cargo/vendor/spoolframe-client-sdk-0.21.3"
     },
     {
         "type": "inline",
-        "contents": "{\"package\": \"6ce5fd0a70bc76bb0acf11801274911c01a12f85aaed5094d2d4240446c44a79\", \"files\": {}}",
-        "dest": "cargo/vendor/spoolframe-client-sdk-0.21.2",
+        "contents": "{\"package\": \"0fcaa284524ebc708f4cf7c991362e328c9d905ea0bccbaf2ef7bae0b2e06e0c\", \"files\": {}}",
+        "dest": "cargo/vendor/spoolframe-client-sdk-0.21.3",
         "dest-filename": ".cargo-checksum.json"
     },
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/spoolframe-policy/spoolframe-policy-0.21.2.crate",
-        "sha256": "3424eaca202ffc1a74cfa36a9efab9c7164bd203003f9756fed158f095b0c6fe",
-        "dest": "cargo/vendor/spoolframe-policy-0.21.2"
+        "url": "https://static.crates.io/crates/spoolframe-policy/spoolframe-policy-0.21.3.crate",
+        "sha256": "ac56325eee1549ee92793fd436a707b067cf3d0e27c3e4e3548b27d3cc36c382",
+        "dest": "cargo/vendor/spoolframe-policy-0.21.3"
     },
     {
         "type": "inline",
-        "contents": "{\"package\": \"3424eaca202ffc1a74cfa36a9efab9c7164bd203003f9756fed158f095b0c6fe\", \"files\": {}}",
-        "dest": "cargo/vendor/spoolframe-policy-0.21.2",
+        "contents": "{\"package\": \"ac56325eee1549ee92793fd436a707b067cf3d0e27c3e4e3548b27d3cc36c382\", \"files\": {}}",
+        "dest": "cargo/vendor/spoolframe-policy-0.21.3",
         "dest-filename": ".cargo-checksum.json"
     },
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/spoolframe-protocol/spoolframe-protocol-0.21.2.crate",
-        "sha256": "cea5ab3ae6709cade4005da7f5c9510b6f67cdb92683fdd69bdde9285869bb8c",
-        "dest": "cargo/vendor/spoolframe-protocol-0.21.2"
+        "url": "https://static.crates.io/crates/spoolframe-protocol/spoolframe-protocol-0.21.3.crate",
+        "sha256": "aa9c2dde07ea389ec2fe42c91eb45c2191389bee550a119c5399d5291ddcec6b",
+        "dest": "cargo/vendor/spoolframe-protocol-0.21.3"
     },
     {
         "type": "inline",
-        "contents": "{\"package\": \"cea5ab3ae6709cade4005da7f5c9510b6f67cdb92683fdd69bdde9285869bb8c\", \"files\": {}}",
-        "dest": "cargo/vendor/spoolframe-protocol-0.21.2",
+        "contents": "{\"package\": \"aa9c2dde07ea389ec2fe42c91eb45c2191389bee550a119c5399d5291ddcec6b\", \"files\": {}}",
+        "dest": "cargo/vendor/spoolframe-protocol-0.21.3",
         "dest-filename": ".cargo-checksum.json"
     },
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/spoolframe-telemetry/spoolframe-telemetry-0.21.2.crate",
-        "sha256": "6f1ad8bea8c889e7a819be09ad925412179ba3e8f1093b2c1d87204d7e619054",
-        "dest": "cargo/vendor/spoolframe-telemetry-0.21.2"
+        "url": "https://static.crates.io/crates/spoolframe-telemetry/spoolframe-telemetry-0.21.3.crate",
+        "sha256": "8697eb17fdcedaeaea80d3d5ace7ac2c4da96b82ea31a390392694cef28e3705",
+        "dest": "cargo/vendor/spoolframe-telemetry-0.21.3"
     },
     {
         "type": "inline",
-        "contents": "{\"package\": \"6f1ad8bea8c889e7a819be09ad925412179ba3e8f1093b2c1d87204d7e619054\", \"files\": {}}",
-        "dest": "cargo/vendor/spoolframe-telemetry-0.21.2",
+        "contents": "{\"package\": \"8697eb17fdcedaeaea80d3d5ace7ac2c4da96b82ea31a390392694cef28e3705\", \"files\": {}}",
+        "dest": "cargo/vendor/spoolframe-telemetry-0.21.3",
         "dest-filename": ".cargo-checksum.json"
     },
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/spoolframe-test-dir/spoolframe-test-dir-0.21.2.crate",
-        "sha256": "f1f338aed154744f008ae50c7d13f4fb736fef7a34089bdfe6734a82a884d772",
-        "dest": "cargo/vendor/spoolframe-test-dir-0.21.2"
+        "url": "https://static.crates.io/crates/spoolframe-test-dir/spoolframe-test-dir-0.21.3.crate",
+        "sha256": "3def2b27cbde49bad304fd118b42305fe184fc3996e76c155bff7a68ebf1cf1d",
+        "dest": "cargo/vendor/spoolframe-test-dir-0.21.3"
     },
     {
         "type": "inline",
-        "contents": "{\"package\": \"f1f338aed154744f008ae50c7d13f4fb736fef7a34089bdfe6734a82a884d772\", \"files\": {}}",
-        "dest": "cargo/vendor/spoolframe-test-dir-0.21.2",
+        "contents": "{\"package\": \"3def2b27cbde49bad304fd118b42305fe184fc3996e76c155bff7a68ebf1cf1d\", \"files\": {}}",
+        "dest": "cargo/vendor/spoolframe-test-dir-0.21.3",
         "dest-filename": ".cargo-checksum.json"
     },
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/spoolframe-types/spoolframe-types-0.21.2.crate",
-        "sha256": "f584fd854d0193d07c2a367ffdf70e5fc26e736f3c4b4c3ff966e7d5c5a06423",
-        "dest": "cargo/vendor/spoolframe-types-0.21.2"
+        "url": "https://static.crates.io/crates/spoolframe-types/spoolframe-types-0.21.3.crate",
+        "sha256": "be7313973a1f6dc64e1fd3184baaf74a38023eb453c575cccf5865f92d5ca06b",
+        "dest": "cargo/vendor/spoolframe-types-0.21.3"
     },
     {
         "type": "inline",
-        "contents": "{\"package\": \"f584fd854d0193d07c2a367ffdf70e5fc26e736f3c4b4c3ff966e7d5c5a06423\", \"files\": {}}",
-        "dest": "cargo/vendor/spoolframe-types-0.21.2",
+        "contents": "{\"package\": \"be7313973a1f6dc64e1fd3184baaf74a38023eb453c575cccf5865f92d5ca06b\", \"files\": {}}",
+        "dest": "cargo/vendor/spoolframe-types-0.21.3",
         "dest-filename": ".cargo-checksum.json"
     },
     {
