@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.8.6 — 2026-12-14
+
+Built with the Spoolframe SDK crates 0.21.3, for the server's 0.21.
+
+- **Server restarts:** a video or song stopped because the server went
+  away, for an update say, now starts again by itself from where it
+  was once the server is back. Until now it stayed on an error until
+  you started it again.
+- **Player errors** say what happened in a sentence, with **Try
+  Again**, which starts the item again from where it stopped. The
+  technical text is folded under Details. "Buffering… 0%" no longer
+  shows through the error.
+- **Playlists:** a playlist opens at once, with a spinner while its
+  entries load. A long playlist's first open can take the server a few
+  seconds. If it cannot load, the page says so and offers Try again.
+
 ## 0.8.5 — 2026-12-14
 
 Built with the Spoolframe SDK crates 0.21.3, for the server's 0.21.
