@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.7 — 2026-12-15
+
+Built with the Spoolframe SDK crates 0.21.3, for the server's 0.21.
+
+- **Server restarts:** a video stopped because the server was away
+  long enough to run out of what it had loaded now starts again from
+  where it stopped. With 0.8.6 it started again from the beginning.
+  **Try Again** after an error also starts from where it stopped.
+
 ## 0.8.6 — 2026-12-14
 
 Built with the Spoolframe SDK crates 0.21.3, for the server's 0.21.
