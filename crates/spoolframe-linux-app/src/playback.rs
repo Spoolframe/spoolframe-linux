@@ -3859,6 +3859,13 @@ impl Playback {
     /// that never buffers plays on through the seek, and its subtitle
     /// was read from 0:00 for the whole resume.
     fn position_reported(self: &Rc<Self>, at: Duration) {
+        // A failed item's engine says 0 as it lets go (Clapper did, after
+        // the server was gone two minutes): taken, Try again and the
+        // restart once the server is back started it from the top, and
+        // the SDK was told 0 too.
+        if self.has_failed() {
+            return;
+        }
         if let Some(current) = self.now() {
             match current.first_position.get() {
                 None => current.first_position.set(Some(at)),
@@ -4146,6 +4153,19 @@ impl Playback {
     /// what was missing was anything to start the item again after.
     fn lost_server(self: &Rc<Self>) {
         tracing::info!("the server went away under the playback; waiting for it");
+        // Its server playback ends now, not as the item starts again. Left
+        // open, the SDK's relink also resumed it on the new connection,
+        // beside the restart below (Nimble, 2026-12-15). Ended,
+        // it is finishing, which relink leaves alone. Its last position,
+        // unsent while the server was away, still makes the SDK resume it
+        // once to save it and then stop it: a brief second start no close
+        // avoids yet. The controller goes first, on this thread, as
+        // PlayerSession::end asks.
+        if let Some(current) = self.now() {
+            current.control.take();
+        }
+        self.local_tasks.drop_all();
+        let _ = self.end();
         self.failed(SERVER_LOST);
         self.waiting_for_server.set(true);
         // Back already: the SDK waited for it before it gave up, and it
@@ -4210,7 +4230,6 @@ impl Playback {
     }
 
     /// Whether the item failed.
-    #[cfg(test)]
     fn has_failed(&self) -> bool {
         self.now().is_some_and(|c| c.failure.borrow().is_some())
     }
@@ -8436,6 +8455,23 @@ mod tests {
                 (after.len() - before, after.last().copied()),
                 (1, Some(Some(Duration::from_secs(90))))
             );
+        });
+    }
+
+    /// Clapper said 0 after the read failed (Nimble, 2026-12-15): Try
+    /// again started the item from the top, not from where it failed.
+    #[test]
+    fn the_failed_engine_s_zero_does_not_move_where_it_starts_again() {
+        on_a_fake(|playback, engine| {
+            let at = Duration::from_secs(90);
+            engine.tell(BackendEvent::Position(engine.load(), at));
+            engine.tell(BackendEvent::Error(
+                engine.load(),
+                engine::BackendError::media("Could not read from resource."),
+            ));
+            engine.tell(BackendEvent::Position(engine.load(), Duration::ZERO));
+            playback.retry();
+            assert_eq!(load_starts(engine).last().copied(), Some(Some(at)));
         });
     }
 
