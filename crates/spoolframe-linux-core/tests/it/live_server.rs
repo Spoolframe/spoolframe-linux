@@ -172,13 +172,6 @@ fn a_remembered_profile_resumes_and_signing_out_forgets_it() {
         "remembered: {} (opens at start: {})",
         mine.username, mine.auto_login
     );
-    let listed = run(&runtime, client.profiles(&key)).unwrap();
-    assert!(
-        listed
-            .iter()
-            .any(|p| p.username == user && p.trust.is_some()),
-        "Who's watching does not show it remembered: {listed:?}"
-    );
 
     // Just signed in, so turning auto-login on needs no confirming.
     let session = client.session(&profile).unwrap();
@@ -187,6 +180,16 @@ fn a_remembered_profile_resumes_and_signing_out_forgets_it() {
     let here = devices.iter().find(|d| d.this_device).unwrap();
     assert!(here.trusted && here.auto_login, "this device: {here:?}");
     eprintln!("this device: trusted, opens at start");
+    // Who's watching shows an open profile as remembered once it opens
+    // at start (listed_profile): a remembered one that does not is only
+    // its session until then.
+    let listed = run(&runtime, client.profiles(&key)).unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|p| p.username == user && p.trust.is_some()),
+        "Who's watching does not show it remembered: {listed:?}"
+    );
 
     let resumed = run(&runtime, client.resume_profile(&key, &mine.user_id)).unwrap();
     let libraries = run(&runtime, client.session(&resumed).unwrap().libraries()).unwrap();
@@ -404,31 +407,21 @@ fn the_app_backend_works_against_a_live_server() {
     let (plan, chosen) = run(&runtime, session.playback_plan(item.id(), None)).unwrap();
     eprintln!("plan: {plan:?}\nchosen: {chosen:?}");
 
-    let start = run(
-        &runtime,
-        session.start_playback(item.id(), None, Default::default()),
-    )
-    .unwrap();
-    eprintln!("started: {} bytes", start.size);
-    assert!(start.size > 0);
-    let selection = start.chosen.map(|c| c.selection).unwrap_or_default();
+    // As the app starts one: through the session's PlayerSession (the
+    // core's own start_playback went with SDK 0.17).
+    let player = session
+        .player_session()
+        .expect("an SDK session has a player");
+    let playback = runtime
+        .block_on(player.start(item.id().clone(), None, Default::default()))
+        .unwrap();
     let handle = runtime.handle().clone();
     let spawn: Spawn = Arc::new(move |future| {
         handle.spawn(future);
     });
-    let reader = MediaReader::new(
-        runtime.block_on(async {
-            spoolframe_client_sdk::ManagedPlayback::adopt(
-                spoolframe_linux_core::playback::backend(session.clone()),
-                item.id().clone(),
-                Some(selection),
-                Default::default(),
-                start,
-            )
-        }),
-        spawn,
-        None,
-    );
+    let reader = MediaReader::new(playback, spawn, None);
+    eprintln!("started: {} bytes", reader.size());
+    assert!(reader.size() > 0);
     let head = reader.read(0, 64 * 1024).unwrap();
     assert_eq!(head.len(), 64 * 1024);
     let middle = reader.read(reader.size() / 2, 4096).unwrap();
