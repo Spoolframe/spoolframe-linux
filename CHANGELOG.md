@@ -8,6 +8,8 @@ Built with the Spoolframe SDK crates 0.21.3, for the server's 0.21.
   long enough to run out of what it had loaded now starts again from
   where it stopped. With 0.8.6 it started again from the beginning.
   **Try Again** after an error also starts from where it stopped.
+- **Scrubbing:** the frames over the seek bar show again. Since 0.6.2
+  the app asked for them in a way that never reached the server.
 
 ## 0.8.6 — 2026-12-14
 

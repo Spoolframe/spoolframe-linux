@@ -430,6 +430,18 @@ fn the_app_backend_works_against_a_live_server() {
     assert_eq!(tail.len(), 100, "a read at the end returns what is left");
     eprintln!("read: start, middle and end of {} bytes", reader.size());
 
+    // The scrub bar's frames (P3-13), asked as the player asks: the
+    // session dropped this with SDK 0.17 and said "this server does not
+    // have previews" to every server. Being made is an answer too.
+    match run(&runtime, session.previews(item.id())) {
+        Ok(previews) => eprintln!(
+            "previews: {}x{} tiles every {:?}",
+            previews.columns, previews.rows, previews.interval
+        ),
+        Err(BackendError::PreviewsNotReady(done)) => eprintln!("previews: being made, {done}%"),
+        Err(e) => panic!("previews: {e}"),
+    }
+
     let artwork = libraries.iter().find_map(|library| {
         let items = run(&runtime, session.items(&library.id, 0, 5)).ok()?.items;
         items.into_iter().find_map(|i| match i {

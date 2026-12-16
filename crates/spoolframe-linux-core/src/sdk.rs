@@ -1427,6 +1427,17 @@ impl Session for SdkSession {
         }))
     }
 
+    /// The item's scrub previews (P3-13). Dropped with the SDK 0.17 move
+    /// (b1d3185) and left to the trait's default, which says the server
+    /// has none: the scrub bar showed no frames against any real server.
+    fn previews<'a>(
+        &'a self,
+        id: &'a MediaId,
+    ) -> BoxFuture<'a, Result<crate::backend::Previews, BackendError>> {
+        let id = id.clone();
+        Box::pin(self.call("previews", move |s| async move { s.previews(&id).await }))
+    }
+
     fn item_detail<'a>(
         &'a self,
         id: &'a MediaId,
