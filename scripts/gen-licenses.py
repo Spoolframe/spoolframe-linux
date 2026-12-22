@@ -26,8 +26,8 @@ What is listed is what the app's binary links, on Linux:
 GTK, libadwaita, GStreamer and the rest of the GNOME runtime are not
 listed: the runtime carries their notices.
 
-Groups: the Spoolframe SDK crates (spoolframe-* from the Coldsteel
-registry) and every crate reached through them are "sdk"; this
+Groups: the Spoolframe SDK crates (spoolframe-* from a registry, or the
+server's git before a release) and every crate reached through them are "sdk"; this
 workspace's crates and the rest are "app"; the Flatpak's modules are
 "flatpak".
 
@@ -375,12 +375,13 @@ def generate():
     edges = linked_graph()
 
     # The SDK's crates are the spoolframe-* ones from a registry: crates.io,
-    # or the Coldsteel one (sparse) for a pre-release; this workspace's own
+    # or the Coldsteel one (sparse) for a pre-release, or the server's git
+    # for a build not published yet; this workspace's own
     # (spoolframe-linux-*) have no source.
     def is_sdk(key):
         package = by_key[key]
         source = package["source"] or ""
-        return key[0].startswith("spoolframe-") and source.startswith(("registry+", "sparse+"))
+        return key[0].startswith("spoolframe-") and source.startswith(("registry+", "sparse+", "git+"))
 
     sdk, todo = set(), [k for k in edges if is_sdk(k)]
     while todo:

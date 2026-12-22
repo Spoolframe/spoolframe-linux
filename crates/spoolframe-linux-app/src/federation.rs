@@ -25,7 +25,7 @@ use crate::library_browse::Server;
 #[derive(Debug, Default)]
 pub struct Servers {
     home: RefCell<String>,
-    paired: RefCell<HashMap<String, LibraryServer>>,
+    paired: RefCell<HashMap<spoolframe_types::ServerId, LibraryServer>>,
 }
 
 impl Servers {
@@ -54,7 +54,7 @@ impl Servers {
     /// The paired server `id` is from; `None` for this server's own, or a
     /// server not listed.
     pub fn of(&self, id: &MediaId) -> Option<LibraryServer> {
-        self.paired.borrow().get(id.origin()?).cloned()
+        self.paired.borrow().get(&id.origin()?).cloned()
     }
 
     /// Each server as the user knows it, in the sidebar's order: this
@@ -67,7 +67,7 @@ impl Servers {
             .chain(
                 paired
                     .into_iter()
-                    .map(|s| (Server::Paired(s.server_id), s.name)),
+                    .map(|s| (Server::Paired(s.server_id.into()), s.name)),
             )
             .collect()
     }
@@ -100,7 +100,7 @@ impl Group {
     pub fn key(&self) -> String {
         self.server
             .as_ref()
-            .map_or_else(String::new, |s| s.server_id.clone())
+            .map_or_else(String::new, |s| s.server_id.to_string())
     }
 
     /// An offline server's group is greyed and folded at the end, not
@@ -435,13 +435,16 @@ pub fn proxied_note(server: &str, home: &str) -> String {
 #[cfg(test)]
 mod tests {
     use spoolframe_linux_core::backend::TitleCopy;
-    use spoolframe_types::{LibraryId, MediaKind, Namespace};
+    use spoolframe_types::{LibraryId, MediaKind, Namespace, ServerId};
 
     use super::*;
 
+    /// Bob's Media's server id.
+    const BOB: &str = "bobbobbobbobbobb";
+
     fn server(id: &str, name: &str, online: bool) -> LibraryServer {
         LibraryServer {
-            server_id: id.into(),
+            server_id: ServerId::parse(id).expect("a server id"),
             name: name.into(),
             online,
         }
@@ -458,7 +461,7 @@ mod tests {
     }
 
     fn bob() -> LibraryServer {
-        server("bob", "Bob’s Media", true)
+        server(BOB, "Bob’s Media", true)
     }
 
     fn movie(key: &str) -> MediaId {
@@ -466,15 +469,19 @@ mod tests {
     }
 
     fn bobs(key: &str) -> MediaId {
-        MediaId::federated("bob", &movie(key)).unwrap()
+        MediaId::federated(&ServerId::parse(BOB).expect("a server id"), &movie(key))
     }
 
     #[test]
     fn this_servers_libraries_come_first_then_paired_ones_online_then_offline() {
         let libraries = [
             library("1", "Movies", None),
-            library("2", "Films", Some(server("dave", "Dave’s Den", false))),
-            library("3", "Movies", Some(server("zed", "Zed", true))),
+            library(
+                "2",
+                "Films",
+                Some(server("davedavedavedave", "Dave’s Den", false)),
+            ),
+            library("3", "Movies", Some(server("zedzedzedzedzedz", "Zed", true))),
             library("4", "Movies", Some(bob())),
             library("5", "TV Shows", None),
         ];
@@ -487,7 +494,11 @@ mod tests {
 
     #[test]
     fn an_offline_servers_group_is_offline() {
-        let libraries = [library("2", "Films", Some(server("dave", "Dave", false)))];
+        let libraries = [library(
+            "2",
+            "Films",
+            Some(server("davedavedavedave", "Dave", false)),
+        )];
         assert!(groups(&libraries)[0].offline());
     }
 
@@ -612,7 +623,7 @@ mod tests {
     fn a_copy_on_an_offline_server_cannot_be_played() {
         let choice = Choice {
             id: bobs("17"),
-            server: Some(server("bob", "Bob’s Media", false)),
+            server: Some(server(BOB, "Bob’s Media", false)),
             picked: false,
         };
         assert!(!choice.playable());
@@ -733,8 +744,16 @@ mod tests {
         servers.set_home("Home Media");
         servers.learn(&[
             library("1", "Movies", None),
-            library("2", "Movies", Some(server("zed", "Zed’s Media", true))),
-            library("3", "Movies", Some(server("amy", "Amy’s Media", false))),
+            library(
+                "2",
+                "Movies",
+                Some(server("zedzedzedzedzedz", "Zed’s Media", true)),
+            ),
+            library(
+                "3",
+                "Movies",
+                Some(server("amyamyamyamyamya", "Amy’s Media", false)),
+            ),
             library("4", "Movies", Some(bob())),
         ]);
         let names: Vec<String> = servers.known().into_iter().map(|(_, n)| n).collect();
@@ -749,7 +768,7 @@ mod tests {
     fn a_paired_server_known_is_keyed_by_its_id() {
         let servers = Servers::default();
         servers.learn(&[library("2", "Movies", Some(bob()))]);
-        assert_eq!(servers.known()[1].0, Server::Paired("bob".into()));
+        assert_eq!(servers.known()[1].0, Server::Paired(BOB.into()));
     }
 
     #[test]

@@ -444,8 +444,8 @@ pub struct Holder {
 impl Holder {
     pub fn of(download: &LocalDownload) -> Self {
         Holder {
-            server: download.server.clone(),
-            user_id: download.user_id.clone(),
+            server: download.server.to_string(),
+            user_id: download.user_id.to_string(),
             username: download.username.clone(),
         }
     }
@@ -548,6 +548,9 @@ pub fn apply(downloads: &mut Vec<LocalDownload>, event: &DownloadEvent) -> Appli
         },
         // Not a film's or an episode's download: none of the list's.
         DownloadEvent::MusicChanged(_) | DownloadEvent::WatchSynced { .. } => Applied::Nothing,
+        // Being downloaded again: the change before it put it in the list
+        // as it is, and the app reads it again as a change of its own.
+        DownloadEvent::Damaged { .. } => Applied::Nothing,
     }
 }
 

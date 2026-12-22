@@ -63,7 +63,7 @@ impl Server {
     pub fn of(source: &LibraryId) -> Self {
         source
             .origin()
-            .map_or(Server::Home, |origin| Server::Paired(origin.to_owned()))
+            .map_or(Server::Home, |origin| Server::Paired(origin.into()))
     }
 }
 
@@ -1962,10 +1962,10 @@ mod tests {
     fn mixed_sources() -> Vec<LibrarySource> {
         vec![
             source("plex:1", "Movies", "Tower"),
-            source("fed:bob:plex:1", "Movies", "Bob's Plex"),
+            source("fed:bobbobbobbobbobb:plex:1", "Movies", "Bob's Plex"),
             source("plex:cabin:3", "Kids", "Cabin"),
-            source("fed:bob:plex:7", "Docs", "Bob's Plex"),
-            source("fed:carol:plex:2", "Films", "Attic"),
+            source("fed:bobbobbobbobbobb:plex:7", "Docs", "Bob's Plex"),
+            source("fed:carolcarolcarolc:plex:2", "Films", "Attic"),
         ]
     }
 
@@ -1986,11 +1986,11 @@ mod tests {
     }
 
     fn bob() -> Server {
-        Server::Paired("bob".into())
+        Server::Paired("bobbobbobbobbobb".into())
     }
 
     fn carol() -> Server {
-        Server::Paired("carol".into())
+        Server::Paired("carolcarolcarolc".into())
     }
 
     /// The servers as the app knows them, in its order.
@@ -2046,10 +2046,10 @@ mod tests {
     #[test]
     fn sources_picked_on_a_server_are_asked_as_they_are() {
         let mut choice = on_servers(MetaScope::All, &[bob()]);
-        pick(&mut choice, "fed:bob:plex:7");
+        pick(&mut choice, "fed:bobbobbobbobbobb:plex:7");
         assert_eq!(
             asked_sources(&choice, Some(&movies_values())),
-            Some(ids(&["fed:bob:plex:7"]))
+            Some(ids(&["fed:bobbobbobbobbobb:plex:7"]))
         );
     }
 
@@ -2088,12 +2088,12 @@ mod tests {
     fn a_server_the_new_scope_does_not_list_is_dropped() {
         let mut choice = on_servers(MetaScope::All, &[Server::Home, bob()]);
         pick(&mut choice, "plex:1");
-        pick(&mut choice, "fed:bob:plex:1");
+        pick(&mut choice, "fed:bobbobbobbobbobb:plex:1");
         choice.set_scope(MetaScope::Federated);
         choice.keep_listed(&federated_values());
         assert_eq!(
             (choice.servers.clone(), choice.filter.sources.clone()),
-            (vec![bob()], ids(&["fed:bob:plex:1"]))
+            (vec![bob()], ids(&["fed:bobbobbobbobbobb:plex:1"]))
         );
     }
 
@@ -2110,7 +2110,7 @@ mod tests {
     #[test]
     fn a_server_still_listed_stays() {
         let mut choice = on_servers(MetaScope::Federated, &[carol()]);
-        pick(&mut choice, "fed:carol:plex:2");
+        pick(&mut choice, "fed:carolcarolcarolc:plex:2");
         let before = choice.clone();
         choice.set_scope(MetaScope::All);
         choice.keep_listed(&movies_values());
@@ -2125,12 +2125,12 @@ mod tests {
     #[test]
     fn unpicking_a_server_drops_its_sources() {
         let mut choice = on_servers(MetaScope::All, &[bob(), carol()]);
-        pick(&mut choice, "fed:bob:plex:7");
-        pick(&mut choice, "fed:carol:plex:2");
+        pick(&mut choice, "fed:bobbobbobbobbobb:plex:7");
+        pick(&mut choice, "fed:carolcarolcarolc:plex:2");
         let before = choice.clone();
         choice.set(&Value::Server(carol()), false);
         choice.settle(&before, &movies_values());
-        assert_eq!(choice.filter.sources, ids(&["fed:bob:plex:7"]));
+        assert_eq!(choice.filter.sources, ids(&["fed:bobbobbobbobbobb:plex:7"]));
     }
 
     /// The last server unpicked takes its sources too.
@@ -2149,7 +2149,7 @@ mod tests {
     #[test]
     fn picking_a_server_drops_sources_off_it() {
         let mut choice = on_servers(MetaScope::All, &[]);
-        pick(&mut choice, "fed:carol:plex:2");
+        pick(&mut choice, "fed:carolcarolcarolc:plex:2");
         let before = choice.clone();
         choice.set(&Value::Server(bob()), true);
         choice.settle(&before, &movies_values());
@@ -2320,7 +2320,7 @@ mod tests {
     #[test]
     fn a_source_picked_shows_the_source_section() {
         let mut choice = on_servers(MetaScope::All, &[carol()]);
-        pick(&mut choice, "fed:carol:plex:2");
+        pick(&mut choice, "fed:carolcarolcarolc:plex:2");
         assert!(choice.shows_sources(&mixed_sources()));
     }
 
@@ -2335,7 +2335,7 @@ mod tests {
     /// Bob's picked, his Docs, and Unwatched.
     fn on_bobs() -> Choice {
         let mut choice = on_servers(MetaScope::All, &[bob()]);
-        pick(&mut choice, "fed:bob:plex:7");
+        pick(&mut choice, "fed:bobbobbobbobbobb:plex:7");
         choice.set(&Value::Watched(WatchedState::Unwatched), true);
         choice
     }

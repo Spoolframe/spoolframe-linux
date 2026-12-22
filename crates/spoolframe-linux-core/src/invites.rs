@@ -18,23 +18,28 @@ pub fn parse_code(typed: &str) -> Result<String, BackendError> {
 /// addresses this device has for it, so that connecting, joining and
 /// saving go as from a link the server's admin sent. The link says
 /// nothing of the account's role or when it expires; the server's
-/// lookup does.
-pub fn code_link(server: &Server, code: &str) -> String {
+/// lookup does. [`BackendError::InvalidInput`] if the server's key is
+/// not one.
+pub fn code_link(server: &Server, code: &str) -> Result<String, BackendError> {
+    let key: spoolframe_protocol::EndpointKey = server
+        .key
+        .0
+        .parse()
+        .map_err(|e| BackendError::InvalidInput(format!("the server's key: {e}")))?;
     let addrs: Vec<SocketAddr> = server
         .advertised
         .iter()
         .chain(&server.addresses)
         .filter_map(|a| a.parse().ok())
         .collect();
-    spoolframe_protocol::invite::Invite {
-        server: server.key.0.clone(),
+    Ok(spoolframe_protocol::invite::Invite {
         name: Some(server.name.clone()),
         addrs,
         relays: server.relays.clone(),
         code: Some(code.to_owned()),
-        ..Default::default()
+        ..spoolframe_protocol::invite::Invite::new(key)
     }
-    .link()
+    .link())
 }
 
 #[cfg(test)]
@@ -69,17 +74,27 @@ mod tests {
 
     #[test]
     fn a_link_is_not_a_code() {
-        let link = code_link(&server(), "QW7K2MFPXR4T");
+        let link = code_link(&server(), "QW7K2MFPXR4T").expect("a key");
         assert_eq!(parse_code(&link), Err(BackendError::NotAnInviteCode));
     }
 
     #[test]
+    fn a_server_whose_key_is_not_one_has_no_link() {
+        let mut server = server();
+        server.key = ServerKey("not-a-key".into());
+        assert!(matches!(
+            code_link(&server, "QW7K2MFPXR4T"),
+            Err(BackendError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
     fn the_link_names_the_server_and_carries_the_code_and_its_addresses() {
-        let link = code_link(&server(), "QW7K2MFPXR4T");
+        let link = code_link(&server(), "QW7K2MFPXR4T").expect("a key");
         let invite = spoolframe_protocol::invite::parse_link(&link).expect("a link");
         assert_eq!(
             (
-                invite.server,
+                invite.server.to_string(),
                 invite.name.as_deref(),
                 invite.code.as_deref(),
                 invite.addrs.len()

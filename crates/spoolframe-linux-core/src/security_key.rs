@@ -424,7 +424,10 @@ impl SecurityKey for Fido2SecurityKey {
         })?;
         Ok(RootKey::SecurityKey {
             public_key,
-            credential_id: made.credential_id,
+            credential_id: made
+                .credential_id
+                .try_into()
+                .map_err(|e| sdk_error(KeyError::Other(format!("the key's credential id: {e}"))))?,
         })
     }
 
@@ -638,7 +641,7 @@ mod tests {
         let RootKey::SecurityKey { credential_id, .. } = &root else {
             panic!("not a key root");
         };
-        let credential_id = credential_id.clone();
+        let credential_id = credential_id.as_bytes().to_vec();
         let message = b"spoolframe identity genesis v1\0a test";
         let hash: [u8; 32] = sha2::Sha256::digest(message).into();
         let named = runtime

@@ -214,15 +214,15 @@ pub fn refs_section(
         row.set_title(&playlist.name);
         row.set_subtitle(&ref_subtitle(playlist));
         row.add_prefix(&picture(
-            &playlist.id,
+            playlist.id.as_str(),
             playlist.builtin,
             playlist.artwork.as_ref(),
             art,
             36,
         ));
-        let (open, id) = (actions.open.clone(), playlist.id.clone());
+        let (open, id) = (actions.open.clone(), playlist.id.to_string());
         row.connect_activated(move |_| open(id.clone()));
-        let (play, id) = (actions.play.clone(), playlist.id.clone());
+        let (play, id) = (actions.play.clone(), playlist.id.to_string());
         let menu = views::menu_popover(vec![vec![views::MenuEntry::new(
             "Play",
             crate::icons::PLAY,
@@ -479,7 +479,7 @@ fn sized_card(
 ) -> gtk::Widget {
     let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
     body.append(&picture(
-        &playlist.id,
+        playlist.id.as_str(),
         playlist.builtin,
         playlist.artwork.as_ref(),
         art,
@@ -500,7 +500,7 @@ fn sized_card(
         .css_classes(["card-button", "flat", "lift"])
         .build();
     {
-        let (open, id) = (actions.open.clone(), playlist.id.clone());
+        let (open, id) = (actions.open.clone(), playlist.id.to_string());
         button.connect_clicked(move |_| open(id.clone()));
     }
     let menu = views::menu_popover(menu_entries(playlist, actions));
@@ -513,7 +513,7 @@ fn menu_entries(
     playlist: &PlaylistSummary,
     actions: &Rc<ListActions>,
 ) -> Vec<Vec<views::MenuEntry>> {
-    let id = playlist.id.clone();
+    let id = playlist.id.to_string();
     let play = |label: &str, icon, shuffle| {
         let (play, id) = (actions.play.clone(), id.clone());
         views::MenuEntry::new(label, icon, move || play(id.clone(), shuffle))
@@ -791,7 +791,7 @@ impl PlaylistView {
             widget_for_entries.append(&more);
         }
         let view = Rc::new(PlaylistView {
-            id: page.playlist.id.clone(),
+            id: page.playlist.id.to_string(),
             name: page.playlist.name.clone(),
             widget,
             list,
@@ -911,7 +911,7 @@ fn header(
 ) -> (gtk::Box, gtk::ToggleButton, Rc<dyn Fn(PlaySettings)>) {
     let header = gtk::Box::builder().spacing(28).build();
     header.append(&picture(
-        &page.playlist.id,
+        page.playlist.id.as_str(),
         page.playlist.builtin,
         page.playlist.artwork.as_ref(),
         art,
@@ -1259,7 +1259,7 @@ pub fn add_rows(list: &[PlaylistSummary], kind: MediaKind) -> Vec<AddRow> {
                     )
                 }),
             adds: target.offer == Offer::Adds,
-            id: target.playlist.id,
+            id: target.playlist.id.into(),
             name: target.playlist.name,
             builtin: target.playlist.builtin,
             artwork: target.playlist.artwork,

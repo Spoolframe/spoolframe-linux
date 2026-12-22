@@ -698,8 +698,11 @@ pub fn identity_changed(
     site: Option<&str>,
     trust: Rc<dyn Fn()>,
 ) -> adw::Dialog {
-    let code =
-        |key: &str| spoolframe_protocol::fingerprint::of_hex(key).unwrap_or_else(|| key.to_owned());
+    let code = |key: &str| {
+        spoolframe_protocol::EndpointKey::from_hex(key)
+            .map(|key| key.fingerprint())
+            .unwrap_or_else(|_| key.to_owned())
+    };
     let extra = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(10)

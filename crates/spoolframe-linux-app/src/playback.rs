@@ -490,7 +490,7 @@ pub struct Playback {
 
 /// [`Playback::follow_connection`]'s state.
 struct ConnectionFollow {
-    connected: Rc<Cell<bool>>,
+    state: Rc<RefCell<ConnectionState>>,
     task: glib::JoinHandle<()>,
 }
 
@@ -4166,7 +4166,15 @@ impl Playback {
         }
         self.local_tasks.drop_all();
         let _ = self.end();
-        self.failed(SERVER_LOST);
+        let restarting =
+            self.connection.borrow().as_ref().is_some_and(|c| {
+                matches!(*c.state.borrow(), ConnectionState::ServerRestarting { .. })
+            });
+        self.failed(if restarting {
+            SERVER_RESTARTING
+        } else {
+            SERVER_LOST
+        });
         self.waiting_for_server.set(true);
         // Back already: the SDK waited for it before it gave up, and it
         // may have come back since. A moment's wait, not at once: a
@@ -4175,7 +4183,7 @@ impl Playback {
             .connection
             .borrow()
             .as_ref()
-            .is_some_and(|c| c.connected.get());
+            .is_some_and(|c| *c.state.borrow() == ConnectionState::Connected);
         if back {
             let weak = Rc::downgrade(self);
             glib::timeout_add_local_once(TRY_AGAIN_WHEN_BACK, move || {
@@ -4201,25 +4209,23 @@ impl Playback {
         self: &Rc<Self>,
         mut states: tokio::sync::watch::Receiver<ConnectionState>,
     ) {
-        let up = |states: &mut tokio::sync::watch::Receiver<ConnectionState>| {
-            *states.borrow_and_update() == ConnectionState::Connected
-        };
-        let connected = Rc::new(Cell::new(up(&mut states)));
-        let (weak, seen) = (Rc::downgrade(self), connected.clone());
+        let state = Rc::new(RefCell::new(states.borrow_and_update().clone()));
+        let (weak, seen) = (Rc::downgrade(self), state.clone());
         let task = glib::spawn_future_local(async move {
             while states.changed().await.is_ok() {
-                let now = up(&mut states);
-                seen.set(now);
+                let now = states.borrow_and_update().clone();
+                let up = now == ConnectionState::Connected;
+                seen.replace(now);
                 let Some(playback) = weak.upgrade() else {
                     break;
                 };
-                if now {
+                if up {
                     playback.server_back();
                 }
             }
         });
         self.connection
-            .replace(Some(ConnectionFollow { connected, task }));
+            .replace(Some(ConnectionFollow { state, task }));
     }
 
     /// New readers the backend was given after the item's first: a converted
@@ -4254,6 +4260,10 @@ enum TimingCall {
 /// element paths, a source line and the server's id.
 pub const SERVER_LOST: &str = "Can't reach the server. It may be restarting; \
     playback starts again by itself once it's back.";
+
+/// [`SERVER_LOST`] when the server said it was going down: a restart.
+pub const SERVER_RESTARTING: &str = "The server is restarting. \
+    Playback starts again by itself once it's back.";
 
 /// How long after the connection reads as back a failed item is started
 /// again, when it read so as the item failed.
@@ -4575,7 +4585,7 @@ mod tests {
         let id = &page.playlist.id;
         ready(managed::follow_playlist(
             server.clone(),
-            id,
+            id.as_str(),
             first,
             settings,
         ))
@@ -5137,7 +5147,7 @@ mod tests {
     ) -> crate::saved_queue::PlaylistResume {
         crate::saved_queue::PlaylistResume {
             playing: Playing {
-                id: page.playlist.id.clone(),
+                id: page.playlist.id.to_string(),
                 name: page.playlist.name.clone(),
                 entry,
             },
@@ -5216,7 +5226,7 @@ mod tests {
         let id = playback.playing_from().unwrap().id;
         assert_eq!(
             server.starts()[0].options.source,
-            Some(spoolframe_client_sdk::PlaySource::Playlist { id })
+            Some(spoolframe_client_sdk::PlaySource::Playlist { id: id.into() })
         );
         playback.stop();
     }
@@ -8412,8 +8422,20 @@ mod tests {
         playback: &Rc<Playback>,
         engine: &FakeEngine,
     ) -> tokio::sync::watch::Sender<ConnectionState> {
-        let (states, followed) =
-            tokio::sync::watch::channel(ConnectionState::Reconnecting { attempt: 1 });
+        lost_at_90s_while(
+            playback,
+            engine,
+            ConnectionState::Reconnecting { attempt: 1 },
+        )
+    }
+
+    /// [`lost_at_90s`], the connection reading `state` as the server goes.
+    fn lost_at_90s_while(
+        playback: &Rc<Playback>,
+        engine: &FakeEngine,
+        state: ConnectionState,
+    ) -> tokio::sync::watch::Sender<ConnectionState> {
+        let (states, followed) = tokio::sync::watch::channel(state);
         playback.follow_connection(followed);
         engine.tell(BackendEvent::Position(
             engine.load(),
@@ -8440,6 +8462,47 @@ mod tests {
             });
             let _states = lost_at_90s(playback, engine);
             assert_eq!(said.borrow().as_deref(), Some(SERVER_LOST));
+        });
+    }
+
+    /// What the player says when the server goes away under the item.
+    fn said_when_lost(state: ConnectionState) -> Option<String> {
+        let mut said = None;
+        on_a_fake(|playback, engine| {
+            let heard = Rc::new(RefCell::new(None));
+            let kept = heard.clone();
+            playback.subscribe(move |change| {
+                if let Change::Failed(error) = change {
+                    kept.replace(Some(error.to_string()));
+                }
+                true
+            });
+            let _states = lost_at_90s_while(playback, engine, state);
+            said = heard.take();
+        });
+        said
+    }
+
+    #[test]
+    fn a_server_restarting_under_the_item_is_said_to_be_restarting() {
+        assert_eq!(
+            said_when_lost(ConnectionState::ServerRestarting { attempt: 1 }).as_deref(),
+            Some(SERVER_RESTARTING)
+        );
+    }
+
+    #[test]
+    fn the_item_starts_again_once_a_restarted_server_is_back() {
+        on_a_fake(|playback, engine| {
+            let states = lost_at_90s_while(
+                playback,
+                engine,
+                ConnectionState::ServerRestarting { attempt: 1 },
+            );
+            let before = load_starts(engine).len();
+            states.send(ConnectionState::Connected).unwrap();
+            settle();
+            assert_eq!(load_starts(engine).len(), before + 1);
         });
     }
 

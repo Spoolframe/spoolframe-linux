@@ -62,7 +62,7 @@ fn profile_url(web: &str) -> String {
 /// with it.
 pub fn code_from(text: &str, server_key: &str) -> Result<String, &'static str> {
     if let Some(link) = device_sign_in::parse_link(text) {
-        if !link.server.eq_ignore_ascii_case(server_key) {
+        if !link.server.to_string().eq_ignore_ascii_case(server_key) {
             return Err("That link is for another server");
         }
         return Ok(link.code);
@@ -644,7 +644,7 @@ impl View {
             .build();
         {
             let this = Rc::downgrade(self);
-            let id = (!device.this_device).then(|| device.endpoint_id.clone());
+            let id = (!device.this_device).then(|| device.endpoint_id.to_string());
             pin.connect_active_notify(move |pin| {
                 if let Some(this) = this.upgrade() {
                     this.pin_switched(id.clone(), pin.is_active());
@@ -669,7 +669,7 @@ impl View {
                 .valign(gtk::Align::Center)
                 .css_classes(["row-button", "destructive-tint"])
                 .build();
-            let (this, id, name) = (Rc::downgrade(self), device.endpoint_id.clone(), title);
+            let (this, id, name) = (Rc::downgrade(self), device.endpoint_id.to_string(), title);
             forget.connect_clicked(move |_| {
                 if let Some(this) = this.upgrade() {
                     this.ask_forget(id.clone(), name.clone());
@@ -687,7 +687,7 @@ impl View {
                 .build();
             let (this, id, name) = (
                 Rc::downgrade(self),
-                device.endpoint_id.clone(),
+                device.endpoint_id.to_string(),
                 row.title().to_string(),
             );
             delete.connect_clicked(move |_| {
@@ -1930,7 +1930,10 @@ mod tests {
     /// This computer, remembered for the profile or not, and the TV.
     fn devices(remembered: bool) -> Vec<DeviceInfo> {
         let device = |name: &str, this_device, trusted| DeviceInfo {
-            endpoint_id: name.into(),
+            endpoint_id: spoolframe_linux_core::mock::accounts::endpoint_key(match this_device {
+                true => 0x01,
+                false => 0x02,
+            }),
             name: Some(name.into()),
             platform: Some(Platform::Linux),
             last_seen_at: SystemTime::now(),
@@ -2174,13 +2177,13 @@ mod tests {
 
     #[test]
     fn a_pasted_link_gives_its_code() {
-        let link = device_sign_in::link(KEY, "BCDFGHJK");
+        let link = device_sign_in::link(&KEY.parse().expect("a key"), "BCDFGHJK");
         assert_eq!(code_from(&link, KEY), Ok("BCDFGHJK".into()));
     }
 
     #[test]
     fn a_link_for_another_server_is_refused() {
-        let other = "a".repeat(64);
+        let other = "a".repeat(64).parse().expect("a key");
         let link = device_sign_in::link(&other, "BCDFGHJK");
         assert_eq!(
             code_from(&link, KEY),
@@ -2243,7 +2246,7 @@ mod tests {
     #[test]
     fn this_device_is_this_computer_with_what_it_runs() {
         let device = DeviceInfo {
-            endpoint_id: "x".into(),
+            endpoint_id: spoolframe_linux_core::mock::accounts::endpoint_key(0x01),
             name: Some("andoriyu-desktop".into()),
             platform: Some(Platform::Linux),
             last_seen_at: SystemTime::UNIX_EPOCH,

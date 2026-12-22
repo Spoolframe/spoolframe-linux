@@ -183,7 +183,7 @@ pub fn report(reach: &Reachability, now: SystemTime, device: &str) -> String {
         "network: unknown".to_owned(),
         format!("error: {error}"),
     ];
-    let id: String = reach.endpoint_id.chars().take(16).collect();
+    let id: String = reach.endpoint_id.to_string().chars().take(16).collect();
     out.push(format!(
         "server: {} · {id}… · saved: {}",
         reach.name.as_deref().unwrap_or("?"),
@@ -327,7 +327,7 @@ pub fn dialog(reach: &Reachability, app_on: bool, actions: Actions) -> adw::Dial
     let page = adw::PreferencesPage::new();
 
     let this = group("This server");
-    let short: String = reach.endpoint_id.chars().take(8).collect();
+    let short: String = reach.endpoint_id.to_string().chars().take(8).collect();
     this.add(&value_row(
         "Server",
         &format!(
@@ -607,7 +607,7 @@ pub(crate) mod tests {
     /// build on.
     pub(crate) fn cabin() -> Reachability {
         Reachability {
-            endpoint_id: "c4b1".repeat(16),
+            endpoint_id: "c4b1".repeat(16).parse().expect("a key"),
             name: Some("Cabin".into()),
             saved: true,
             addrs: vec![

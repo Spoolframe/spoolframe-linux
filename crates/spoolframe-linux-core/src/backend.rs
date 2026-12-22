@@ -480,6 +480,12 @@ pub enum ConnectionState {
     Reconnecting {
         attempt: u32,
     },
+    /// The server said it is shutting down (it restarts, for an update
+    /// say) and the SDK dials it again: "restarting", not an error. It
+    /// ends in `Connected`, or in `Reconnecting` after about 8.5 minutes.
+    ServerRestarting {
+        attempt: u32,
+    },
     Closed,
     /// Not connected, and not dialling again by itself, for a reason that
     /// dialling does not fix (the app needs updating, the server is not

@@ -191,7 +191,7 @@ fn a_remembered_profile_resumes_and_signing_out_forgets_it() {
         "Who's watching does not show it remembered: {listed:?}"
     );
 
-    let resumed = run(&runtime, client.resume_profile(&key, &mine.user_id)).unwrap();
+    let resumed = run(&runtime, client.resume_profile(&key, mine.user_id.as_str())).unwrap();
     let libraries = run(&runtime, client.session(&resumed).unwrap().libraries()).unwrap();
     eprintln!("resumed without a password: {} libraries", libraries.len());
 
@@ -202,7 +202,7 @@ fn a_remembered_profile_resumes_and_signing_out_forgets_it() {
         "signing out did not forget the device: {remembered:?}"
     );
     assert!(
-        run(&runtime, client.resume_profile(&key, &mine.user_id)).is_err(),
+        run(&runtime, client.resume_profile(&key, mine.user_id.as_str())).is_err(),
         "a signed-out profile still resumes"
     );
     eprintln!("signed out: forgotten, and no longer resumes");

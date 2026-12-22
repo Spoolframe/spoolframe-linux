@@ -108,7 +108,7 @@ pub fn rows(
             if pinned.is_empty() {
                 rows.push(Row::NothingPinned);
             }
-            rows.extend(pinned.into_iter().map(|p| Row::Pinned(p.id.clone())));
+            rows.extend(pinned.into_iter().map(|p| Row::Pinned(p.id.to_string())));
         }
     }
     if grouped {
@@ -299,7 +299,7 @@ fn server_row(key: &str, libraries: &[Library], home: &str, folded: bool) -> gtk
     let server = libraries
         .iter()
         .filter_map(|l| l.server.as_ref())
-        .find(|s| s.server_id == key);
+        .find(|s| s.server_id.as_str() == key);
     let body = gtk::Box::builder().spacing(8).build();
     body.append(&crate::federation_view::dot(server));
     let name = server.map_or(home, |s| s.name.as_str());
@@ -480,7 +480,7 @@ mod tests {
             kind: LibraryKind::Movies,
             server: server.map(
                 |(id, online)| spoolframe_linux_core::backend::LibraryServer {
-                    server_id: id.into(),
+                    server_id: spoolframe_types::ServerId::parse(id).expect("a server id"),
                     name: id.into(),
                     online,
                 },
@@ -490,11 +490,15 @@ mod tests {
     }
 
     /// This server's two, Bob's one online, Dave's one offline.
+    /// Two paired servers' ids.
+    const BOB: &str = "bobbobbobbobbobb";
+    const DAVE: &str = "davedavedavedave";
+
     fn paired() -> Vec<Library> {
         vec![
             library("1", None),
-            library("2", Some(("dave", false))),
-            library("3", Some(("bob", true))),
+            library("2", Some((DAVE, false))),
+            library("3", Some((BOB, true))),
             library("4", None),
         ]
     }
@@ -645,9 +649,9 @@ mod tests {
                 Row::Server(String::new()),
                 Row::Library(0),
                 Row::Library(3),
-                Row::Server("bob".into()),
+                Row::Server(BOB.into()),
                 Row::Library(2),
-                Row::Server("dave".into()),
+                Row::Server(DAVE.into()),
             ]
         );
     }
@@ -666,7 +670,7 @@ mod tests {
     #[test]
     fn an_offline_server_unfolds_when_its_heading_is_picked() {
         let mut folds = Folds::default();
-        folds.toggle("dave", &paired());
+        folds.toggle(DAVE, &paired());
         let rows = rows(&paired(), &folds, Playlists::Off, false);
         assert_eq!(rows.last(), Some(&Row::Library(1)));
     }
@@ -674,7 +678,7 @@ mod tests {
     #[test]
     fn a_server_folded_shows_its_heading_without_its_libraries() {
         let mut folds = Folds::default();
-        folds.toggle("bob", &paired());
+        folds.toggle(BOB, &paired());
         let rows = rows(&paired(), &folds, Playlists::Off, false);
         assert!(!rows.contains(&Row::Library(2)));
     }

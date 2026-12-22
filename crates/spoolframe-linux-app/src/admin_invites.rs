@@ -209,9 +209,14 @@ pub fn guidance(kind: InviteKind) -> &'static str {
 /// A link that only finds `server`, with no code: anyone with an account
 /// there signs in with it. The https form (PX-45), which every app's "Add
 /// a server" reads and a browser opens without sending it to the site.
-pub fn share_link(server: &Server) -> String {
-    spoolframe_protocol::invite::Invite {
-        server: server.key.0.clone(),
+/// [`BackendError::InvalidInput`] if the server's key is not one.
+pub fn share_link(server: &Server) -> Result<String, BackendError> {
+    let key: spoolframe_protocol::EndpointKey = server
+        .key
+        .0
+        .parse()
+        .map_err(|e| BackendError::InvalidInput(format!("the server's key: {e}")))?;
+    Ok(spoolframe_protocol::invite::Invite {
         name: Some(server.name.clone()),
         addrs: server
             .advertised
@@ -219,9 +224,9 @@ pub fn share_link(server: &Server) -> String {
             .filter_map(|a| a.parse().ok())
             .collect(),
         relays: server.relays.clone(),
-        ..Default::default()
+        ..spoolframe_protocol::invite::Invite::new(key)
     }
-    .share_link()
+    .share_link())
 }
 
 /// What the New invite form holds, by the pickers' positions.
@@ -372,10 +377,17 @@ fn share_group(view: &Rc<View>) -> adw::PreferencesGroup {
         .valign(gtk::Align::Center)
         .build();
     let (weak, link) = (Rc::downgrade(view), share_link(&view.server));
-    copy.connect_clicked(move |button| {
-        button.clipboard().set_text(&link);
-        if let Some(view) = weak.upgrade() {
-            view.toast("Link copied");
+    copy.connect_clicked(move |button| match &link {
+        Ok(link) => {
+            button.clipboard().set_text(link);
+            if let Some(view) = weak.upgrade() {
+                view.toast("Link copied");
+            }
+        }
+        Err(e) => {
+            if let Some(view) = weak.upgrade() {
+                view.toast(&e.to_string());
+            }
         }
     });
     row.add_suffix(&copy);
@@ -1211,11 +1223,11 @@ mod tests {
             use_relays: None,
             relays_edited: false,
         };
-        let link = share_link(&server);
+        let link = share_link(&server).expect("a key");
         assert!(link.starts_with("https://"), "{link}");
         let read = spoolframe_protocol::invite::parse_link(&link).unwrap();
         assert_eq!(
-            (read.server, read.name, read.code),
+            (read.server.to_string(), read.name, read.code),
             ("c4b1".repeat(16), Some("Home Media".into()), None)
         );
     }

@@ -283,7 +283,7 @@ impl View {
             .text(&passkey.name)
             .css_classes(["field"])
             .build();
-        let (weak, id, field_) = (Rc::downgrade(self), passkey.id.clone(), field.clone());
+        let (weak, id, field_) = (Rc::downgrade(self), passkey.id.to_string(), field.clone());
         self.ask(
             "Rename passkey",
             "",
@@ -319,7 +319,7 @@ impl View {
                 self.server.name
             )
         };
-        let (weak, id) = (Rc::downgrade(self), passkey.id.clone());
+        let (weak, id) = (Rc::downgrade(self), passkey.id.to_string());
         self.ask(
             "Remove passkey",
             &format!("Remove “{}”?", passkey.name),

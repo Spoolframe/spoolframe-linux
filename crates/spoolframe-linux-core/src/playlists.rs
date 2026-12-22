@@ -260,7 +260,7 @@ pub struct Refresh {
 }
 
 pub fn refresh_for(event: &PlaylistEvent, server: &str, shown: Option<&str>) -> Refresh {
-    if event.server != server {
+    if event.server.to_string() != server {
         return Refresh::default();
     }
     match &event.change {
@@ -448,7 +448,10 @@ pub fn add_refusal(error: &BackendError, item: &Item, playlist: &str) -> String 
 /// Who someone a playlist is shared with is shown as: their name where
 /// the server says it (sharing by name), else their user id.
 pub fn share_name(share: &PlaylistShare) -> &str {
-    share.display_name.as_deref().unwrap_or(&share.user_id)
+    share
+        .display_name
+        .as_deref()
+        .unwrap_or(share.user_id.as_str())
 }
 
 /// Whose account someone is, as a badge: an account here or a portable
@@ -1035,10 +1038,8 @@ mod tests {
 
     #[test]
     fn a_change_elsewhere_asks_to_read_the_list_and_the_page_shown_again() {
-        let event = |change| PlaylistEvent {
-            server: "server".into(),
-            change,
-        };
+        let server = spoolframe_protocol::EndpointKey::from_bytes([0x33; 32]);
+        let event = |change| PlaylistEvent { server, change };
         let changed = event(PlaylistChange::Changed {
             id: "2".into(),
             revision: 2,
@@ -1046,10 +1047,10 @@ mod tests {
         let gone = event(PlaylistChange::Gone { id: "2".into() });
         assert_eq!(
             (
-                refresh_for(&changed, "server", Some("2")),
-                refresh_for(&changed, "server", Some("another")),
+                refresh_for(&changed, &server.to_string(), Some("2")),
+                refresh_for(&changed, &server.to_string(), Some("another")),
                 refresh_for(&changed, "another server", Some("2")),
-                refresh_for(&gone, "server", Some("2")).page_gone,
+                refresh_for(&gone, &server.to_string(), Some("2")).page_gone,
             ),
             (
                 Refresh {
@@ -1084,7 +1085,7 @@ mod tests {
             pin_notes: Vec::new(),
         };
         let (id, position) = pin_drop(&list.pinned(), 1, 0).unwrap();
-        with_pin_at(&mut list.playlists, &id, position);
+        with_pin_at(&mut list.playlists, &id.as_str().into(), position);
         assert_eq!(
             ((id.as_str(), position), names(&list.pinned())),
             (

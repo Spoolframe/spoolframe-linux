@@ -117,7 +117,7 @@ fn sdk_invite_spec(spec: InviteSpec) -> sdk::InviteSpec {
 
 fn minted_invite(made: sdk::MintedInvite) -> MintedInvite {
     MintedInvite {
-        id: made.id,
+        id: made.id.into_string(),
         kind: invite_kind(made.kind),
         code: made.code,
         link: made.link,
@@ -131,7 +131,7 @@ fn minted_invite(made: sdk::MintedInvite) -> MintedInvite {
 /// The SDK lists only invites that still work: none is revoked.
 fn invite_summary(invite: sdk::InviteSummary) -> InviteSummary {
     InviteSummary {
-        id: invite.id,
+        id: invite.id.into_string(),
         kind: invite_kind(invite.kind),
         note: invite.note,
         uses: Some(invite.uses),
@@ -165,6 +165,7 @@ fn guest_identity(
     user: &sdk::UserSummary,
 ) -> Option<spoolframe_protocol::portable::PortableUserId> {
     user.user_id
+        .as_str()
         .strip_prefix("portable:")
         .and_then(|hex| hex.parse().ok())
 }
@@ -194,8 +195,14 @@ pub fn backend_error(error: sdk::SdkError) -> BackendError {
         E::PlaybackExpired => BackendError::PlaybackExpired,
         E::NotFound(what) => BackendError::NotFound(what),
         E::NotPinned(id) => BackendError::NotPinned(id),
-        E::IdentityChanged { saved, now, .. } => BackendError::IdentityChanged { saved, now },
-        E::ServerIdChanged { saved, now, .. } => BackendError::ServerIdChanged { saved, now },
+        E::IdentityChanged { saved, now, .. } => BackendError::IdentityChanged {
+            saved: saved.to_string(),
+            now: now.to_string(),
+        },
+        E::ServerIdChanged { saved, now, .. } => BackendError::ServerIdChanged {
+            saved,
+            now: now.to_string(),
+        },
         E::Busy => BackendError::Busy,
         E::WanStreamsFull { max } => BackendError::WanStreamsFull { max },
         E::ProfileLocked => BackendError::ProfileLocked,
@@ -287,12 +294,17 @@ pub fn connection_state(state: sdk::ConnectionState) -> ConnectionState {
         sdk::ConnectionState::Connecting => ConnectionState::Connecting,
         sdk::ConnectionState::Connected => ConnectionState::Connected,
         sdk::ConnectionState::Reconnecting { attempt } => ConnectionState::Reconnecting { attempt },
+        sdk::ConnectionState::ServerRestarting { attempt } => {
+            ConnectionState::ServerRestarting { attempt }
+        }
+        // A state a later SDK adds: dialling, as far as the app can tell.
+        _ => ConnectionState::Connecting,
     }
 }
 
 fn server(entry: sdk::ServerEntry) -> Server {
     Server {
-        key: ServerKey(entry.endpoint_id),
+        key: ServerKey(entry.endpoint_id.to_string()),
         name: entry.name,
         addresses: entry.addrs.iter().map(SocketAddr::to_string).collect(),
         pinned: entry.pinned,
@@ -301,7 +313,7 @@ fn server(entry: sdk::ServerEntry) -> Server {
         on_network: entry.on_network,
         verified_at: entry.verified_at,
         last_connected_at: entry.last_connected_at,
-        server_id: entry.server_id,
+        server_id: entry.server_id.map(String::from),
         advertised: entry
             .advertised_addrs
             .iter()
@@ -317,7 +329,7 @@ fn server(entry: sdk::ServerEntry) -> Server {
 fn profile(session: &sdk::Session) -> Profile {
     let user = session.user();
     Profile {
-        server: ServerKey(session.server()),
+        server: ServerKey(session.server().to_string()),
         username: user.username.clone(),
         display_name: user.display_name.clone(),
         locked: user.locked,
@@ -347,10 +359,10 @@ pub fn listed_profile(
             ProfileSignIn::Automatic,
             watching
                 .auto_login
-                .then(|| trust(session.user().user_id.clone())),
+                .then(|| trust(session.user().user_id.to_string())),
         ),
         sdk::ProfileOpens::Trusted { user_id } => {
-            (ProfileSignIn::Resume, Some(trust(user_id.clone())))
+            (ProfileSignIn::Resume, Some(trust(user_id.to_string())))
         }
         sdk::ProfileOpens::Portable { identity } => (ProfileSignIn::Portable(*identity), None),
         sdk::ProfileOpens::SignIn {
@@ -434,6 +446,13 @@ impl sdk::Storage for SdkStorage {
 /// `sign_in`, so those fill this; a session that turns out to be gone is
 /// taken out.
 type Sessions = Arc<Mutex<HashMap<(ServerKey, String), sdk::Session>>>;
+
+/// `key` as the SDK's calls take it, read as iroh reads a key
+/// ([`sdk::parse_server_key`]). Text that is not one is the SDK's
+/// `UnknownServer`, as when the SDK read the text itself.
+fn endpoint(key: &ServerKey) -> Result<sdk::EndpointKey, BackendError> {
+    sdk::parse_server_key(&key.0).map_err(backend_error)
+}
 
 /// Runs `call` on the SDK's runtime and maps its error. A task that
 /// panicked or was cancelled is an error too, never a hang.
@@ -584,7 +603,7 @@ impl Client for SdkClient {
                 ))
             })?;
             let client = self.client.clone();
-            let id = key.0.clone();
+            let id = endpoint(key)?;
             // The SDK lists an address-only server once it has connected:
             // connecting checks the key and learns the name and fingerprint.
             // Nothing is saved until the user has checked the fingerprint.
@@ -603,7 +622,7 @@ impl Client for SdkClient {
             let info =
                 on_runtime(&self.handle, async move { client.read_invite(&link).await }).await?;
             Ok(Invite {
-                key: ServerKey(info.endpoint_id),
+                key: ServerKey(info.endpoint_id.to_string()),
                 fingerprint: info.fingerprint,
                 name: info.name,
                 addresses: info.addrs.iter().map(SocketAddr::to_string).collect(),
@@ -641,7 +660,7 @@ impl Client for SdkClient {
             .await?;
             Ok(DomainLookup {
                 domain: found.domain,
-                key: ServerKey(found.endpoint_id),
+                key: ServerKey(found.endpoint_id.to_string()),
                 fingerprint: found.fingerprint,
                 pkarr: found.pkarr,
             })
@@ -670,7 +689,7 @@ impl Client for SdkClient {
         typed: &'a str,
     ) -> BoxFuture<'a, Result<InviteLookup, BackendError>> {
         Box::pin(async move {
-            let (client, id, typed) = (self.client.clone(), key.0.clone(), typed.to_owned());
+            let (client, id, typed) = (self.client.clone(), endpoint(key)?, typed.to_owned());
             // Hints only: one that is not an address is left out, as the
             // SDK leaves out a link's.
             let addrs = addresses.iter().filter_map(|a| a.parse().ok()).collect();
@@ -687,14 +706,14 @@ impl Client for SdkClient {
         key: &'a ServerKey,
     ) -> BoxFuture<'a, Result<LanServerInfo, BackendError>> {
         Box::pin(async move {
-            let (client, id) = (self.client.clone(), key.0.clone());
+            let (client, id) = (self.client.clone(), endpoint(key)?);
             let info = on_runtime(
                 &self.handle,
                 async move { client.lan_server_info(&id).await },
             )
             .await?;
             Ok(LanServerInfo {
-                key: ServerKey(info.endpoint_id),
+                key: ServerKey(info.endpoint_id.to_string()),
                 name: info.name,
                 fingerprint: info.fingerprint,
                 server_version: info.server_version,
@@ -713,7 +732,7 @@ impl Client for SdkClient {
         key: &'a ServerKey,
     ) -> BoxFuture<'a, Result<Reachability, BackendError>> {
         Box::pin(async move {
-            let (client, id) = (self.client.clone(), key.0.clone());
+            let (client, id) = (self.client.clone(), endpoint(key)?);
             on_runtime(&self.handle, async move { client.reachability(&id).await }).await
         })
     }
@@ -724,7 +743,7 @@ impl Client for SdkClient {
         relays: Option<bool>,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         Box::pin(async move {
-            let (client, id) = (self.client.clone(), key.0.clone());
+            let (client, id) = (self.client.clone(), endpoint(key)?);
             on_runtime(&self.handle, async move {
                 client.set_server_relays(&id, relays).await
             })
@@ -740,7 +759,7 @@ impl Client for SdkClient {
         relays: Vec<String>,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         Box::pin(async move {
-            let (client, id) = (self.client.clone(), key.0.clone());
+            let (client, id) = (self.client.clone(), endpoint(key)?);
             on_runtime(&self.handle, async move {
                 client.set_server_relay_urls(&id, relays).await
             })
@@ -793,7 +812,7 @@ impl Client for SdkClient {
 
     fn connect<'a>(&'a self, key: &'a ServerKey) -> BoxFuture<'a, Result<Server, BackendError>> {
         Box::pin(async move {
-            let (client, id) = (self.client.clone(), key.0.clone());
+            let (client, id) = (self.client.clone(), endpoint(key)?);
             on_runtime(&self.handle, async move { client.connect(&id).await })
                 .await
                 .map(server)
@@ -806,7 +825,7 @@ impl Client for SdkClient {
         verified: bool,
     ) -> BoxFuture<'a, Result<Server, BackendError>> {
         Box::pin(async move {
-            let (client, id) = (self.client.clone(), key.0.clone());
+            let (client, id) = (self.client.clone(), endpoint(key)?);
             let entry =
                 on_runtime(&self.handle, async move { client.pin(&id, verified).await }).await?;
             self.servers_changed.send_replace(());
@@ -820,7 +839,7 @@ impl Client for SdkClient {
         now: &'a ServerKey,
     ) -> BoxFuture<'a, Result<Server, BackendError>> {
         Box::pin(async move {
-            let (client, old, new) = (self.client.clone(), saved.0.clone(), now.0.clone());
+            let (client, old, new) = (self.client.clone(), endpoint(saved)?, endpoint(now)?);
             let entry = on_runtime(&self.handle, async move {
                 client.trust_new_identity(&old, &new).await
             })
@@ -837,7 +856,7 @@ impl Client for SdkClient {
 
     fn forget<'a>(&'a self, key: &'a ServerKey) -> BoxFuture<'a, Result<(), BackendError>> {
         Box::pin(async move {
-            let (client, id) = (self.client.clone(), key.0.clone());
+            let (client, id) = (self.client.clone(), endpoint(key)?);
             on_runtime(&self.handle, async move { client.forget(&id).await }).await?;
             self.sessions
                 .lock()
@@ -861,8 +880,9 @@ impl Client for SdkClient {
 
     fn connection_path(&self, key: &ServerKey) -> ConnectionPath {
         // A malformed id has no connection either.
-        self.client
-            .connection_path(&key.0)
+        endpoint(key)
+            .ok()
+            .and_then(|id| self.client.connection_path(&id).ok())
             .unwrap_or(ConnectionPath::Unknown)
     }
 
@@ -872,7 +892,7 @@ impl Client for SdkClient {
         username: &'a str,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         Box::pin(async move {
-            let (client, id, name) = (self.client.clone(), key.0.clone(), username.to_owned());
+            let (client, id, name) = (self.client.clone(), endpoint(key)?, username.to_owned());
             on_runtime(&self.handle, async move {
                 client.forget_profile(&id, &name).await
             })
@@ -887,7 +907,7 @@ impl Client for SdkClient {
 
     fn sign_out<'a>(&'a self, key: &'a ServerKey) -> BoxFuture<'a, Result<(), BackendError>> {
         Box::pin(async move {
-            let (client, id) = (self.client.clone(), key.0.clone());
+            let (client, id) = (self.client.clone(), endpoint(key)?);
             on_runtime(&self.handle, async move {
                 for session in client.profiles(&id).await? {
                     session.sign_out().await?;
@@ -914,7 +934,7 @@ impl Client for SdkClient {
     ) -> BoxFuture<'a, Result<Vec<Profile>, BackendError>> {
         Box::pin(async move {
             let client = self.client.clone();
-            let id = key.0.clone();
+            let id = endpoint(key)?;
             let (watching, passkeys) = on_runtime(&self.handle, async move {
                 let watching = client.whos_watching(&id).await?;
                 // "Remembered · passkey": the SDK's trusted profile does not
@@ -963,7 +983,7 @@ impl Client for SdkClient {
         Box::pin(async move {
             let client = self.client.clone();
             let (id, username, password) =
-                (key.0.clone(), username.to_owned(), password.to_owned());
+                (endpoint(key)?, username.to_owned(), password.to_owned());
             let session = on_runtime(&self.handle, async move {
                 client.sign_in(&id, &username, &password, remember).await
             })
@@ -978,7 +998,7 @@ impl Client for SdkClient {
         identity: spoolframe_protocol::portable::PortableUserId,
     ) -> BoxFuture<'a, Result<Profile, BackendError>> {
         Box::pin(async move {
-            let (client, id) = (self.client.clone(), key.0.clone());
+            let (client, id) = (self.client.clone(), endpoint(key)?);
             let session = on_runtime(&self.handle, async move {
                 client.sign_in_portable(&id, identity).await
             })
@@ -992,7 +1012,7 @@ impl Client for SdkClient {
         key: &'a ServerKey,
     ) -> BoxFuture<'a, Result<Vec<TrustedProfile>, BackendError>> {
         Box::pin(async move {
-            let (client, id) = (self.client.clone(), key.0.clone());
+            let (client, id) = (self.client.clone(), endpoint(key)?);
             on_runtime(
                 &self.handle,
                 async move { client.trusted_profiles(&id).await },
@@ -1007,7 +1027,11 @@ impl Client for SdkClient {
         user_id: &'a str,
     ) -> BoxFuture<'a, Result<Profile, BackendError>> {
         Box::pin(async move {
-            let (client, id, user) = (self.client.clone(), key.0.clone(), user_id.to_owned());
+            let (client, id, user) = (
+                self.client.clone(),
+                endpoint(key)?,
+                sdk::UserId::from(user_id),
+            );
             let session = on_runtime(&self.handle, async move {
                 client.resume_profile(&id, &user).await
             })
@@ -1024,7 +1048,7 @@ impl Client for SdkClient {
         Box::pin(async move {
             let (client, id, username) = (
                 self.client.clone(),
-                key.0.clone(),
+                endpoint(key)?,
                 username.map(str::to_owned),
             );
             on_runtime(&self.handle, async move {
@@ -1041,7 +1065,7 @@ impl Client for SdkClient {
         remember: bool,
     ) -> BoxFuture<'a, Result<Profile, BackendError>> {
         Box::pin(async move {
-            let (client, id) = (self.client.clone(), key.0.clone());
+            let (client, id) = (self.client.clone(), endpoint(key)?);
             let session = on_runtime(&self.handle, async move {
                 client.finish_passkey_sign_in(&id, signed, remember).await
             })
@@ -1056,7 +1080,7 @@ impl Client for SdkClient {
         remember: bool,
     ) -> BoxFuture<'a, Result<DeviceSignIn, BackendError>> {
         Box::pin(async move {
-            let (client, id) = (self.client.clone(), key.0.clone());
+            let (client, id) = (self.client.clone(), endpoint(key)?);
             let begun = on_runtime(&self.handle, async move {
                 client.begin_device_sign_in(&id, remember).await
             })
@@ -1117,7 +1141,7 @@ impl Client for SdkClient {
         }
         let sender = watch::Sender::new(0);
         let receiver = sender.subscribe();
-        match self.client.signed_out(&key.0) {
+        match endpoint(key).and_then(|id| self.client.signed_out(&id).map_err(backend_error)) {
             Ok(mut watch) => {
                 let forward = sender.clone();
                 self.handle.spawn(async move {
@@ -1139,7 +1163,7 @@ impl Client for SdkClient {
         }
         let sender = watch::Sender::new(ConnectionState::Closed);
         let receiver = sender.subscribe();
-        match self.client.state(&key.0) {
+        match endpoint(key).and_then(|id| self.client.state(&id).map_err(backend_error)) {
             Ok(mut watch) => {
                 let forward = sender.clone();
                 self.handle.spawn(async move {
@@ -1175,7 +1199,16 @@ impl Client for SdkClient {
     }
 
     fn set_download_profile(&self, server: &str, user_id: &str) {
-        self.client.downloads().set_profile(server, user_id);
+        // The server as a download names it, so always a key; text that
+        // is not one names no download, and is left out. Only its shape is
+        // read: nothing is dialled.
+        match server.parse::<sdk::EndpointKey>() {
+            Ok(server) => self
+                .client
+                .downloads()
+                .set_profile(&server, &sdk::UserId::from(user_id)),
+            Err(e) => tracing::warn!(error = %e, "not a server's key: no download profile set"),
+        }
     }
 
     fn download_profile_locked(&self) -> bool {
@@ -1298,7 +1331,8 @@ impl Client for SdkClient {
         username: &str,
     ) -> Arc<dyn crate::backend::ProfileStore> {
         Arc::new(SdkProfileStore {
-            store: self.client.profile_store(&server.0, username),
+            // The key as the app spells it, as before the SDK took a typed key.
+            store: self.client.profile_store_as_spelled(&server.0, username),
             handle: self.handle.clone(),
         })
     }
@@ -1690,7 +1724,7 @@ impl Session for SdkSession {
     }
 
     fn user_id(&self) -> String {
-        self.session.user().user_id.clone()
+        self.session.user().user_id.to_string()
     }
 
     fn password_change_required(&self) -> bool {
@@ -1729,7 +1763,7 @@ impl Session for SdkSession {
     }
 
     fn revoke_invite<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), BackendError>> {
-        let id = id.to_owned();
+        let id = sdk::InviteId::from(id);
         Box::pin(self.call("revoke_invite", move |s| async move {
             s.revoke_invite(&id).await
         }))
@@ -1854,7 +1888,7 @@ impl Session for SdkSession {
         id: &'a MediaId,
         download: &'a str,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
-        let (id, download) = (id.clone(), download.to_owned());
+        let (id, download) = (id.clone(), sdk::SubtitleDownloadId::from(download));
         Box::pin(self.call("remove_subtitle_download", move |s| async move {
             s.remove_subtitle_download(&id, &download).await
         }))
@@ -1867,7 +1901,7 @@ impl Session for SdkSession {
         offset: u32,
         limit: u32,
     ) -> BoxFuture<'a, Result<ShareCandidatePage, BackendError>> {
-        let (id, query) = (id.to_owned(), query.to_owned());
+        let (id, query) = (sdk::PlaylistId::from(id), query.to_owned());
         Box::pin(self.call("share_candidates", move |s| async move {
             s.share_candidates(&id, &query, offset, limit).await
         }))
@@ -1954,7 +1988,7 @@ impl Session for SdkSession {
         offset: u32,
         limit: u32,
     ) -> BoxFuture<'a, Result<PlaylistPage, BackendError>> {
-        let id = id.to_owned();
+        let id = sdk::PlaylistId::from(id);
         Box::pin(self.call("playlist", move |s| async move {
             s.playlist(&id, offset, limit).await
         }))
@@ -1977,7 +2011,7 @@ impl Session for SdkSession {
         id: &'a str,
         update: PlaylistUpdate,
     ) -> BoxFuture<'a, Result<PlaylistSummary, BackendError>> {
-        let id = id.to_owned();
+        let id = sdk::PlaylistId::from(id);
         Box::pin(self.call("update_playlist", move |s| async move {
             s.update_playlist(&id, update).await
         }))
@@ -1989,7 +2023,7 @@ impl Session for SdkSession {
         revision: u64,
         edits: Vec<PlaylistEdit>,
     ) -> BoxFuture<'a, Result<u64, BackendError>> {
-        let id = id.to_owned();
+        let id = sdk::PlaylistId::from(id);
         // The revision only, for now: the entries an add made (`added`)
         // are not used yet.
         Box::pin(self.call("edit_playlist", move |s| async move {
@@ -2000,7 +2034,7 @@ impl Session for SdkSession {
     }
 
     fn delete_playlist<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), BackendError>> {
-        let id = id.to_owned();
+        let id = sdk::PlaylistId::from(id);
         Box::pin(self.call("delete_playlist", move |s| async move {
             s.delete_playlist(&id).await
         }))
@@ -2011,7 +2045,7 @@ impl Session for SdkSession {
         id: &'a str,
         bytes: Vec<u8>,
     ) -> BoxFuture<'a, Result<ArtworkId, BackendError>> {
-        let id = id.to_owned();
+        let id = sdk::PlaylistId::from(id);
         Box::pin(self.call("set_playlist_art", move |s| async move {
             s.set_playlist_art(&id, bytes).await
         }))
@@ -2021,7 +2055,7 @@ impl Session for SdkSession {
         &'a self,
         id: &'a str,
     ) -> BoxFuture<'a, Result<PlaylistSummary, BackendError>> {
-        let id = id.to_owned();
+        let id = sdk::PlaylistId::from(id);
         Box::pin(self.call("remove_playlist_art", move |s| async move {
             s.remove_playlist_art(&id).await
         }))
@@ -2032,14 +2066,14 @@ impl Session for SdkSession {
         id: &'a str,
         position: u32,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
-        let id = id.to_owned();
+        let id = sdk::PlaylistId::from(id);
         Box::pin(self.call("pin_playlist", move |s| async move {
             s.pin_playlist(&id, position).await
         }))
     }
 
     fn unpin_playlist<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), BackendError>> {
-        let id = id.to_owned();
+        let id = sdk::PlaylistId::from(id);
         Box::pin(self.call("unpin_playlist", move |s| async move {
             s.unpin_playlist(&id).await
         }))
@@ -2057,7 +2091,7 @@ impl Session for SdkSession {
         from: Option<EntryId>,
         settings: PlaySettings,
     ) -> BoxFuture<'a, Result<Option<PlaylistNext>, BackendError>> {
-        let id = id.to_owned();
+        let id = sdk::PlaylistId::from(id);
         Box::pin(self.call("play_playlist", move |s| async move {
             s.play_playlist(&id, from, settings).await
         }))
@@ -2068,7 +2102,7 @@ impl Session for SdkSession {
         id: &'a str,
         after: EntryId,
     ) -> BoxFuture<'a, Result<Option<PlaylistNext>, BackendError>> {
-        let id = id.to_owned();
+        let id = sdk::PlaylistId::from(id);
         Box::pin(self.call("next_in_playlist", move |s| async move {
             s.next_in_playlist(&id, after).await
         }))
@@ -2079,7 +2113,7 @@ impl Session for SdkSession {
         id: &'a str,
         limit: u32,
     ) -> BoxFuture<'a, Result<Vec<PlaylistEntry>, BackendError>> {
-        let id = id.to_owned();
+        let id = sdk::PlaylistId::from(id);
         Box::pin(self.call("upcoming_in_playlist", move |s| async move {
             s.upcoming_in_playlist(&id, limit).await
         }))
@@ -2090,7 +2124,7 @@ impl Session for SdkSession {
         id: &'a str,
         settings: PlaySettings,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
-        let id = id.to_owned();
+        let id = sdk::PlaylistId::from(id);
         Box::pin(self.call("set_playlist_settings", move |s| async move {
             s.set_playlist_settings(&id, settings).await
         }))
@@ -2151,7 +2185,9 @@ impl Session for SdkSession {
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let (title, from) = (title.clone(), from.map(str::to_owned));
         Box::pin(self.call("set_play_from", move |s| async move {
-            s.set_play_from(&title, from.as_deref()).await
+            // Sent as the app holds it, as before the SDK took a typed id.
+            s.set_play_from(&title, from.as_deref().map(sdk::ServerRef::Text))
+                .await
         }))
     }
 
@@ -2200,14 +2236,14 @@ impl Session for SdkSession {
         id: &'a str,
         name: &'a str,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
-        let (id, name) = (id.to_owned(), name.to_owned());
+        let (id, name) = (spoolframe_protocol::CredentialId::from(id), name.to_owned());
         Box::pin(self.call("rename_passkey", move |s| async move {
             s.rename_passkey(&id, &name).await
         }))
     }
 
     fn remove_passkey<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), BackendError>> {
-        let id = id.to_owned();
+        let id = spoolframe_protocol::CredentialId::from(id);
         Box::pin(self.call("remove_passkey", move |s| async move {
             s.remove_passkey(&id).await
         }))
@@ -2224,7 +2260,9 @@ impl Session for SdkSession {
     ) -> BoxFuture<'a, Result<(), BackendError>> {
         let device = device.map(str::to_owned);
         Box::pin(self.call("set_pin_required", move |s| async move {
-            s.set_pin_required(device.as_deref(), required).await
+            // Sent as the app holds it, as before the SDK took a typed key.
+            s.set_pin_required(device.as_deref().map(sdk::DeviceRef::Text), required)
+                .await
         }))
     }
     fn lookup_device_sign_in<'a>(
@@ -2254,17 +2292,26 @@ impl Session for SdkSession {
         trusted: bool,
         auto_login: bool,
     ) -> BoxFuture<'a, Result<(), BackendError>> {
-        let device = device.map(str::to_owned);
-        Box::pin(self.call("set_device_trust", move |s| async move {
-            s.set_device_trust(device.as_deref(), trusted, auto_login)
-                .await
-        }))
+        Box::pin(async move {
+            let device = device
+                .map(|d| {
+                    d.parse::<sdk::EndpointKey>()
+                        .map_err(|e| BackendError::InvalidInput(format!("the device's key: {e}")))
+                })
+                .transpose()?;
+            self.call("set_device_trust", move |s| async move {
+                s.set_device_trust(device.as_ref(), trusted, auto_login)
+                    .await
+            })
+            .await
+        })
     }
 
     fn forget_device<'a>(&'a self, device: &'a str) -> BoxFuture<'a, Result<(), BackendError>> {
         let device = device.to_owned();
         Box::pin(self.call("forget_device", move |s| async move {
-            s.forget_device(&device).await
+            // Sent as the app holds it, as before the SDK took a typed key.
+            s.forget_device(sdk::DeviceRef::Text(&device)).await
         }))
     }
 
@@ -2484,13 +2531,13 @@ mod tests {
     fn a_changed_server_id_keeps_both_ids() {
         assert_eq!(
             backend_error(sdk::SdkError::ServerIdChanged {
-                endpoint_id: "k".into(),
+                endpoint_id: sdk::EndpointKey::from_bytes([0x44; 32]),
                 saved: "k7f3q2m4x9pq8z2a".into(),
-                now: "w4n8b2r6t3kq7x5m".into(),
+                now: sdk::ServerId::parse("w4n7b2r6t3kq7x5m").unwrap(),
             }),
             BackendError::ServerIdChanged {
                 saved: "k7f3q2m4x9pq8z2a".into(),
-                now: "w4n8b2r6t3kq7x5m".into(),
+                now: "w4n7b2r6t3kq7x5m".into(),
             }
         );
     }

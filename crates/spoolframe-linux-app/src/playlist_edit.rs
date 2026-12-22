@@ -195,7 +195,7 @@ pub fn cover(
     section.append(&label("COVER", &["picker-label"]));
     let row = gtk::Box::builder().spacing(14).build();
     row.append(&crate::playlists::picture(
-        &playlist.id,
+        playlist.id.as_str(),
         playlist.builtin,
         playlist.artwork.as_ref(),
         art,
@@ -312,7 +312,7 @@ pub fn panel(
 
     panel.append(&label("SHARING", &["picker-label"]));
     panel.append(&sharing_controls(&playlist.visibility, actions, admin));
-    let shared: Vec<String> = match &playlist.visibility {
+    let shared: Vec<spoolframe_protocol::UserId> = match &playlist.visibility {
         Visibility::Shared { with } => with.iter().map(|s| s.user_id.clone()).collect(),
         _ => Vec::new(),
     };
@@ -437,7 +437,7 @@ fn share_row(
     visibility: &Visibility,
     actions: &Rc<PageActions>,
 ) -> adw::ActionRow {
-    let (user, can_edit) = (share.user_id.as_str(), share.can_edit);
+    let (user, can_edit) = (&share.user_id, share.can_edit);
     let name = playlists::share_name(share).to_owned();
     let row = adw::ActionRow::builder().use_markup(false).build();
     row.set_title(&name);

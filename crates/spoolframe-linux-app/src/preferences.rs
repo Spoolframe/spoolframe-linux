@@ -994,7 +994,7 @@ pub fn by_server_line(downloads: &[LocalDownload], servers: &[Server]) -> String
     for download in downloads {
         let name = servers
             .iter()
-            .find(|s| s.key.0 == download.server)
+            .find(|s| s.key.0 == download.server.to_string())
             .map_or_else(|| "Another server".to_owned(), |s| s.name.clone());
         // What is on disk: all of a finished one, the part of the rest.
         let bytes = download.received;
@@ -1988,7 +1988,7 @@ mod tests {
         // Two films part way down from Cabin.
         let download = |key: &str, received| LocalDownload {
             key: key.into(),
-            server: cabin.key.0.clone(),
+            server: cabin.key.0.parse().expect("a key"),
             user_id: "andrey".into(),
             username: "andrey".into(),
             item: spoolframe_linux_core::mock::movie(key, "Alien"),

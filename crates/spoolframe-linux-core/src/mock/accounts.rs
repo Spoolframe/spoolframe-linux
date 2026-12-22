@@ -573,6 +573,12 @@ impl Session for MockAccount {
     }
 }
 
+/// A server's key as the SDK types it, for a test: any 32 bytes are
+/// one, and `byte` tells one test's servers apart.
+pub fn endpoint_key(byte: u8) -> spoolframe_protocol::EndpointKey {
+    spoolframe_protocol::EndpointKey::from_bytes([byte; 32])
+}
+
 /// The key of the server tests call Home Media.
 pub fn home() -> ServerKey {
     ServerKey("k5d2r8w1tqz7m3c0vnh4q7fa".into())
@@ -618,7 +624,7 @@ pub fn profile(username: &str, display_name: &str) -> Profile {
 pub fn local_download(key: &str, item: Item) -> LocalDownload {
     LocalDownload {
         key: key.into(),
-        server: "home".into(),
+        server: endpoint_key(0x11),
         user_id: "andrey".into(),
         username: "andrey".into(),
         item,

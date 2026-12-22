@@ -11,6 +11,7 @@ use adw::prelude::*;
 use gtk::glib;
 use spoolframe_linux_core::backend::{BackendError, ShareCandidate, ShareCandidatePage};
 use spoolframe_linux_core::playlists::{candidate_line, user_kind_badge};
+use spoolframe_protocol::UserId;
 
 /// A page of whom the playlist can be shared with, by a search from an
 /// offset, asked of the server off the main thread.
@@ -18,7 +19,7 @@ pub type People =
     Rc<dyn Fn(String, u32) -> tokio::task::JoinHandle<Result<ShareCandidatePage, BackendError>>>;
 
 /// Shares the playlist with a user id, read only or able to edit.
-pub type Pick = Rc<dyn Fn(String, bool)>;
+pub type Pick = Rc<dyn Fn(UserId, bool)>;
 
 /// The picker's state: what is shown for which search, so an answer for
 /// an older search is dropped.
@@ -31,7 +32,7 @@ struct Picker {
     shown: Cell<u32>,
     asked: Cell<u64>,
     /// Those it is shared with already, listed but not picked again.
-    shared: Vec<String>,
+    shared: Vec<UserId>,
     can_edit: gtk::Switch,
     pick: Pick,
     dialog: glib::WeakRef<adw::Dialog>,
@@ -39,7 +40,7 @@ struct Picker {
 
 /// Opens the picker over `parent`. `shared` are the user ids it is shared
 /// with now.
-pub fn present(parent: &impl IsA<gtk::Widget>, people: People, shared: Vec<String>, pick: Pick) {
+pub fn present(parent: &impl IsA<gtk::Widget>, people: People, shared: Vec<UserId>, pick: Pick) {
     let dialog = adw::Dialog::builder()
         .title("Share with someone")
         .content_width(440)

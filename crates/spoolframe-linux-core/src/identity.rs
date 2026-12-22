@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use spoolframe_client_sdk::portable::IssuedCredential;
 use spoolframe_client_sdk::{
     IdentityRecord, KeyAssertion, Portable, PortableIdentity, RelayAnswer, RelayOffer,
-    RelayPairing, RootKey, RootSigner, SdkError, SecurityKey,
+    RelayPairing, RootKey, RootSigner, SdkError, SecurityKey, parse_server_key,
 };
 use spoolframe_protocol::portable::{DevicePublicKey, HANDLE_LEN, PortableUserId};
 
@@ -459,7 +459,10 @@ impl Identities {
         key: &dyn SecurityKey,
         name: &str,
     ) -> Result<PortableUserId, SdkError> {
-        let id = self.client()?.recover_with_key(server, key, name).await?;
+        let id = self
+            .client()?
+            .recover_with_key(&parse_server_key(server)?, key, name)
+            .await?;
         self.pair_self(id, key).await?;
         Ok(id)
     }
@@ -477,7 +480,9 @@ impl Identities {
 
     /// The device side of pairing by code: a request held on `server`.
     pub async fn offer_pairing(&self, server: &str, name: &str) -> Result<RelayPairing, SdkError> {
-        self.client()?.offer_relay_pairing(server, name).await
+        self.client()?
+            .offer_relay_pairing(&parse_server_key(server)?, name)
+            .await
     }
 
     pub async fn collect_pairing(
@@ -498,7 +503,9 @@ impl Identities {
 
     /// The key side: the request a device holds on `server` under `code`.
     pub async fn fetch_pairing(&self, server: &str, code: &str) -> Result<RelayOffer, SdkError> {
-        self.client()?.fetch_relay_pairing(server, code).await
+        self.client()?
+            .fetch_relay_pairing(&parse_server_key(server)?, code)
+            .await
     }
 
     /// The key side, not knowing which server the device used: asks each
@@ -734,7 +741,10 @@ mod tests {
         let RootKey::SecurityKey { credential_id, .. } = &view.keys[0].root else {
             panic!("not a key root");
         };
-        assert_eq!(*held.lock().unwrap(), std::slice::from_ref(credential_id));
+        assert_eq!(
+            *held.lock().unwrap(),
+            vec![credential_id.as_bytes().to_vec()]
+        );
     }
 
     #[test]
@@ -783,7 +793,7 @@ mod tests {
         spoolframe_client_sdk::GuestPairing {
             id: PortableUserId::from_bytes([7; 32]).unwrap(),
             server: server.map(|name| spoolframe_client_sdk::GuestServer {
-                endpoint_id: "ab".repeat(32),
+                endpoint_id: "ab".repeat(32).parse().unwrap(),
                 name: name.to_owned(),
             }),
             paired_at,

@@ -484,7 +484,15 @@ impl InviteDialog {
                 });
                 match typed {
                     Some((server, code)) => {
-                        let link = invites::code_link(server, &code);
+                        let link = match invites::code_link(server, &code) {
+                            Ok(link) => link,
+                            Err(e) => {
+                                this.link_error
+                                    .set_label(&crate::app::sentence(&e.to_string()));
+                                this.link_error.set_visible(true);
+                                return;
+                            }
+                        };
                         {
                             let mut state = this.state.borrow_mut();
                             state.link = link.clone();
@@ -1259,7 +1267,7 @@ mod tests {
     /// An invite link to Cabin with `code`.
     fn cabin_link(code: &str) -> String {
         spoolframe_protocol::invite::Invite {
-            server: cabin_key().0,
+            server: cabin_key().0.parse().expect("a key"),
             name: Some("Cabin".into()),
             addrs: vec!["203.0.113.24:41641".parse().expect("an address")],
             relays: vec!["https://relay.cabin.example".into()],

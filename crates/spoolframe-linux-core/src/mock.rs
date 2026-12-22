@@ -48,7 +48,7 @@ impl MockSession {
         self.playlists
             .lock()
             .unwrap()
-            .insert(page.playlist.id.clone(), page);
+            .insert(page.playlist.id.to_string(), page);
         self
     }
 

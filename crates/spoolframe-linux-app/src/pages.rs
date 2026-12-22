@@ -1443,7 +1443,7 @@ fn playlist_tab(
     let content = gtk::Box::builder().spacing(6).build();
     match (&playlist.artwork, art) {
         (Some(_), Some(art)) => content.append(&crate::playlists::picture(
-            &playlist.id,
+            playlist.id.as_str(),
             playlist.builtin,
             playlist.artwork.as_ref(),
             Some(art),
@@ -1458,7 +1458,7 @@ fn playlist_tab(
         .css_classes(["season-tab", "playlist-tab"])
         .build();
     if let Some(open) = open {
-        let (open, id) = (open.clone(), playlist.id.clone());
+        let (open, id) = (open.clone(), playlist.id.to_string());
         tab.connect_clicked(move |_| open(id.clone()));
     }
     tab

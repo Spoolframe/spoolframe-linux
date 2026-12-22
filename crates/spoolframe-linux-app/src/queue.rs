@@ -18,7 +18,7 @@ pub fn play_source(
     queue: &mut Queue,
     playlist: Option<String>,
 ) -> Option<spoolframe_client_sdk::PlaySource> {
-    queue.set_context_playlist(playlist);
+    queue.set_context_playlist(playlist.map(Into::into));
     queue.current_source()
 }
 

@@ -193,7 +193,7 @@ fn play_from(notes: &ItemNotes<'_>) -> gtk::Box {
         row.add_prefix(&dot(choice.server.as_ref()));
         let (pick, from) = (
             notes.pick.clone(),
-            choice.server.as_ref().map(|s| s.server_id.clone()),
+            choice.server.as_ref().map(|s| s.server_id.to_string()),
         );
         check.connect_toggled(move |check| {
             if check.is_active() {
@@ -210,13 +210,16 @@ fn play_from(notes: &ItemNotes<'_>) -> gtk::Box {
 mod tests {
     use std::cell::RefCell;
 
-    use spoolframe_types::{MediaId, MediaKind, Namespace};
+    use spoolframe_types::{MediaId, MediaKind, Namespace, ServerId};
 
     use super::*;
 
+    /// Bob's Media's server id.
+    const BOB: &str = "bobbobbobbobbobb";
+
     fn server(online: bool) -> LibraryServer {
         LibraryServer {
-            server_id: "bob".into(),
+            server_id: ServerId::parse(BOB).expect("a server id"),
             name: "Bob’s Media".into(),
             online,
         }
@@ -225,7 +228,7 @@ mod tests {
     fn heat(on_bobs: bool) -> MediaId {
         let own = MediaId::new(Namespace::Plex, MediaKind::Movie, "3").unwrap();
         match on_bobs {
-            true => MediaId::federated("bob", &own).unwrap(),
+            true => MediaId::federated(&ServerId::parse(BOB).expect("a server id"), &own),
             false => own,
         }
     }
@@ -283,7 +286,7 @@ mod tests {
             .and_downcast::<gtk::CheckButton>()
             .unwrap();
         check.set_active(true);
-        assert_eq!(*picked.borrow(), [Some("bob".to_owned())]);
+        assert_eq!(*picked.borrow(), [Some(BOB.to_owned())]);
     }
 
     #[test]

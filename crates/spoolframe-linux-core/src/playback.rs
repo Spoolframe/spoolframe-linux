@@ -7,6 +7,7 @@ use spoolframe_client_sdk::{
     PlaybackShare, RemoteMode, Replan, SdkError, Subtitle, SubtitleTimingEvent,
 };
 use spoolframe_client_sdk::{Edited, PlaylistCursor, PlaylistSource};
+use spoolframe_client_sdk::{EndpointKey, PlaylistId};
 use spoolframe_protocol::playlists::{
     EntryId, PlaySettings, PlaylistEdit, PlaylistEntry, PlaylistNext, PlaylistPage,
 };
@@ -138,7 +139,7 @@ impl PlaybackBackend for Adapter {
     fn shares(&self) -> Option<broadcast::Receiver<PlaybackShare>> {
         None
     }
-    fn subtitle_timings(&self) -> Option<(String, broadcast::Receiver<SubtitleTimingEvent>)> {
+    fn subtitle_timings(&self) -> Option<(EndpointKey, broadcast::Receiver<SubtitleTimingEvent>)> {
         None
     }
     fn route(&self) -> Option<RemoteMode> {
@@ -170,7 +171,7 @@ pub async fn follow_playlist(
     let source = Arc::new(Playlists { session });
     Ok(PlaylistCursor::playing(
         source,
-        id,
+        &PlaylistId::from(id),
         playing.into(),
         settings,
     ))
@@ -183,33 +184,48 @@ struct Playlists {
 
 #[async_trait]
 impl PlaylistSource for Playlists {
-    async fn page(&self, id: &str, offset: u32, limit: u32) -> Result<PlaylistPage, SdkError> {
-        let page = self.session.playlist(id, offset, limit).await;
+    async fn page(
+        &self,
+        id: &PlaylistId,
+        offset: u32,
+        limit: u32,
+    ) -> Result<PlaylistPage, SdkError> {
+        let page = self.session.playlist(id.as_str(), offset, limit).await;
         page.map_err(playlist_error)
     }
 
     async fn play(
         &self,
-        id: &str,
+        id: &PlaylistId,
         from: Option<EntryId>,
         settings: PlaySettings,
     ) -> Result<Option<PlaylistNext>, SdkError> {
-        let next = self.session.play_playlist(id, from, settings).await;
+        let next = self
+            .session
+            .play_playlist(id.as_str(), from, settings)
+            .await;
         next.map_err(playlist_error)
     }
 
-    async fn next_after(&self, id: &str, after: EntryId) -> Result<Option<PlaylistNext>, SdkError> {
-        let next = self.session.next_in_playlist(id, after).await;
+    async fn next_after(
+        &self,
+        id: &PlaylistId,
+        after: EntryId,
+    ) -> Result<Option<PlaylistNext>, SdkError> {
+        let next = self.session.next_in_playlist(id.as_str(), after).await;
         next.map_err(playlist_error)
     }
 
-    async fn upcoming(&self, id: &str, limit: u32) -> Result<Vec<PlaylistEntry>, SdkError> {
-        let upcoming = self.session.upcoming_in_playlist(id, limit).await;
+    async fn upcoming(&self, id: &PlaylistId, limit: u32) -> Result<Vec<PlaylistEntry>, SdkError> {
+        let upcoming = self.session.upcoming_in_playlist(id.as_str(), limit).await;
         upcoming.map_err(playlist_error)
     }
 
-    async fn save_settings(&self, id: &str, settings: PlaySettings) -> Result<(), SdkError> {
-        let saved = self.session.set_playlist_settings(id, settings).await;
+    async fn save_settings(&self, id: &PlaylistId, settings: PlaySettings) -> Result<(), SdkError> {
+        let saved = self
+            .session
+            .set_playlist_settings(id.as_str(), settings)
+            .await;
         saved.map_err(playlist_error)
     }
 
@@ -217,11 +233,14 @@ impl PlaylistSource for Playlists {
     /// made are read again by whoever needs them.
     async fn edit(
         &self,
-        id: &str,
+        id: &PlaylistId,
         revision: u64,
         edits: Vec<PlaylistEdit>,
     ) -> Result<Edited, SdkError> {
-        let revision = self.session.edit_playlist(id, revision, edits).await;
+        let revision = self
+            .session
+            .edit_playlist(id.as_str(), revision, edits)
+            .await;
         Ok(Edited {
             revision: revision.map_err(playlist_error)?,
             added: None,

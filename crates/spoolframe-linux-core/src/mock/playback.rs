@@ -430,12 +430,14 @@ impl MockPlayback {
                 size: 0,
                 epoch,
                 wan: None,
+                seen_path: None,
             },
             false => PlaybackChange {
                 plan: self.direct(item, selection),
                 size: self.media_size()?,
                 epoch,
                 wan: None,
+                seen_path: None,
             },
         })
     }
@@ -613,7 +615,7 @@ impl Session for MockPlayback {
             let item = self.item(id)?;
             let size = self.media_size()?;
             let effective = selection.unwrap_or_default();
-            let handle = PlaybackHandle(format!(
+            let handle = PlaybackHandle::from(format!(
                 "mock-{}",
                 self.next_handle.fetch_add(1, Ordering::Relaxed)
             ));
@@ -645,6 +647,7 @@ impl Session for MockPlayback {
                 duration: length_of(item),
                 // A server older than 0.17.1 gives no verdict.
                 wan: None,
+                seen_path: None,
             })
         })
     }
@@ -1052,7 +1055,7 @@ impl Client for MockDownloads {
 pub fn download(key: &str, item: Item, path: PathBuf) -> LocalDownload {
     LocalDownload {
         key: key.into(),
-        server: "mock".into(),
+        server: crate::mock::accounts::endpoint_key(0x22),
         user_id: "andrey".into(),
         username: "andrey".into(),
         tracks: tracks_of(&item),

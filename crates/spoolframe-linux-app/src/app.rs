@@ -2128,7 +2128,7 @@ impl Component for App {
                 // Shown at once; the server's list follows.
                 let position = list.new_pin_position();
                 if pin {
-                    playlist_rules::with_pin_at(&mut list.playlists, &id, position);
+                    playlist_rules::with_pin_at(&mut list.playlists, &id.as_str().into(), position);
                 } else if let Some(playlist) = list.playlists.iter_mut().find(|p| p.id == id) {
                     playlist.pinned = None;
                 }
@@ -2150,7 +2150,7 @@ impl Component for App {
                 else {
                     return;
                 };
-                playlist_rules::with_pin_at(&mut list.playlists, &id, position);
+                playlist_rules::with_pin_at(&mut list.playlists, &id.as_str().into(), position);
                 self.fill_sidebar(widgets);
                 self.command(&sender, async move {
                     Loaded::PinChanged(session.pin_playlist(&id, position).await)
@@ -2274,7 +2274,7 @@ impl Component for App {
                 let ours = self
                     .server
                     .as_ref()
-                    .is_some_and(|s| s.key.0 == event.server);
+                    .is_some_and(|s| s.key.0 == event.server.to_string());
                 if let (true, Some(playback)) = (ours, &self.playback) {
                     playback.timing_changed(&event.id, event.track, event.timing);
                 }
@@ -2498,12 +2498,12 @@ impl Component for App {
             Msg::PlaylistChanged(event) => {
                 let Some(server) = &self.server else { return };
                 // The playlist playing: what comes up in it may have moved.
-                if event.server == server.key.0
+                if event.server.to_string() == server.key.0
                     && let spoolframe_linux_core::backend::PlaylistChange::Changed { id, .. } =
                         &event.change
                     && let Some(playback) = &self.playback
                 {
-                    playback.playlist_changed(id);
+                    playback.playlist_changed(id.as_str());
                 }
                 let shown = self.shown_playlist_id(widgets);
                 let refresh = playlist_rules::refresh_for(&event, &server.key.0, shown.as_deref());
@@ -3896,8 +3896,10 @@ impl Component for App {
                 self.load_playlists(&sender);
                 match item {
                     // Made from an item's "Add to playlist": it goes in.
-                    Some(item) => sender.input(Msg::AddItemTo(made.id, made.name, item)),
-                    None => self.open_playlist(made.id, PlaylistPlace::Library, widgets, &sender),
+                    Some(item) => sender.input(Msg::AddItemTo(made.id.into(), made.name, item)),
+                    None => {
+                        self.open_playlist(made.id.into(), PlaylistPlace::Library, widgets, &sender)
+                    }
                 }
             }
             Loaded::PlaylistCreated(Err(e), _) => toast(widgets, &e),
@@ -4469,7 +4471,9 @@ impl App {
             use tokio::sync::broadcast::error::RecvError;
             loop {
                 match events.recv().await {
-                    Ok(event) => sender.input(Msg::WatchedElsewhere(Some(event.server))),
+                    Ok(event) => {
+                        sender.input(Msg::WatchedElsewhere(Some(event.server.to_string())))
+                    }
                     Err(RecvError::Lagged(_)) => sender.input(Msg::WatchedElsewhere(None)),
                     Err(RecvError::Closed) => break,
                 }
@@ -4491,7 +4495,7 @@ impl App {
             }
         });
         let mut events = self.client.download_events();
-        let sender = sender.clone();
+        let (sender, client) = (sender.clone(), self.client.clone());
         glib::spawn_future_local(async move {
             use tokio::sync::broadcast::error::RecvError;
             loop {
@@ -4501,6 +4505,23 @@ impl App {
                     }
                     Ok(DownloadEvent::Removed { key }) => {
                         sender.input(Msg::LocalDownloadRemoved(key))
+                    }
+                    // Found damaged and being downloaded again: as a
+                    // change of that download, read as it is now.
+                    Ok(DownloadEvent::Damaged { key }) => {
+                        let client = client.clone();
+                        let read = relm4::spawn(async move { client.download(&key).await });
+                        match read.await {
+                            Ok(Ok(download)) => {
+                                sender.input(Msg::LocalDownloadChanged(Box::new(download)))
+                            }
+                            Ok(Err(e)) => {
+                                tracing::warn!(error = %e, "a damaged download cannot be read")
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "a damaged download's read failed")
+                            }
+                        }
                     }
                     // Music is not downloaded here; watch state synced from
                     // here shows at the pages' next read.
@@ -4868,7 +4889,7 @@ impl App {
             Rc::new(move |from| {
                 let Some(choice) = choices
                     .iter()
-                    .find(|c| c.server.as_ref().map(|s| &s.server_id) == from.as_ref())
+                    .find(|c| c.server.as_ref().map(|s| s.server_id.as_str()) == from.as_deref())
                 else {
                     return;
                 };
@@ -6027,9 +6048,8 @@ fn refresh_for(key: &CatalogKey, shown: &Shown) -> Option<Refresh> {
             .is_some_and(|reads| reads.contains(id))
             .then_some(Refresh::Item),
         CatalogKey::Playlists => Some(Refresh::Playlists),
-        CatalogKey::Playlist { id, .. } => {
-            (shown.playlist.as_ref() == Some(id)).then(|| Refresh::Playlist(id.clone()))
-        }
+        CatalogKey::Playlist { id, .. } => (shown.playlist.as_deref() == Some(id.as_str()))
+            .then(|| Refresh::Playlist(id.to_string())),
         // Any scope's: the page reads its own scope's again, and is made
         // again only if they differ from what it shows.
         CatalogKey::FilterValues { library, .. } => {
@@ -6184,6 +6204,12 @@ fn connection_text(name: &str, state: &ConnectionState) -> (String, Option<Strin
             Some(format!(
                 "Lost the connection to {name}; reconnecting (attempt {attempt})…"
             )),
+        ),
+        // The server said it is going down: a restart (an update, say),
+        // not a fault, and nothing for the viewer to do.
+        ConnectionState::ServerRestarting { .. } => (
+            "restarting…".to_owned(),
+            Some(format!("{name} is restarting…")),
         ),
         ConnectionState::Closed => (
             "offline".to_owned(),
@@ -6854,7 +6880,9 @@ fn profile_action(
             None => ProfileAction::Nothing,
         };
     };
-    if shown.is_some_and(|(server, user)| event.is_of(server, user)) {
+    if shown.is_some_and(|(server, user)| {
+        event.server.to_string() == server && event.change.user() == user
+    }) {
         match event.change {
             ProfileChange::Removed { .. } | ProfileChange::SessionEnded { .. } => {
                 return ProfileAction::Leave;
@@ -6866,7 +6894,7 @@ fn profile_action(
             } => {}
         }
     }
-    if listed == Some(event.server.as_str()) {
+    if listed == Some(event.server.to_string().as_str()) {
         ProfileAction::ListProfiles
     } else {
         ProfileAction::Nothing
@@ -6975,18 +7003,22 @@ fn server_error(
 mod tests {
     use super::*;
 
+    /// Two servers' keys, as the SDK writes them.
+    const S1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const S2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
     fn profile_event(server: &str, change: ProfileChange) -> ProfileEvent {
         ProfileEvent {
-            server: server.into(),
+            server: server.parse().expect("a key"),
             change,
         }
     }
 
     #[test]
     fn the_profile_in_use_removed_leaves_it() {
-        let removed = profile_event("s1", ProfileChange::Removed { user: "u1".into() });
+        let removed = profile_event(S1, ProfileChange::Removed { user: "u1".into() });
         assert_eq!(
-            profile_action(Some(&removed), Some(("s1", "u1")), None),
+            profile_action(Some(&removed), Some((S1, "u1")), None),
             ProfileAction::Leave
         );
     }
@@ -6994,14 +7026,14 @@ mod tests {
     #[test]
     fn the_profile_in_use_s_session_ended_leaves_it() {
         let ended = profile_event(
-            "s1",
+            S1,
             ProfileChange::SessionEnded {
                 user: "u1".into(),
                 reason: spoolframe_linux_core::backend::SessionEndReason::SignedOut,
             },
         );
         assert_eq!(
-            profile_action(Some(&ended), Some(("s1", "u1")), None),
+            profile_action(Some(&ended), Some((S1, "u1")), None),
             ProfileAction::Leave
         );
     }
@@ -7009,14 +7041,14 @@ mod tests {
     #[test]
     fn a_pin_set_on_the_profile_in_use_locks_it() {
         let set = profile_event(
-            "s1",
+            S1,
             ProfileChange::PinChanged {
                 user: "u1".into(),
                 required: true,
             },
         );
         assert_eq!(
-            profile_action(Some(&set), Some(("s1", "u1")), None),
+            profile_action(Some(&set), Some((S1, "u1")), None),
             ProfileAction::Lock
         );
     }
@@ -7024,14 +7056,14 @@ mod tests {
     #[test]
     fn a_pin_cleared_on_the_profile_in_use_asks_nothing_of_it() {
         let cleared = profile_event(
-            "s1",
+            S1,
             ProfileChange::PinChanged {
                 user: "u1".into(),
                 required: false,
             },
         );
         assert_eq!(
-            profile_action(Some(&cleared), Some(("s1", "u1")), None),
+            profile_action(Some(&cleared), Some((S1, "u1")), None),
             ProfileAction::Nothing
         );
     }
@@ -7039,38 +7071,38 @@ mod tests {
     #[test]
     fn a_new_password_needed_in_use_asks_for_it() {
         let needed = profile_event(
-            "s1",
+            S1,
             ProfileChange::PasswordChangeRequired { user: "u1".into() },
         );
         assert_eq!(
-            profile_action(Some(&needed), Some(("s1", "u1")), None),
+            profile_action(Some(&needed), Some((S1, "u1")), None),
             ProfileAction::ChangePassword
         );
     }
 
     #[test]
     fn another_user_s_change_lists_who_s_watching_again() {
-        let removed = profile_event("s1", ProfileChange::Removed { user: "u2".into() });
+        let removed = profile_event(S1, ProfileChange::Removed { user: "u2".into() });
         assert_eq!(
-            profile_action(Some(&removed), Some(("s1", "u1")), Some("s1")),
+            profile_action(Some(&removed), Some((S1, "u1")), Some(S1)),
             ProfileAction::ListProfiles
         );
     }
 
     #[test]
     fn the_same_user_id_on_another_server_is_not_the_profile_in_use() {
-        let removed = profile_event("s2", ProfileChange::Removed { user: "u1".into() });
+        let removed = profile_event(S2, ProfileChange::Removed { user: "u1".into() });
         assert_eq!(
-            profile_action(Some(&removed), Some(("s1", "u1")), None),
+            profile_action(Some(&removed), Some((S1, "u1")), None),
             ProfileAction::Nothing
         );
     }
 
     #[test]
     fn another_server_s_change_leaves_who_s_watching_as_it_is() {
-        let removed = profile_event("s2", ProfileChange::Removed { user: "u2".into() });
+        let removed = profile_event(S2, ProfileChange::Removed { user: "u2".into() });
         assert_eq!(
-            profile_action(Some(&removed), None, Some("s1")),
+            profile_action(Some(&removed), None, Some(S1)),
             ProfileAction::Nothing
         );
     }
@@ -7078,7 +7110,7 @@ mod tests {
     #[test]
     fn missed_changes_list_who_s_watching_again() {
         assert_eq!(
-            profile_action(None, None, Some("s1")),
+            profile_action(None, None, Some(S1)),
             ProfileAction::ListProfiles
         );
     }
@@ -7137,6 +7169,21 @@ mod tests {
         );
     }
 
+    /// A server that said it is going down is restarting, not lost.
+    #[test]
+    fn a_restarting_server_is_said_to_be_restarting() {
+        assert_eq!(
+            connection_text(
+                "Home Media",
+                &ConnectionState::ServerRestarting { attempt: 2 }
+            ),
+            (
+                "restarting…".to_owned(),
+                Some("Home Media is restarting…".to_owned())
+            )
+        );
+    }
+
     /// A server that only refused this app's revision may be either side.
     #[test]
     fn a_server_that_refused_our_revision_could_be_either_side() {
@@ -7187,7 +7234,7 @@ mod tests {
     fn an_opened_invite_link_comes_through_gio_unchanged() {
         use spoolframe_protocol::invite::{Invite, InviteLinkKind};
         let link = Invite {
-            server: "c4b1".repeat(16),
+            server: "c4b1".repeat(16).parse().expect("a key"),
             name: Some("Home Media".into()),
             addrs: vec!["203.0.113.24:41641".parse().unwrap()],
             relays: vec!["https://relay.home.example".into()],

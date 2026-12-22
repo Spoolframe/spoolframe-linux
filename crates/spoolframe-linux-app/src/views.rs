@@ -1637,12 +1637,13 @@ mod tests {
             shows: Default::default(),
         };
         let plex = spoolframe_types::LibraryId::new(Namespace::Plex, "1").unwrap();
+        let bob = spoolframe_types::ServerId::parse("bobbobbobbobbobb").unwrap();
         cards.servers.learn(&[spoolframe_types::Library {
-            id: spoolframe_types::LibraryId::federated("bob", &plex).unwrap(),
+            id: spoolframe_types::LibraryId::federated(&bob, &plex),
             title: "Movies".into(),
             kind: spoolframe_types::LibraryKind::Movies,
             server: Some(spoolframe_linux_core::backend::LibraryServer {
-                server_id: "bob".into(),
+                server_id: bob.clone(),
                 name: "Bob's Media".into(),
                 online: true,
             }),
@@ -1651,7 +1652,7 @@ mod tests {
         let Item::Movie(mut film) = spoolframe_linux_core::mock::movie("12", "Fargo") else {
             unreachable!("a movie");
         };
-        film.id = MediaId::federated("bob", &id(MediaKind::Movie, "12")).unwrap();
+        film.id = MediaId::federated(&bob, &id(MediaKind::Movie, "12"));
         let item = Item::Movie(film);
         assert!(has_class(&grid_card(&item, &cards, true), "server-badge"));
         assert!(!has_class(&grid_card(&item, &cards, false), "server-badge"));
