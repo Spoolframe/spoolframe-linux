@@ -1457,7 +1457,8 @@ impl Session for SdkSession {
         let id = id.clone();
         Box::pin(self.call("item", move |s| async move {
             let detail = s.item(&id).await?;
-            Ok((detail.item, detail.children))
+            // An album plays in the order its page shows.
+            Ok((detail.item, crate::discs::in_order(detail.children)))
         }))
     }
 
@@ -1481,7 +1482,7 @@ impl Session for SdkSession {
             let detail = s.item(&id).await?;
             Ok(ItemDetail {
                 item: detail.item,
-                children: detail.children,
+                children: crate::discs::in_order(detail.children),
                 playlists: detail.playlists,
                 liked: detail.liked,
                 liked_children: detail.liked_children,

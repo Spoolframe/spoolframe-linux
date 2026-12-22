@@ -11,6 +11,9 @@ Older servers keep working.
   **Try Again** after an error also starts from where it stopped.
   While a 0.22 server restarts, the app says that it is restarting,
   not that the connection was lost.
+- **Albums of several discs** show each disc under its own heading, and
+  play in that order. Until now their tracks were one list whose numbers
+  started again with nothing to say why.
 - **Scrubbing:** the frames over the seek bar show again. Since 0.6.2
   the app asked for them in a way that never reached the server.
 

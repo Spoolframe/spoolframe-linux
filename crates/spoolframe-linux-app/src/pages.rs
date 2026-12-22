@@ -1918,7 +1918,9 @@ pub fn artist(
 
 /// An album: the cover and facts on the left, the tracks on the right.
 /// Play and Shuffle play the whole album; a track plays the album from
-/// it. "⋯" on the album or a track puts it in the play queue.
+/// it. "⋯" on the album or a track puts it in the play queue. An album of
+/// several discs has each under its heading; `tracks` come in that order
+/// ([`spoolframe_linux_core::discs`]), so what plays follows the page.
 pub fn album(
     album: &Album,
     artist: &str,
@@ -2084,6 +2086,9 @@ pub fn album(
         .valign(gtk::Align::Start)
         .css_classes(["track-list"])
         .build();
+    let discs = spoolframe_linux_core::discs::headings(tracks);
+    // The rows a disc begins at, with its heading.
+    let mut begins: Vec<(adw::ActionRow, String)> = Vec::new();
     // Each track's row and number, to mark the one playing.
     let mut marked: Vec<(MediaId, adw::ActionRow, gtk::Label, String)> = Vec::new();
     let now = std::time::SystemTime::now();
@@ -2128,7 +2133,16 @@ pub fn album(
         let (play, tracks) = (play.clone(), tracks.to_vec());
         row.connect_activated(move |_| play(tracks.clone(), index, false));
         list.append(&row);
+        if let Some((_, heading)) = discs.iter().find(|(first, _)| *first == index) {
+            begins.push((row, heading.clone()));
+        }
     }
+    // Headers, not rows: nothing to activate or to focus between tracks.
+    list.set_header_func(move |row, _| {
+        let heading = begins.iter().find(|(first, _)| first == row);
+        let header = heading.map(|(_, text)| label(text, &["disc-heading"]));
+        row.set_header(header.as_ref());
+    });
     // The track playing is on the surface, its title in the accent and ▶
     // for its number, as it changes, for as long as the page is open.
     let weak = list.downgrade();
@@ -2728,5 +2742,81 @@ mod tests {
             .map(|r| r.title().to_string())
             .collect();
         assert_eq!(titles, ["1. Episode 1", "2. Episode 1"]);
+    }
+
+    /// Two discs numbered from 1 each: the page puts a heading over each,
+    /// and a track of the second plays the album from its place in it.
+    #[test]
+    #[ignore = "needs a display; run on its own"]
+    fn an_album_of_two_discs_heads_each_and_plays_in_that_order() {
+        gtk::init().unwrap();
+        adw::init().unwrap();
+        let tracks: Vec<Item> = [(1, 1), (1, 2), (2, 1), (2, 2)]
+            .into_iter()
+            .map(|(disc, number)| {
+                let title = format!("Song {disc}-{number}");
+                let mut item = spoolframe_linux_core::mock::track(&title, &title);
+                if let Item::Track(t) = &mut item {
+                    (t.disc, t.track) = (Some(disc), Some(number));
+                    t.duration = Some(Duration::from_secs(200));
+                }
+                item
+            })
+            .collect();
+        let Item::Track(first) = &tracks[0] else {
+            unreachable!("a track");
+        };
+        let Item::Album(shown) = views::album_of(first) else {
+            unreachable!("an album");
+        };
+        let played: Rc<RefCell<Vec<(MediaId, usize)>>> = Rc::default();
+        let actions = AlbumActions {
+            play: {
+                let played = played.clone();
+                Rc::new(move |items, index, _| {
+                    played.borrow_mut().push((items[index].id().clone(), index));
+                })
+            },
+            enqueue: Rc::new(|_, _| {}),
+        };
+        let (_playing, now) = tokio::sync::watch::channel(Some(tracks[2].id().clone()));
+        let body = album(&shown, "Artist", &tracks, actions, now, None, &test_cards());
+        let window = gtk::Window::builder()
+            .child(&body)
+            .default_width(900)
+            .default_height(500)
+            .build();
+        let css = gtk::CssProvider::new();
+        css.load_from_string(include_str!("style.css"));
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().unwrap(),
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        window.present();
+        let until = std::time::Instant::now() + Duration::from_secs(1);
+        while std::time::Instant::now() < until {
+            gtk::glib::MainContext::default().iteration(false);
+        }
+        let list = body
+            .last_child()
+            .and_downcast::<gtk::ListBox>()
+            .expect("the track list");
+        let headings: Vec<Option<String>> = (0..4)
+            .map(|at| {
+                let header = list.row_at_index(at)?.header()?;
+                Some(header.downcast::<gtk::Label>().ok()?.label().into())
+            })
+            .collect();
+        list.row_at_index(2)
+            .unwrap()
+            .emit_by_name::<()>("activate", &[]);
+        assert_eq!(
+            (headings, played.take()),
+            (
+                vec![Some("Disc 1".into()), None, Some("Disc 2".into()), None],
+                vec![(tracks[2].id().clone(), 2)],
+            )
+        );
     }
 }

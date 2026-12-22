@@ -4,6 +4,7 @@
 
 pub mod artcache;
 pub mod backend;
+pub mod discs;
 pub mod fido2;
 pub mod format;
 pub mod helper;

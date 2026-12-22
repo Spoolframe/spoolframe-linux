@@ -877,6 +877,11 @@ button.next-card {
   background: none;
 }
 
+.track-list > .disc-heading {
+  padding: 18px 12px 8px;
+  font-weight: 700;
+}
+
 .track-list > row {
   min-height: 46px;
   margin-bottom: 2px;
