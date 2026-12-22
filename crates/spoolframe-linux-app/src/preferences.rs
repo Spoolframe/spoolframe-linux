@@ -1128,16 +1128,17 @@ fn list_guests(
     });
 }
 
-/// "Version 0.6.1 · protocol 1".
+/// "Version 0.8.7 · SDK 0.22.0 · protocol 1".
 pub fn version_line() -> String {
     format!(
-        "Version {} · protocol {}",
+        "Version {} · SDK {} · protocol {}",
         env!("CARGO_PKG_VERSION"),
+        env!("SPOOLFRAME_SDK_VERSION"),
         spoolframe_protocol::PROTOCOL_VERSION
     )
 }
 
-/// About: the version, to copy into a bug report, and Open source
+/// About: the versions, to copy into a bug report, and Open source
 /// licenses, which `open_licenses` shows.
 pub(crate) fn about(open_licenses: impl Fn() + 'static) -> adw::PreferencesPage {
     let page = adw::PreferencesPage::builder()
@@ -1794,6 +1795,20 @@ mod tests {
     use super::*;
 
     use crate::reachability::tests::{cabin, now};
+
+    #[test]
+    fn about_names_the_sdk_the_lock_builds() {
+        let lock = include_str!("../../../Cargo.lock");
+        let locked = lock
+            .split_once("name = \"spoolframe-client-sdk\"\nversion = \"")
+            .and_then(|(_, rest)| rest.split('"').next())
+            .expect("the SDK in Cargo.lock");
+        assert!(
+            version_line().contains(&format!(" · SDK {locked} · ")),
+            "{} does not name SDK {locked}",
+            version_line()
+        );
+    }
 
     #[test]
     fn the_engine_row_says_a_change_waits_for_the_next_start() {

@@ -3,6 +3,8 @@
 //! `lucide-*-symbolic.svg` there is listed; adding one is dropping it in.
 //! The app's own icon goes in too (`data/icons`, under `apps`), so a run
 //! from the build tree shows it.
+//!
+//! Gives the app the SDK's version too (`SPOOLFRAME_SDK_VERSION`).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -21,11 +23,28 @@ const LICENSES: &str = "/casa/coldsteel/Spoolframe";
 const APP_ICON: &str = "data/icons/hicolor/scalable/apps";
 const APP_SYMBOLIC: &str = "data/icons/hicolor/symbolic/apps";
 
+/// The SDK built in, for About: it has no constant of its own that says.
+/// The license list names each crate's version, and CI fails when it is
+/// behind Cargo.lock.
+fn sdk_version() -> String {
+    let list = std::fs::read("data/licenses.json").expect("read the license list");
+    let list: serde_json::Value = serde_json::from_slice(&list).expect("parse the license list");
+    list["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["name"] == "spoolframe-client-sdk")
+        .and_then(|c| c["version"].as_str())
+        .expect("spoolframe-client-sdk's version in the license list")
+        .to_owned()
+}
+
 fn main() {
     let icons = Path::new("icons");
     println!("cargo:rerun-if-changed=icons");
     println!("cargo:rerun-if-changed=data/icons");
     println!("cargo:rerun-if-changed=data/licenses.json");
+    println!("cargo:rustc-env=SPOOLFRAME_SDK_VERSION={}", sdk_version());
     let mut names: Vec<String> = std::fs::read_dir(icons)
         .expect("the icons directory")
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())

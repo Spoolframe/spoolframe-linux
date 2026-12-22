@@ -14,6 +14,8 @@ Older servers keep working.
 - **Albums of several discs** show each disc under its own heading, and
   play in that order. Until now their tracks were one list whose numbers
   started again with nothing to say why.
+- **Settings › About** names the SDK version beside the app's, and Copy
+  takes both.
 - **Scrubbing:** the frames over the seek bar show again. Since 0.6.2
   the app asked for them in a way that never reached the server.
 
